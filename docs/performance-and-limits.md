@@ -110,7 +110,10 @@ The filesystem query itself is not free — on the tested hardware a single
 samples it at most every 128 writes (`tracking/common.py` `FLASH_RECHECK_WRITES`) and
 estimates in between. Anything that changes the file layout — a line start, a
 segment rotation, a checkpoint, an archive operation, a store rewrite — forces
-a fresh measurement instead of trusting the estimate.
+a fresh measurement instead of trusting the estimate. Every measurement
+restarts the count, and the start-up takes the first one before the survey
+accepts captures, so the first capture after a restart no longer waits about a
+second for it (rc9 desk measurement: 1 066 ms in `storage_ms`).
 
 ## Typical timings
 
@@ -233,6 +236,12 @@ the line says that NTRIP is currently not delivering corrections and names the e
 
 Advice, derived from those sessions rather than guaranteed:
 
+- **Wi-Fi quality and hotspot power saving.** Weak local Wi-Fi was associated
+  with older corrections than a nearby phone hotspot. Check both Wi-Fi signal
+  quality and mobile reception, and disable automatic hotspot shutdown while
+  surveying. Long gaps may come from the hotspot switching off; these
+  observations do not establish a guaranteed signal-strength threshold.
+
 - **Hotspot.** When the Correction link line turns amber or red while the
   arrival age stays small, the delay is upstream of the Wi-Fi link: in the
   phone's mobile data connection or at the caster. Move the phone to a spot with
@@ -281,6 +290,19 @@ Opening a large project is a multi-second operation. That is the honest
 expectation to set for a field user; it is not a fault to be reported.
 
 ### Maintenance
+
+Project actions (create, select, rename, delete) and line starts, pauses and
+finishes append one journal record and no longer rewrite the survey index
+(#41). On rc9 that rewrite made each action take 3.5 to 7.8 s on the device;
+on a synthetic host root of about 120 entries it cost 9 600 to 26 000
+LittleFS read calls per action, now 7 to 410 (**host-emulated**, the device
+figure is pending). `status()` takes the storage size from a counter instead
+of listing the root directory and stat-ing every survey file (about 10 000
+host read calls before, none now).
+
+A background compaction that fails is retried after 60 s of uptime instead of
+every 50 ms; a point-store rewrite it could not afford is deferred to the next
+regular compaction.
 
 Archiving and compaction run tens of seconds on a device with a few thousand
 active points; reactivating an archived project of that size back into the
@@ -406,14 +428,18 @@ own instrumentation:
   restart and a second export against each other. Only a report that says
   `qualified: true` counts as evidence for a capacity level.
 - `parallel_benchmark.py` — the firmware side of that test, running on the
-  device. It keeps its synthetic data under a fixed prefix, refuses to start
+  device. Normal boot skips its import and configuration reads when
+  `parallel-benchmark.json`, `.tmp` and `.previous` are all absent.
+  Authenticated benchmark handlers still load it on demand. It keeps its
+  synthetic data under a fixed prefix, refuses to start
   while a line is recording, and aborts without qualifying a level if a
   required service stalls for more than ten seconds.
 - `device_tracking_benchmark.py` — a resumable synthetic scaling run over the
   USB REPL that reports the append path split by stage: JSON encoding, journal
   and point-store I/O, flushes, `statvfs`, the quality check, index and
   checkpoint (the verified compaction the device runs in operation). Segment
-  sizes can be compared in isolation.
+  sizes can be compared in isolation. Use `--keep-data` to retain its synthetic
+  store for a later inspection; normal completed runs remove their test files.
 - `device_tracking_realtime_benchmark.py` — the same synthetic workload at
   exactly one point per second, reporting append percentiles and event-loop
   lag, which is what makes a stall visible rather than just a slow average.

@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.project-sheet .kit-sheet-content,.project-export-panel,.project-actions-panel{display:grid;gap:var(--space-12);min-width:0}
+.project-sheet .kit-segmented{flex-wrap:wrap}
+.project-sheet .kit-segmented button{flex:1 1 6rem;min-width:0;min-height:48px;overflow-wrap:anywhere}
+.project-sheet p{margin:0;overflow-wrap:anywhere}
+.export-facts{display:grid;gap:var(--space-4);margin:0}
+.export-fact{display:grid;grid-template-columns:minmax(6rem,auto) minmax(0,1fr);gap:var(--space-8)}
+.export-fact dt{color:var(--text-muted)}
+.export-fact dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.project-sheet .project-menu-actions,.project-sheet .project-menu-danger{display:grid;gap:var(--space-8)}
+.project-sheet .project-actions-panel,.project-sheet .project-menu-danger{padding-top:var(--space-12);border-top:1px solid var(--line-subtle)}
+.project-sheet .kit-button{width:100%;min-width:0;white-space:normal}
+.export-flow-name{overflow-wrap:anywhere;font-weight:600}
+.export-flow-phase{display:flex;align-items:flex-start;gap:var(--space-8)}
+.export-flow-caption{min-width:0}
+.export-flow-phase>.kit-mark{flex:none}
+.export-flow[data-phase] .export-flow-phase::before,.export-flow[data-phase] .export-flow-phase::after{content:none;animation:none}
+.project-sheet:focus-visible,.project-sheet .kit-sheet-content:focus-visible{outline:3px solid var(--focus);outline-offset:-3px}
+.project-sheet h2{min-width:0;overflow-wrap:anywhere}

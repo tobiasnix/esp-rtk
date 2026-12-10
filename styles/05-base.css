@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+
+
+*{box-sizing:border-box}
+html{background:var(--bg);color:var(--ink);font:15px/1.45 var(--font)}
+body{margin:0}
+button,input,select,textarea{min-height:var(--tap);font:inherit}
+button,a{touch-action:manipulation}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.skip-link{position:fixed;z-index:100;top:-60px;left:var(--s3);padding:var(--s3);background:var(--ink);color:var(--surface)}
+.skip-link:focus{top:var(--s3)}
+b,strong,h1,h2,h3,h4,h5,h6{font-weight:var(--weight-semibold)}

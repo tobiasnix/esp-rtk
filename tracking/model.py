@@ -24,7 +24,12 @@ def _on_project_created(tracker, event):
         else:
             # An empty new project: its tally is kept from the start.
             tracker._project_frames[created["id"]] = {}
-    tracker.active_project_id = created["id"]
+    elif tracker._replaying:
+        # An identifier rc13 issued again (#133): dropped as before, counted.
+        tracker.duplicate_ids += 1
+    # Legacy journal records have no flag and always selected the new project.
+    if event.get("activate") is not False:
+        tracker.active_project_id = created["id"]
 
 
 def _on_project_selected(tracker, event):
@@ -37,6 +42,8 @@ def _on_line_started(tracker, event):
     project = tracker._project(event.get("project_id"))
     if project and not tracker._line(project, event["line"]["id"]):
         project["lines"].append(event["line"])
+    elif project and tracker._replaying:
+        tracker.duplicate_ids += 1          # as for a project above (#133)
     tracker.active_project_id = event.get("project_id")
     tracker.active_line_id = event["line"]["id"]
     tracker.auto_distance_m = event.get("auto_distance_m", 1.0)
@@ -288,19 +295,11 @@ def _shrink_frame_scope(tracker, project, event, removed_point):
     tracker._frame_tokens.pop(project["id"], None)
 
 
-def _on_snapshot(tracker, event):
-    tracker.projects = event.get("projects", [])
-    tracker._pack_projects()
-    tracker._project_frames = {}
-    tracker._frame_tokens = {}
-    tracker.active_project_id = event.get("active_project_id")
-    tracker.active_line_id = event.get("active_line_id")
-    tracker.auto_distance_m = event.get("auto_distance_m", 1.0)
-    tracker._project_activity = dict((project["id"], project.get("created_at"))
-                                     for project in tracker.projects)
-    tracker._line_lengths = {} if tracker._replaying else dict(
-        (line["id"], tracker._line_length(line))
-        for project in tracker.projects for line in project.get("lines", []))
+
+
+def _on_project_reactivated(tracker, event):
+    from tracking.reactivation import apply_event
+    apply_event(tracker, event)
 
 
 def _on_project_renamed(tracker, event):
@@ -310,6 +309,8 @@ def _on_project_renamed(tracker, event):
 
 
 def _on_project_deleted(tracker, event):
+    tracker._reactivation_receipts = {key: value for key, value in tracker._reactivation_receipts.items()
+                                      if value != event.get("project_id")}
     tracker.projects = [project for project in tracker.projects
                         if project["id"] != event.get("project_id")]
     tracker._project_activity.pop(event.get("project_id"), None)
@@ -354,12 +355,13 @@ def _on_project_frame_assigned(tracker, event):
 
 
 EVENT_HANDLERS = {
+    "project_reactivated": _on_project_reactivated,
     "project_created": _on_project_created, "project_selected": _on_project_selected,
     "line_started": _on_line_started, "profile_registered": _on_profile_registered,
     "vertex_added": _on_vertex_added, "asset_added": _on_asset_added,
     "line_paused": _on_line_paused, "line_resumed": _on_line_resumed,
     "line_selected": _on_line_selected, "line_finished": _on_line_finished,
-    "feature_removed": _on_feature_removed, "snapshot": _on_snapshot,
+    "feature_removed": _on_feature_removed,
     "project_renamed": _on_project_renamed, "project_deleted": _on_project_deleted,
     "project_frame_assigned": _on_project_frame_assigned}
 

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Purpose: The README chapter on the LC29H interrogates version and configuration with $PQTM sets - each time via mpexec.py, which holds for the application. NTRIP and BLE are eliminated and the fix is removed. With this channel, the same goes on in operation. What goes through is narrow: everything that goes in here ends up in the UART of the receiver.
+"""Validate receiver commands before forwarding them to UART.
+
+The command channel and its $PQTM/$PAIR allowlist are described in
+``docs/technical.md``. Invalid input must never reach the receiver.
 """
 import unittest
 
@@ -19,7 +22,7 @@ class TestCommandValidation(unittest.TestCase):
         return error
 
     def test_quectel_version_query(self):
-        # Exactly the sentence from the README.
+        # Representative LC29H version query for the documented command channel.
         self.assertEqual(self.accepted("$PQTMVERNO*58"), "$PQTMVERNO*58")
 
     def test_q_ctel_configuration_query(self):
@@ -49,7 +52,7 @@ class TestCommandValidation(unittest.TestCase):
         self.rejected("")
         self.rejected("   ")
 
-    def test_zeilenumbruch_mitten_drin(self):
+    def test_linebreak_in_middle(self):
         # Otherwise, two orders could be placed in one.
         self.rejected("$PQTMVERNO*58\r\n$PQTMSRR*4B")
 
@@ -60,7 +63,7 @@ class TestCommandValidation(unittest.TestCase):
         self.rejected("$PQTM\x00VERNO*58")
 
 
-class TestAntwortpuffer(unittest.TestCase):
+class TestResponseBuffer(unittest.TestCase):
     def setUp(self):
         gnss.replies.clear()
 

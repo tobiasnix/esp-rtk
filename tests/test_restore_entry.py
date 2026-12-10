@@ -1,124 +1,48 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Restore entries keep the backup content; the M1 recovery guarantees hold."""
+
+from restore_entry_fixtures import (
+    ENTRIES,
+    RestoreFixture,
+    fix,
+    invariants,
+    restore,
+    rich_survey,
+    tracking_tree,
+    with_integrity,
+    without_order
+)
 import ast
 import asyncio
-import hashlib
 import json
 import os
 import shutil
-import tempfile
 import types
 import unittest
-import warnings
 from unittest import mock
 
 import support
 from support import REPO, web, state  # noqa: F401 - MicroPython compatibility
 import tracking
 from pointstore import FlashPointStore
-from test_tracking import FIX
 
 
-def tracking_tree():
-    """Every module of tracking/ parsed into one syntax tree."""
-    folder, body = os.path.join(REPO, "tracking"), []
-    for name in sorted(os.listdir(folder)):
-        if name.endswith(".py"):
-            with open(os.path.join(folder, name), encoding="utf-8") as source:
-                body += ast.parse(source.read()).body
-    return ast.Module(body=body, type_ignores=[])
 
 
-def fix(index, step=0):
-    return dict(FIX, lon=8 + index * .00002, lon_e8=800000000 + index * 2000,
-                lat_e8=5000000000 + step * 1000)
 
 
-def rich_survey(tracker, paused=False):
-    tracker.create_project("Alpha", "first")
-    tracker.start_line("A1", .2, {"k": "v"})
-    for index in range(4): tracker.add_vertex(fix(index, 1))
-    tracker.add_asset("tree", "T1", "on A1", fix(50, 2))
-    tracker.add_vertex(fix(4, 1))
-    tracker.set_line_state("finish")
-    tracker.start_line("A2", .5)
-    for index in range(3): tracker.add_vertex(fix(10 + index, 3))
-    tracker.set_line_state("finish")
-    tracker.create_project("Beta")
-    tracker.add_asset("tap", "T2", "", fix(60, 5), link_to_active_line=False)
-    tracker.start_line("B1", .2)
-    for index in range(3): tracker.add_vertex(fix(20 + index, 4))
-    if paused: tracker._pause_for_capacity()
-    return tracker
 
 
-def without_order(value):
-    if isinstance(value, dict):
-        return dict((key, without_order(item)) for key, item in value.items()
-                    if key != "record_order")
-    if isinstance(value, list): return [without_order(item) for item in value]
-    return value
 
 
-def invariants(backup):
-    """What a restore must keep: features, line lengths, profile IDs, selection."""
-    return {"profiles": sorted(profile["id"] for profile in backup["profiles"]),
-            "selection": (backup["active_project_id"], backup["active_line_id"],
-                          backup["auto_distance_m"]),
-            "projects": [(project["id"], project["name"], project.get("description"),
-                          [(line["id"], line["name"], line["state"], line.get("properties"),
-                            line.get("recording_mode"), line["coordinates"],
-                            without_order(line["measurements"]),
-                            line["_summary"]["vertex_count"],
-                            round(line["_summary"]["length_m"], 6))
-                           for line in project["lines"]],
-                          without_order(project["points"]))
-                         for project in backup["projects"]]}
 
 
-def with_integrity(rows):
-    rows = [raw for raw in rows if not (isinstance(json.loads(raw), dict) and
-                                        json.loads(raw).get("record") == "integrity")]
-    digest = hashlib.sha256()
-    for raw in rows: digest.update(raw.encode("utf-8"))
-    return rows + [json.dumps({"record": "integrity", "algorithm": "sha256",
-                               "content_sha256": digest.hexdigest(),
-                               "records": len(rows)}) + "\n"]
 
 
-def restore(kind, tracker, source):
-    if kind == "json": return tracker.restore(source.backup())
-    if kind == "json_async": return asyncio.run(tracker.restore_async(source.backup()))
-    rows = list(source.iter_backup_ndjson())
-    if kind == "ndjson": return tracker.restore_ndjson(iter(rows))
-    return asyncio.run(tracker.restore_ndjson_async(iter(rows)))
 
 
-ENTRIES = ("json", "json_async", "ndjson", "ndjson_async")
 
 
-class RestoreFixture:
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="esp-rtk-restore-entry-")
-        self.addCleanup(self.tmp.cleanup)
-        catcher = warnings.catch_warnings()
-        catcher.__enter__(); self.addCleanup(catcher.__exit__, None, None, None)
-        warnings.simplefilter("ignore", ResourceWarning)
-        for patch in (mock.patch.object(tracking.Tracker, "storage_capacity",
-                                        return_value={"writable": True}),
-                      mock.patch("uasyncio.sleep_ms", lambda ms: asyncio.sleep(0)),
-                      support.patch_module_global("tracking", "log")):
-            patch.start(); self.addCleanup(patch.stop)
-
-    def tracker(self, name, **options):
-        tracker = tracking.Tracker(os.path.join(self.tmp.name, name), **options)
-        self.addCleanup(self.close, tracker)
-        return tracker
-
-    @staticmethod
-    def close(tracker):
-        try: tracker.point_store.close(); tracker._sync_journal(True)
-        except Exception: pass
 
 
 class RestoreRoundTripTests(RestoreFixture, unittest.TestCase):
@@ -243,24 +167,32 @@ class RestoreRoundTripTests(RestoreFixture, unittest.TestCase):
                 except asyncio.CancelledError: pass
                 return False
             finished = asyncio.run(run())
-            state = target.backup(); self.close(target)
-            # The session itself must not leave staging behind; a reboot would hide it.
-            self.assertEqual([n for n in os.listdir(folder) if ".restore" in n], [],
-                             (kind, turns))
+            # #146 P-T: cancelled between the commit attempt and the adoption, the
+            # tracker is refused (the device restarts) and the start completes it.
+            refused = target._latch[0] == 11
+            snapshot = None if refused else target.backup()
+            self.close(target)
+            if not refused:
+                # The session itself must not leave staging behind; a reboot would hide it.
+                self.assertEqual([n for n in os.listdir(folder) if ".restore" in n], [],
+                                 (kind, turns))
             rebooted = tracking.Tracker(os.path.join(folder, "survey"))
-            self.assertEqual(rebooted.backup(), state, (kind, turns))
+            if refused:
+                self.assertFalse(target.is_loaded())
+                snapshot = rebooted.backup()
+            self.assertEqual(rebooted.backup(), snapshot, (kind, turns))
             self.close(rebooted)
             self.assertEqual([n for n in os.listdir(folder) if ".restore" in n], [],
                              (kind, turns))
-            return finished, state
+            return finished, snapshot
         finished, new = attempt(kind + "-reference", 100000)
         self.assertTrue(finished); self.assertNotEqual(new, old)
         self.assertEqual(invariants(new), invariants(source.backup()))
         outcomes = []
         for turns in range(1, 100000):
-            finished, state = attempt("%s-%d" % (kind, turns), turns)
-            self.assertTrue(state == old or state == new, (kind, turns))
-            outcomes.append(state == new)
+            finished, snapshot = attempt("%s-%d" % (kind, turns), turns)
+            self.assertTrue(snapshot == old or snapshot == new, (kind, turns))
+            outcomes.append(snapshot == new)
             if finished: break
         self.assertFalse(outcomes[0]); self.assertTrue(outcomes[-1])
         self.assertEqual(outcomes, sorted(outcomes))
@@ -649,7 +581,7 @@ class OneEntryTests(RestoreFixture, unittest.TestCase):
                          {"_restore_payload_steps", "_restore_ndjson_steps"})
         self.assertEqual(callers.get("_restore_payload_steps"), {"restore", "restore_async"})
         self.assertEqual(callers["_restore_ndjson_steps"],
-                         {"restore_ndjson", "restore_ndjson_async", "_reactivate_archive_steps"})
+                         {"restore_ndjson", "restore_ndjson_async"})
         self.assertFalse({"_replace_with_events", "_strip_payload_derived_fields",
                           "_payload_events"} & defined)
 
@@ -716,7 +648,15 @@ class RestoreCloseTests(RestoreFixture, unittest.TestCase):
                     self.assertEqual([name for name, generator in self.held
                                       if generator.gi_frame is not None], [])
                     self.assertEqual(closed, [] if kind == "json" else [True])
-                    self.assertEqual([n for n in os.listdir(folder) if ".restore" in n], [])
+                    staging = [n for n in os.listdir(folder) if ".restore" in n]
+                    if target._latch[0] == 11:
+                        # #146 P-T: closed between the commit attempt and the adoption:
+                        # refused; the published restore stays for the next start.
+                        # (After the installation's last step nothing is left to keep.)
+                        self.assertTrue(staging == [] or "survey.restore.commit.json" in staging)
+                        self.assertFalse(target.is_loaded())
+                    else:
+                        self.assertEqual(staging, [])
             # Every generator of the chain was reached, so each close() is checked.
             expected = set(name for _owner, chain in self.CHAIN for name in chain)
             if kind == "ndjson": expected ^= {"_restore_payload_steps", "_payload_records", "lines"}
@@ -872,7 +812,6 @@ class RestoreRecoveryTests(RestoreFixture, unittest.IsolatedAsyncioTestCase):
         with open(newer) as source: self.assertEqual(source.read(), "protected\n")
 
     async def test_an_install_refused_in_session_stays_visible_until_boot(self):
-        from support import state as app_state
         live = await self.published()
         self.assertTrue(live.is_install_pending())
         self.assertFalse(live.is_loaded())
@@ -880,7 +819,7 @@ class RestoreRecoveryTests(RestoreFixture, unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(tracking.StorageBusy) as refused:
             async with live.maintenance("tracking_restore"): pass
         self.assertEqual(refused.exception.code, "restore_install_pending")
-        from test_http import FakeWriter
+        from http_fixtures import FakeWriter
         writer = FakeWriter()
         with mock.patch.object(web, "tracker", live), \
                 mock.patch.object(web, "_admin_allowed", return_value=True):

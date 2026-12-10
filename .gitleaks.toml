@@ -1,5 +1,6 @@
 # gitleaks configuration for CI: the default rules, plus an allowlist for the
 # synthetic tokens the tests use (hex counting sequences, not secrets).
+# Exact public integrity metadata is scoped below to its file and full source line.
 [extend]
 useDefault = true
 
@@ -10,4 +11,57 @@ regexes = [
   '''^0123456789abcdef$''',
   '''^fedcba9876543210$''',
   '''^abcdef0123456789$''',
+  '''^gnss-0123456789ab$''',
+]
+
+# Extend only this default rule; every other default rule remains active.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Public store API source integrity digest in protected-source fixtures"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''(?:^|/)tests/fixtures/m3_(?:measuring_protected|why_protected|shell_transport|measure_protected)\.json$''',
+]
+regexes = [
+  '''^\s*"src/15-store-api\.js"\s*:\s*"5ade2708545185c0f9bad382306fb3f9f4450e42f380a7e230b0f0d23903b2fc",?\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Reconstructed public store API transport baseline digest"
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/fixtures/m3_shell_transport\.json$''']
+regexes = ['''^\s*"src/15\-store\-api\.js"\s*:\s*"639b5994111d16d29e3245adb5e151da2ee4a711226ae79240616a654f5b7c4c",?\s*$''']
+
+[[rules.allowlists]]
+description = "Public runtime table integrity digest"
+condition = "AND"
+regexTarget = "line"
+paths = ['''(?:^|/)tests/fixtures/m3_measuring_protected\.json$''']
+regexes = ['''^\s*"TRACKING_LIVE_KEYS"\s*:\s*"ae2573a273a4cbfa6285506d736d512d49617ebccfaf26cc314b2e0d6ff5de83",?\s*$''']
+
+[[rules.allowlists]]
+description = "Exact archived public source-file list; captured filename is not a credential"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''(?:^|/)docs/internal/archive/milestone2/plans/2026-10-23-m2-29a-build-split\.md$''',
+]
+regexes = [
+  '''^\s*SOURCES\ =\ \["05\-login\.js",\ "10\-core\.js",\ "15\-store\-api\.js",\ "20\-navigation\.js",\ "25\-fix\-gate\.js",\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Exact fake NVS identity dictionaries with an uppercase counting token"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''(?:^|/)tests/test_device_net_probes\.py$''',
+]
+regexes = [
+  '''^\s*nvs_values\ =\ \{"setup_code":\ "ABCDEF123456",\ "stream_token":\ "0123456789ABCDEF",\ "ble_pin":\ "123456"\}\s*$''',
+  '''^\s*full\ =\ \{"setup_code":\ "ABCDEF123456",\ "stream_token":\ "0123456789ABCDEF",\ "ble_pin":\ "123456"\}\s*$''',
 ]

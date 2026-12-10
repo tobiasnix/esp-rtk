@@ -6,6 +6,7 @@ shared stats dict. Each key may be written from one module only; the few keys
 with two writers are listed in EXCEPTIONS with their reason, and writes with a
 computed key only at the documented DYNAMIC_SITES.
 """
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import ast
 import os
 import sys
@@ -16,10 +17,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-import push
+from stats_fixtures import board_sources
 
 
-# Keys written from more than one module, each with its reason (until the alias removal after the state package, #20).
+# Keys written from more than one module, each with its reason.
+# Read-only typed views (#102) do not change these canonical writer owners.
 EXCEPTIONS = {
     "ble_drops": (frozenset({"ble.py", "fanout.py"}),
                   "documented sum of every lost BLE output: fan-out queue overflow "
@@ -168,15 +170,6 @@ def stats_writers(sources):
     return writers, dynamic
 
 
-def board_sources():
-    sources = {}
-    for name in push.BOARD_FILES:
-        if name.endswith(".py"):
-            with open(os.path.join(REPO, name), encoding="utf-8") as fh:
-                sources[name] = fh.read()
-    return sources
-
-
 class TestScanner(unittest.TestCase):
     def test_scanner_sees_every_write_form(self):
         snippets = {
@@ -257,11 +250,18 @@ class TestStatsOwners(unittest.TestCase):
         self.assertNotIn("tracking_queue_overflows", EXCEPTIONS)
         self.assertEqual(self.writers["tracking_queue_overflows"], {"state/receiver.py"})
 
+    def test_retired_aliases_have_no_writer(self):
+        self.assertNotIn("gnss_msgs", self.writers)
+        self.assertNotIn("wifi_ssid_aktiv", self.writers)
+
     def test_new_counters_have_one_owner(self):
         self.assertEqual(self.writers.get("ble_notify_drops"), {"ble.py"})
         self.assertEqual(self.writers.get("gga_parsed"), {"gnss.py"})
         self.assertEqual(self.writers.get("wifi_ssid_active"), {"net.py"})
         self.assertEqual(self.writers.get("ble_auth_failures"), {"ble.py"})
+        for key in ("ntrip_attempt", "ntrip_error_uptime_sec", "last_ntrip_error_code",
+                    "ntrip_config_loads"):
+            self.assertEqual(self.writers.get(key), {"net.py"})
 
 
 if __name__ == "__main__":

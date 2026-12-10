@@ -6,6 +6,7 @@ hold the code in layers, class Tracker is composed of the tracking mixins, and t
 facade tracking/__init__.py re-exports exactly the names that code outside the
 package reads, plus the event model interface, and creates the tracker singleton.
 """
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import ast
 import builtins
 import importlib
@@ -24,14 +25,14 @@ import identity
 import tracking
 import push
 from source_checks import production_packages
-from test_tracking import FIX
+from fakes import FIX
 
 
 # Board order: the layers from the bottom up, the facade last.
 PACKAGE_MODULES = ("common", "guards", "frames", "validation", "fixes", "model", "journal",
-                   "archive", "restore", "summary", "exports", "recording", "core", "__init__")
+                   "archive", "restore", "reactivation", "summary", "exports", "recording", "core", "__init__")
 LAYERS = {"common": 0, "guards": 0, "frames": 1, "validation": 1, "fixes": 2, "model": 3,
-          "journal": 4, "archive": 4, "restore": 4, "summary": 4, "exports": 4, "recording": 4,
+          "journal": 4, "reactivation": 4, "archive": 4, "restore": 4, "summary": 4, "exports": 4, "recording": 4,
           "core": 5, "__init__": 6}
 MRO = ("Tracker", "RecordingMixin", "JournalMixin", "FrameAssignmentMixin", "ArchiveMixin",
        "RestoreMixin", "SummaryMixin", "ExportMixin", "object")

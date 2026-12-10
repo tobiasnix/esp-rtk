@@ -7,6 +7,8 @@ folder at the flash root named like a board module therefore replaces that
 module after the next restart (a stakeout/ folder next to stakeout.py stopped
 the start). CPython prefers the .py file, so only these checks see it.
 """
+from host_fakes import temporary_directory
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import ast
 import os
 import re
@@ -163,7 +165,7 @@ def load_migration():
 
 class TestStakeoutRootMigration(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-root-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-root-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.old = os.path.join(self.tmp, "stakeout")
         self.new = os.path.join(self.tmp, "stakeout.sets")

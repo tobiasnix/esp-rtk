@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""SimpleQueue (#28c): bounded queues sit on a deque, waiting reuses two events, the public semantics stay as at 08c5928 (FIFO, put_nowait refuses a full queue, maxsize <= 0 is unbounded, shutdown ends get and refuses put)."""
+"""Production SimpleQueue API: FIFO, bounded put_nowait, unbounded queues, shared reader wakeups, cancellation, and shutdown."""
 import asyncio
 import collections
 import unittest
@@ -25,16 +25,6 @@ class SimpleQueueTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     self.assertTrue(queue.put_nowait(i))
                     received.append(await getter)
-                if maxsize:
-                    for i in range(20):
-                        self.assertTrue(queue.put_nowait(("held", i)))
-                        putter = asyncio.create_task(queue.put(("next", i)))
-                        await asyncio.sleep(0)
-                        self.assertFalse(putter.done())
-                        received.append(await queue.get())
-                        await putter
-                        received.append(await queue.get())
-                        expected += [("held", i), ("next", i)]
             self.assertEqual(received, expected, maxsize)
             self.assertEqual(queue.qsize(), 0)
 
@@ -84,17 +74,6 @@ class SimpleQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(waiting, 1), "x")
         self.assertEqual(queue.qsize(), 0)
 
-    async def test_blocked_put_resumes_after_a_get(self):
-        queue = state.SimpleQueue(maxsize=1)
-        self.assertTrue(queue.put_nowait(1))
-        putter = asyncio.create_task(queue.put(2))
-        await asyncio.sleep(0)
-        self.assertFalse(putter.done())
-        self.assertEqual(await queue.get(), 1)
-        await asyncio.wait_for(putter, 1)
-        self.assertEqual(queue.qsize(), 1)
-        self.assertEqual(await queue.get(), 2)
-
     async def test_shutdown_refuses_puts_and_ends_gets_as_today(self):
         idle = state.SimpleQueue(maxsize=8)
         waiting = asyncio.create_task(idle.get())
@@ -103,7 +82,6 @@ class SimpleQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(queue.put_nowait(1))
         state.shutdown_event.set()
         self.assertFalse(queue.put_nowait(2))
-        await queue.put(3)
         self.assertEqual(queue.qsize(), 1)
         self.assertIsNone(await queue.get())
         self.assertEqual(queue.qsize(), 1)

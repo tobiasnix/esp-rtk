@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.diag-layout{display:grid;gap:var(--s3);min-width:0}
+.diag-layout>.diagnostics-summary{margin-bottom:0}
+.diag-panel{min-width:0}
+.diag-footer{display:grid;gap:var(--s2);padding-top:var(--s3);border-top:1px solid var(--line-subtle)}
+.diag-transfer{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2)}
+.diag-failed{display:grid;gap:var(--s2);justify-items:start}
+.diag-source-result,.diag-recorder,.diag-facts{overflow-wrap:anywhere;min-width:0}
+.diag-recorder .inline-actions{flex-wrap:wrap}
+.diag-recorder select{min-height:48px;max-width:100%;background:var(--surface);color:var(--ink);border:2px solid var(--line-control);opacity:1}
+.diag-recorder .btn,.log-actions .btn{min-height:48px;white-space:normal}
+.log-actions{display:grid;grid-template-columns:1fr 1fr;grid-column:1}
+.log-console{scrollbar-gutter:stable;font-size:13px;height:calc(100dvh - 390px)}.module-console{overflow-wrap:anywhere}
+.diag-panel .kit-card{overflow-wrap:anywhere}
+.log-tools .filter-chips{flex:1 1 auto;min-width:0;padding:var(--s1)}
+.log-tools .filter-chips button{flex:none;white-space:nowrap;border-radius:var(--r-sm)}
+.log-tools .filter-chips .kit-button>span{display:inline-flex;align-items:center;gap:var(--s1)}
+.log-tools .filter-chips button[aria-pressed="true"] .kit-mark{color:inherit}
+.diag-snapshot,.diag-paused,.diag-loading,.diag-older{margin:0}
+.log-layout{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,1fr) auto}
+.log-tools{display:flex;align-items:center;gap:var(--s2)}
+.log-tools .search-input{flex:1 1 160px;min-width:120px}
+.log-head{display:flex;align-items:center;gap:var(--s2)}
+.log-entry{grid-template-columns:12ch 110px minmax(0,1fr)}
+.log-entry>span{overflow-wrap:anywhere}
+.log-entry b{display:flex;align-items:center;gap:var(--s1)}
+.log-entry.log-start{border-top:1px solid var(--console-muted);font-weight:600}
+@media(max-width:520px){.log-entry{grid-template-columns:12ch minmax(0,1fr)}}
+.diag-rtcm-state{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);margin:0;overflow-wrap:anywhere}
+.diag-rtcm-state small{flex-basis:100%;color:var(--muted);font-size:13px}
+.diag-rtcm-figures{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2)}
+@media(min-width:900px){.diag-rtcm-figures{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.diag-rtcm-scroll{max-width:100%;overflow-x:auto}.diag-rtcm-scroll:focus-visible{outline:3px solid var(--focus);outline-offset:-3px}.diag-rtcm-table{width:100%;border-collapse:collapse;table-layout:auto}
+.diag-rtcm-table th,.diag-rtcm-table td{padding:var(--s1) var(--s2);border-top:1px solid var(--line-subtle);text-align:left;vertical-align:middle;overflow-wrap:anywhere}
+.diag-rtcm-table td:nth-child(2){overflow-wrap:normal}
+.diag-rtcm-table progress{width:100%;min-width:2.5rem;height:8px}
+.diag-rtcm-table td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.diag-rtcm-absent>*{color:var(--muted)}

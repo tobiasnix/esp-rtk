@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import contextlib
 import io
 import json
@@ -120,9 +121,9 @@ class TestDeviceExportBenchmark(unittest.TestCase):
         retry.assert_called_once()
         self.assertEqual("/dev/ttyNONEXISTENT0", retry.call_args.kwargs["port"])
         self.assertEqual(3600000, retry.call_args.kwargs["wdt_timeout_ms"])
-        self.check_a_failed_run_removes_the_files_before_re_raising()
+        self.check_a_failed_run_removes_the_files_before_reporting_failure()
 
-    def check_a_failed_run_removes_the_files_before_re_raising(self):
+    def check_a_failed_run_removes_the_files_before_reporting_failure(self):
         calls = []
 
         def failing(operation, **kwargs):
@@ -131,13 +132,11 @@ class TestDeviceExportBenchmark(unittest.TestCase):
                 raise RuntimeError("device error")
 
         with mock.patch.object(benchmark, "with_retry", side_effect=failing):
-            with self.assertRaises(RuntimeError):
-                benchmark.main(["large", "--port", "/dev/ttyNONEXISTENT0"])
+            self.assertEqual(benchmark.main(["large", "--port", "/dev/ttyNONEXISTENT0"]), 1)
             self.assertEqual(2, len(calls))
             self.assertTrue(all(c["port"] == "/dev/ttyNONEXISTENT0" for c in calls))
             calls.clear()
-            with self.assertRaises(RuntimeError):
-                benchmark.main(["large", "--port", "/dev/ttyNONEXISTENT0", "--keep-data"])
+            self.assertEqual(benchmark.main(["large", "--port", "/dev/ttyNONEXISTENT0", "--keep-data"]), 1)
             self.assertEqual(1, len(calls))
 
 

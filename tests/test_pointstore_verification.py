@@ -12,7 +12,7 @@ from unittest import mock
 from support import state
 import pointstore
 import tracking
-from test_tracking import FIX
+from fakes import FIX
 
 
 class TestPointstoreVerification(unittest.IsolatedAsyncioTestCase):

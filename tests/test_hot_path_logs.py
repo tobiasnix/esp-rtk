@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Hot-path failures log once per transition, with a count of what was held back."""
+
+import support  # noqa: F401 - initializes the host import path and device fakes
 import ast
 import asyncio
 import inspect
@@ -9,9 +11,9 @@ from unittest import mock
 
 import cfg_logging
 from source_checks import called_names, source_tree, string_constants
-from support import cfg, fanout, net, web, gnss, state
-from test_fanout import FakeWriter
-from test_http import FakeWriter as HttpWriter
+from support import fanout, net, web, gnss, state
+from fanout_fixtures import FakeWriter
+from http_fixtures import FakeWriter as HttpWriter
 
 
 def make_throttle(now, **kwargs):
@@ -161,7 +163,7 @@ class TestNtripUnexpectedError(unittest.TestCase):
         self.assertEqual(logged.call_count, 2)
 
     def test_run_uses_the_helper(self):
-        tree = source_tree(net.NtripClient.run)
+        tree = source_tree(net.NtripClient._run)
         self.assertIn("_log_unexpected_error", called_names(tree))
         self.assertFalse([s for s in string_constants(tree)
                           if s.startswith("Unexpected NTRIP error")])

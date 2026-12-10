@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.changelog-notes { display: grid; gap: var(--space-8); min-width: 0; }
+.changelog-notes p, .changelog-notes li { overflow-wrap: anywhere; line-height: 1.5; }
+.changelog-notes ul { margin: 0; padding-inline-start: 1.25rem; }

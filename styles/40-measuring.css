@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.measuring-view{display:grid;gap:var(--space-8);min-width:0;padding:var(--space-12)}
+.measuring-source,.measuring-rules,.measuring-time,.measuring-note,.measuring-rejected,.measuring-last-reject,.measuring-waiting{font-size:var(--text-size-12);overflow-wrap:anywhere}
+.measuring-view>.kit-metric b{font-size:var(--text-size-56);font-weight:600}
+.measuring-view.measuring-quality>.kit-metric b{font-size:var(--text-size-28)}
+.measuring-view p{margin:0}.measuring-hint{font-size:var(--text-size-14)}
+.measuring-samples{display:grid;gap:var(--space-4)}
+.measuring-samples li{display:grid;grid-template-columns:24px 24px minmax(0,1fr);gap:var(--space-4);width:100%;min-width:0;padding:var(--space-4) var(--space-8);font-size:var(--text-size-12)}
+.measuring-samples li>span:last-child{grid-column:3;font-size:var(--text-size-12);overflow-wrap:anywhere}
+.measuring-samples li>span:nth-last-child(2){min-width:0;overflow-wrap:anywhere}
+.measuring-view .measurement-means{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-4)}
+.measuring-view .measurement-means .kit-metric b{font-size:var(--text-size-14)}
+.measuring-failure{display:grid;grid-template-columns:24px minmax(0,1fr);gap:var(--space-8);padding:var(--space-8);border:2px solid var(--critical-strong);border-radius:var(--radius-10);background:var(--critical-surface);color:var(--critical-text)}
+.measuring-sheet{max-height:calc(100dvh - var(--space-16))}.measuring-sheet .sheet-form{display:flex;flex-direction:column;max-height:calc(100dvh - var(--space-16));overflow:hidden}
+.measuring-sheet .kit-sheet-content{overflow:auto;min-height:0}.measuring-sheet .sheet-actions{flex:none;grid-template-columns:1fr 1fr}
+.measuring-compact{padding:var(--space-8);gap:var(--space-4)}
+.measuring-compact>.kit-metric b{font-size:var(--text-size-20)}
+.measuring-compact>.measuring-hint,.measuring-compact>.measuring-rules,.measuring-compact>.measurement-cause,.measuring-compact>.measurement-means,.measuring-compact>.measuring-samples,.measuring-compact>.measuring-last-reject,.measuring-compact>.measuring-waiting{display:none}
+
+.measuring-view .measurement-state,.measuring-view .measurement-cause{font-weight:600}
+.measuring-sheet:focus-visible,.measuring-sheet .kit-sheet-content:focus-visible{outline:3px solid var(--focus);outline-offset:-3px}

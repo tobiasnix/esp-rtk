@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Model finite UART retention while a parser shares time with flash writes."""
+from support import RingUART
 import asyncio
 import unittest
 from unittest import mock
@@ -116,30 +117,9 @@ class TestGnssCooperativeDrain(unittest.IsolatedAsyncioTestCase):
         stop, received, now, turn_sizes = asyncio.Event(), [], [0], []
         previous_received = 0
 
-        class UART:
-            """A possible drop-new ring policy; not an ESP-IDF implementation."""
+        class UART(RingUART):
             def __init__(self):
-                self.buf = bytearray(wire[:3000])
-                self.source_offset, self.dropped, self.highwater = 3000, 0, 3000
-                self.read_times = []
-
-            def advance(self, milliseconds):
-                now[0] += milliseconds
-                end = min(len(wire), 3000 + (now[0] * 1820) // 1000)
-                arrived = wire[self.source_offset:end]
-                room = max(0, 16384 - len(self.buf))
-                self.buf.extend(arrived[:room])
-                self.dropped += max(0, len(arrived) - room)
-                self.source_offset = end
-                self.highwater = max(self.highwater, len(self.buf))
-
-            def any(self): return len(self.buf)
-
-            def read(self):
-                self.read_times.append(now[0])
-                value = bytes(self.buf)
-                self.buf.clear()
-                return value
+                super().__init__(wire, now)
 
         class Queue:
             def put_nowait(self, value): received.append(value); return True

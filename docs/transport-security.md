@@ -49,13 +49,12 @@ The one credential that does is the device code, which the portal QR code
 encodes as `http://<hostname>.local/#code=<device code>` (`web.py`); the
 web app reads it from the URL **fragment**, not a query string, so browsers
 neither send it to the server nor place it in a `Referer` header. Labels
-printed by earlier firmware encode `/setup#code=...`; that address keeps
-working until the fallback page is removed. This is why the label and its QR
-codes must not be published (see [onboarding.md](onboarding.md)).
+printed by earlier firmware encode `/setup#code=...`. The redirect to `/`
+lets the browser carry that fragment to the same sign-in page. Keep the label
+and its QR codes private (see [onboarding.md](onboarding.md)).
 
 State-changing requests additionally need the CSRF token from
-`GET /api/session` in the `X-CSRF-Token` header - the one HTML form endpoint,
-`/save`, also accepts it as a field - and an `Origin` header that matches the
+`GET /api/session` in the `X-CSRF-Token` header and an `Origin` header that matches the
 request host when the browser sends one. `Origin: null` is accepted only on
 the setup access point, only while the access state is `SETUP`, `RECOVERY`, or
 `APPLYING`, and only for the AP address or the device hostname, because some
@@ -68,17 +67,16 @@ Honest limits:
 
 - The rate limit is per client address. It slows a single guessing client; it
   does not stop an attacker who can vary the source address.
-- `config_token` is obsolete. It is still read from an old `config.json` and
-  persists across a firmware update - only a factory reset clears it - and
-  **no endpoint authorizes on a `?token=` parameter today**. `status_token`
-  was removed; an old value is ignored on load. An unauthenticated `/rtcm`
+- The obsolete `config_token` and `status_token` keys are ignored on load and
+  dropped on the next save. **No endpoint authorizes on a `?token=` parameter**.
+  An unauthenticated `/rtcm`
   request is answered `401` with `Administrator sign-in required.`
 
 ## The setup access point
 
 The access point uses `network.AUTH_WPA_WPA2_PSK` with a device-specific
-password. At start-up, a missing password, a password that equals the device
-code, and a legacy MAC-derived password are each replaced by a random one: 48
+password. At start-up, a missing password or a password that equals the device
+code is replaced by a random one: 48
 bits from `os.urandom` behind a fixed recognisable prefix (`cfg_factory.py`,
 `net.py`). A password is no longer derived from the MAC, because the AP MAC is
 the BSSID, it travels in every beacon, and the derivation is public in this
@@ -91,11 +89,18 @@ and it has to be changed in the portal.
 The access-point password is **not** cleared by a factory reset, so the Wi-Fi
 QR code on the label stays valid.
 
-Honest limit: when the password is generated, it is written to the log at
-`INFO` level. That line reaches the serial console and the RTC flight
-recorder, and the flight recorder is part of `/errors` and of the support
-package. The support package masks the Wi-Fi and NTRIP credentials, the device
-code, and the stream token, but not the access-point password.
+A generated password never passes through the log. The log line names only
+the reason and whether the value was saved; the value is printed once on the
+serial console, which nothing redirects into the RTC flight recorder or
+`errors.log` (no `os.dupterm`, no WebREPL). Afterwards the label page shows it.
+`/errors`, `/api/log`, and the support package mask the current access-point
+password, so clear-text lines that an older firmware left in the flight
+recorder or `errors.log` do not leave the device. The support package also
+masks the Wi-Fi and NTRIP credentials, the device code, and the stream token.
+
+Honest limit: only the current password is known to the device. A clear-text
+line about an earlier password that has since been replaced stays readable to
+an administrator in `/errors` and in the support package until it rotates out.
 
 ## Response headers
 
@@ -176,8 +181,9 @@ TCP, or USB.
   identity file, and the survey data are readable over the USB REPL. Physical
   possession of the device is full access.
 - **Backups.** A configuration backup contains the access-point password, the
-  device code, and the stored Wi-Fi and NTRIP credentials in clear text. Treat
-  it exactly like the credentials themselves.
+  device code, and the stored Wi-Fi and NTRIP credentials in clear text, and
+  says so with `"contains_plaintext_credentials": true`. Treat it exactly like
+  the credentials themselves.
 - **Diagnostic downloads.** See [field-diagnostics.md](field-diagnostics.md).
 - **Payloads.** NMEA, RTCM, and `$PESPS` pass through unchanged. The firmware
   does not sign, encrypt, or rewrite them.

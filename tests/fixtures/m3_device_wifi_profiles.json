@@ -1,0 +1,138 @@
+[
+  {
+    "name": "ordinary",
+    "config": {
+      "wifi_ssid": "Primary",
+      "wifi_networks": [
+        [
+          "Earlier",
+          ""
+        ],
+        [
+          "Connected",
+          ""
+        ]
+      ]
+    },
+    "api": {
+      "wifi_ssid": "Primary",
+      "wifi_networks": [
+        {
+          "ssid": "Earlier",
+          "password_set": false
+        },
+        {
+          "ssid": "Connected",
+          "password_set": false
+        }
+      ]
+    },
+    "profiles": [
+      "Primary",
+      "Earlier",
+      "Connected"
+    ],
+    "wifi": {
+      "profile": "network-3",
+      "role": "fallback",
+      "unseen": [
+        "network-2"
+      ],
+      "scan_age_sec": 120
+    },
+    "missing": "Earlier"
+  },
+  {
+    "name": "empty-primary",
+    "config": {
+      "wifi_ssid": "",
+      "wifi_networks": [
+        [
+          "Earlier",
+          ""
+        ],
+        [
+          "Connected",
+          ""
+        ]
+      ]
+    },
+    "api": {
+      "wifi_ssid": "",
+      "wifi_networks": [
+        {
+          "ssid": "Earlier",
+          "password_set": false
+        },
+        {
+          "ssid": "Connected",
+          "password_set": false
+        }
+      ]
+    },
+    "profiles": [
+      "Earlier",
+      "Connected"
+    ],
+    "wifi": {
+      "profile": "network-2",
+      "role": "fallback",
+      "unseen": [
+        "network-1"
+      ],
+      "scan_age_sec": 120
+    },
+    "missing": "Earlier"
+  },
+  {
+    "name": "duplicate-primary",
+    "config": {
+      "wifi_ssid": "Primary",
+      "wifi_networks": [
+        [
+          "Primary",
+          ""
+        ],
+        [
+          "Earlier",
+          ""
+        ],
+        [
+          "Connected",
+          ""
+        ]
+      ]
+    },
+    "api": {
+      "wifi_ssid": "Primary",
+      "wifi_networks": [
+        {
+          "ssid": "Primary",
+          "password_set": false
+        },
+        {
+          "ssid": "Earlier",
+          "password_set": false
+        },
+        {
+          "ssid": "Connected",
+          "password_set": false
+        }
+      ]
+    },
+    "profiles": [
+      "Primary",
+      "Earlier",
+      "Connected"
+    ],
+    "wifi": {
+      "profile": "network-3",
+      "role": "fallback",
+      "unseen": [
+        "network-2"
+      ],
+      "scan_age_sec": 120
+    },
+    "missing": "Earlier"
+  }
+]

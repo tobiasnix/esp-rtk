@@ -1,17 +1,359 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Map data and the GeoJSON and CSV export streams."""
+"""Map data, the GeoJSON and CSV export streams, and the raw store after a failed load."""
+import os
 import ujson
 import geo
 from pointstore import FlashSequence
 from tracking.common import MAP_MEASUREMENT_KEYS, SCHEMA_VERSION, _sample_counts, _utc_fields
-from tracking.frames import (CRS_NOTE, HEIGHT_REFERENCE, _assigned_tally, _assignment_count,
+from tracking.frames import (CRS_NOTE, HEIGHT_KEYS, HEIGHT_REFERENCE, _assigned_tally, _assignment_count,
                              _count_frame, _effective_frame, _frame_assignment,
                              _frame_assignment_error, _frame_properties, _height_fields,
                              _line_frame)
 from tracking.fixes import _coordinate_text, _distance_m
 
 
+# The raw survey store after a final failed load (#138 D8, R-70): a ustar
+# stream of the store files. Every byte goes through one reused 4-KiB buffer;
+# the files are only read. Retained: one (name, size) per admitted file.
+RAW_EXPORT_VERSION = 1
+RAW_CHUNK = 4096
+RAW_MAX_FILES = 256
+RAW_MAX_SKIPPED = 64
+RAW_NOTICE = "private survey data (coordinates and user text)"
+_ZERO = bytes(512)
+_ZERO_VIEW = memoryview(_ZERO)
+# ustar header bytes 100-123: mode 0644, uid 0, gid 0.
+_MODE_IDS = b"0000644\x000000000\x000000000\x00"
+_HEX = "0123456789abcdef"
+
+
+def _raw_name_ok(name):
+    """Printable ASCII without '/' or '\\', 1 to 100 bytes: one ustar name field."""
+    if not name or len(name) > 100:
+        return False
+    for char in name:
+        if char < " " or char > "~" or char == "/" or char == "\\":
+            return False
+    return True
+
+
+def _json_string(text):
+    """text as an ASCII-only JSON string; anything else is escaped."""
+    plain = True
+    for char in text:
+        if char < " " or char > "~" or char == '"' or char == "\\":
+            plain = False
+            break
+    if plain:
+        return '"' + text + '"'
+    parts = ['"']
+    for char in text:
+        if " " <= char <= "~" and char != '"' and char != "\\":
+            parts.append(char)
+            continue
+        code = ord(char)
+        if code > 0xffff:
+            code -= 0x10000
+            for unit in (0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff)):
+                parts.append("\\u" + _HEX[unit >> 12] + _HEX[(unit >> 8) & 15] +
+                             _HEX[(unit >> 4) & 15] + _HEX[unit & 15])
+        else:
+            parts.append("\\u" + _HEX[code >> 12] + _HEX[(code >> 8) & 15] +
+                         _HEX[(code >> 4) & 15] + _HEX[code & 15])
+    parts.append('"')
+    return "".join(parts)
+
+
+def _json_value(value):
+    """None, bools, ints, strings and dicts of them as ASCII-only JSON (sorted keys)."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return "%d" % value
+    if isinstance(value, dict):
+        return "{" + ",".join([_json_string(key) + ":" + _json_value(value[key])
+                               for key in sorted(value)]) + "}"
+    return _json_string(value if isinstance(value, str) else str(value))
+
+
+def _raw_skip(listing, name):
+    if len(listing["skipped"]) < RAW_MAX_SKIPPED:
+        listing["skipped"].append(name)
+    else:
+        listing["skipped_more"] += 1
+
+
+def _raw_add(listing, name, size):
+    if len(listing["files"]) < RAW_MAX_FILES:
+        listing["files"].append((name, size))
+    else:
+        _raw_skip(listing, name)
+
+
+def _raw_path(directory, name):
+    return name if directory == "." else directory + "/" + name
+
+
+def raw_store_listing(path, archives=False):
+    """The one listing of a raw export of the store at path (#138 D8); read-only.
+
+    files: (member name, size) of the admitted regular root files named
+    path's base + "." and, with archives, of base + ".archives/" (sorted, at
+    most RAW_MAX_FILES); the size is the one stat at listing time and limits
+    the member. skipped: other folders, names that are not printable ASCII
+    within the ustar name field, and files beyond the cap (at most
+    RAW_MAX_SKIPPED names, the rest counted in skipped_more). unreadable:
+    entries whose stat or folder listing failed. Only the root listing raises.
+    Folders are walked with os.ilistdir, one entry at a time: no whole folder is
+    held, only the admitted records up to the caps (#138 R-72)."""
+    directory, base = ".", path
+    if "/" in path:
+        directory, base = path.rsplit("/", 1)
+    prefix, archive_folder = base + ".", base + ".archives"
+    listing = {"directory": directory, "files": [], "skipped": [], "skipped_more": 0,
+               "unreadable": [], "archives": bool(archives)}
+    for item in os.ilistdir(directory or "/"):
+        name = item[0]
+        if not name.startswith(prefix):
+            continue
+        if not _raw_name_ok(name):
+            _raw_skip(listing, name)
+            continue
+        full = _raw_path(directory, name)
+        try:
+            info = os.stat(full)
+        except OSError:
+            _raw_unreadable(listing, name)
+            continue
+        if not info[0] & 0x4000:
+            _raw_add(listing, name, info[6])
+        elif name != archive_folder:
+            _raw_skip(listing, name)
+        elif archives:
+            _raw_list_archives(listing, name, full)
+    listing["files"].sort()
+    listing["skipped"].sort()
+    listing["unreadable"].sort()
+    return listing
+
+
+def _raw_unreadable(listing, name):
+    if len(listing["unreadable"]) < RAW_MAX_SKIPPED:
+        listing["unreadable"].append(name)
+    else:
+        listing["skipped_more"] += 1
+
+
+def _raw_list_archives(listing, name, full):
+    try:
+        entries = os.ilistdir(full)
+    except OSError:
+        _raw_unreadable(listing, name + "/")
+        return
+    for entry in entries:
+        item = entry[0]
+        member = name + "/" + item
+        if not _raw_name_ok(item):
+            _raw_skip(listing, member)
+            continue
+        try:
+            info = os.stat(full + "/" + item)
+        except OSError:
+            _raw_unreadable(listing, member)
+            continue
+        if info[0] & 0x4000:
+            _raw_skip(listing, member)
+        else:
+            _raw_add(listing, member, info[6])
+
+
+def _octal(buffer, offset, width, value):
+    """width octal digits of value at offset, then a NUL; no intermediate string."""
+    end = offset + width
+    buffer[end] = 0
+    while end > offset:
+        end -= 1
+        buffer[end] = 0x30 + (value & 7)
+        value >>= 3
+
+
+def _tar_header(buffer, head, name, size):
+    """One ustar regular-file header in buffer[0:512]; head is the view on it.
+
+    name is an admitted member name (ASCII): at most 100 bytes, or a folder
+    prefix and a name of at most 100 bytes."""
+    buffer[0:512] = _ZERO
+    encoded = name.encode()
+    if len(encoded) <= 100:
+        buffer[0:len(encoded)] = encoded
+    else:
+        cut = encoded.rfind(b"/")
+        buffer[345:345 + cut] = encoded[:cut]
+        buffer[0:len(encoded) - cut - 1] = encoded[cut + 1:]
+    buffer[100:124] = _MODE_IDS
+    _octal(buffer, 124, 11, size)
+    _octal(buffer, 136, 11, 0)                # mtime: the device clock may be unset
+    buffer[148:156] = b"        "
+    buffer[156] = 0x30                        # regular file
+    buffer[257:265] = b"ustar\x0000"
+    _octal(buffer, 148, 6, sum(head))
+    buffer[155] = 0x20
+
+
+def _text_member(buffer, view, head, name, pieces):
+    """A member whose content is the ASCII text pieces() yields, streamed through buffer.
+
+    pieces is called twice (size, then content) and must yield the same text."""
+    size = 0
+    for piece in pieces():
+        size += len(piece)
+    _tar_header(buffer, head, name, size)
+    yield head
+    fill = 0
+    for piece in pieces():
+        data = memoryview(piece.encode())
+        offset = 0
+        while offset < len(data):
+            take = len(data) - offset
+            if take > RAW_CHUNK - fill:
+                take = RAW_CHUNK - fill
+            buffer[fill:fill + take] = data[offset:offset + take]
+            fill += take
+            offset += take
+            if fill == RAW_CHUNK:
+                yield view
+                fill = 0
+    pad = -size % 512
+    if pad:
+        buffer[fill:fill + pad] = _ZERO_VIEW[:pad]
+    if fill + pad:
+        yield view[:fill + pad]
+
+
+def _names(names):
+    for index in range(len(names)):
+        yield ("," if index else "") + _json_string(names[index])
+
+
+def _lead_pieces(listing, info):
+    def pieces():
+        yield '{"format_version":%d,"content":%s' % (RAW_EXPORT_VERSION, _json_string(RAW_NOTICE))
+        for key in sorted(info):
+            yield ",%s:%s" % (_json_string(key), _json_value(info[key]))
+        yield ',"archives":%s,"files":[' % ("true" if listing["archives"] else "false")
+        files = listing["files"]
+        for index in range(len(files)):
+            yield '%s{"name":%s,"size":%d}' % ("," if index else "",
+                                              _json_string(files[index][0]), files[index][1])
+        yield '],"skipped":['
+        yield from _names(listing["skipped"])
+        yield '],"skipped_more":%d}' % listing["skipped_more"]
+    return pieces
+
+
+def _end_pieces(short, unreadable):
+    def pieces():
+        yield '{"complete":%s,"short":[' % ("false" if short or unreadable else "true")
+        yield from _names(short)
+        yield '],"unreadable":['
+        yield from _names(unreadable)
+        yield "]}"
+    return pieces
+
+
+def raw_tar_chunks(listing, info):
+    """The ustar stream of a raw_store_listing, chunk by chunk (#138 D8).
+
+    Members: RAW-EXPORT.json (format version, content notice, info such as
+    boot_id and tracking_startup, the listing, skipped names), every listed
+    file at exactly its listed size (a file that grew is cut; a shorter or
+    unreadable one is zero-padded and named), RAW-EXPORT-END.json (complete,
+    short and unreadable names), then the end-of-archive blocks. Every chunk
+    is a memoryview of at most RAW_CHUNK bytes in the one reused buffer (or
+    the zero block), so the caller writes (copies) it before asking for the
+    next. Files are only opened for reading and closed again, also when the
+    caller stops early."""
+    buffer = bytearray(RAW_CHUNK)
+    view = memoryview(buffer)
+    head = view[:512]
+    yield from _text_member(buffer, view, head, "RAW-EXPORT.json", _lead_pieces(listing, info))
+    directory = listing["directory"]
+    short, unreadable = [], list(listing["unreadable"])
+    for name, size in listing["files"]:
+        _tar_header(buffer, head, name, size)
+        yield head
+        sent, source = 0, None
+        try:
+            source = open(_raw_path(directory, name), "rb")
+            while sent < size:
+                count = source.readinto(buffer)
+                if not count:
+                    break
+                if count > size - sent:
+                    count = size - sent               # grown since the listing: cut
+                sent += count
+                yield view if count == RAW_CHUNK else view[:count]
+        except OSError:
+            unreadable.append(name)
+        finally:
+            if source is not None:
+                source.close()
+        owed = size - sent
+        if owed:
+            short.append(name)
+        owed += -size % 512                           # zeros still owed, block padding included
+        zeros = _ZERO_VIEW
+        if owed > 512:
+            buffer[0:512] = _ZERO
+            for offset in range(512, RAW_CHUNK, 512):
+                buffer[offset:offset + 512] = _ZERO
+            zeros = view
+        while owed:
+            part = owed if owed < len(zeros) else len(zeros)
+            yield zeros if part == len(zeros) else zeros[:part]
+            owed -= part
+    unreadable.sort()
+    yield from _text_member(buffer, view, head, "RAW-EXPORT-END.json",
+                            _end_pieces(short, unreadable))
+    yield _ZERO_VIEW
+    yield _ZERO_VIEW
+
+
 class ExportMixin:
+    def raw_export_refusal(self, safe_mode=False, attempt=None):
+        """None when the raw store may be read now (#138 D8, R-70), else the refusal code.
+
+        Eligible only in a final failed start-up: the start-up task beats in its
+        error (final_load_failure names that attempt; safe mode never starts
+        it), the survey is not loaded, no restore is pending or running, and
+        no journal or point-store writer exists (an open writer is refused,
+        never flushed or closed). attempt: the final attempt an export
+        started in; a later attempt (a supervisor restart) ends it."""
+        if self._loaded:
+            return "survey_ready"
+        if self._install_pending:
+            return "restore_install_pending"
+        if not (self.final_load_failure or safe_mode):
+            return "survey_loading"
+        if attempt is not None and self.final_load_failure != attempt:
+            return "survey_loading"
+        if self.maintenance_active():
+            return "storage_busy"
+        if self._journal_writer is not None or self.point_store._writer is not None:
+            return "survey_writer_open"
+        return None
+
+    def iter_raw_store_tar(self, archives=False, info=None):
+        """The raw store files as ustar chunks (raw_tar_chunks); the listing is taken now.
+
+        Only path names of this tracker are used: it works on a tracker that
+        never loaded (a failed load, safe mode) and touches none of its state."""
+        return raw_tar_chunks(raw_store_listing(self.path, archives), info or {})
+
     @staticmethod
     def _map_measurement(measurement):
         measurement = measurement or {}
@@ -46,38 +388,39 @@ class ExportMixin:
                 return
         # Capture the population before yielding; points appended while a map
         # is transmitted are subsequently available through its revision delta.
-        lines = [(line, len(line["coordinates"]), self._iter_line_summary(line))
-                 for line in project["lines"]]
+        # A preview must never rebuild a summary from every flash vertex.
+        # Summary preparation has its own cooperative path. A missing/stale
+        # length is explicitly unknown until that path has caught up.
+        lines = []
+        for line in project["lines"]:
+            count = len(line["coordinates"])
+            summary = line.get("_summary") or {}
+            length = (round(float(summary["length_m"]), 3)
+                      if summary.get("vertex_count") == count and
+                      summary.get("length_m") is not None else
+                      0.0 if count < 2 else None)
+            lines.append((line, count, {"id": line["id"], "name": line["name"],
+                          "state": line["state"], "vertex_count": count, "length_m": length}))
         points = list(project["points"][-limit:])
         point_count = len(project["points"])
         revision = self._event_sequence
         truncated = False
         yield '{"project_id":%s,"revision":%s,"lines":[' % (
             ujson.dumps(project["id"]), revision)
-        for line_index, (line, count, summary_steps) in enumerate(lines):
+        for line_index, (line, count, metadata) in enumerate(lines):
             if line_index:
                 yield ","
-            try:
-                for summary in summary_steps:
-                    if summary is None:
-                        yield " "
-            finally:
-                summary_steps.close()
             coordinates = line["coordinates"]
             step = max(1, count // limit)
             selected_count = (count + step - 1) // step
             start = max(0, selected_count - limit) * step
             truncated = truncated or min(selected_count, limit) < count
-            metadata = {"id": summary["id"], "name": summary["name"],
-                        "state": summary["state"], "vertex_count": count,
-                        "length_m": summary["length_m"]}
             yield ujson.dumps(metadata)[:-1] + ',"coordinates":['
-            rows = (coordinates.store.iter_line(coordinates.line_id, start, count, step,
-                                                include_measurement=False)
+            rows = (coordinates.store.iter_map_coordinates(coordinates.line_id, start, count, step)
                     if isinstance(coordinates, FlashSequence) else None)
             try:
                 for index in range(start, count, step):
-                    coordinate = next(rows)["coordinate"] if rows is not None else coordinates[index]
+                    coordinate = next(rows) if rows is not None else coordinates[index]
                     yield ("," if index != start else "") + ujson.dumps(coordinate)
             finally:
                 if rows is not None:
@@ -311,7 +654,7 @@ class ExportMixin:
             raise ValueError("Project not found.")
         assignment = _frame_assignment(project)
         in_scope = assignment["points"][0] if assignment else 0
-        rows = ["id,type,name,longitude,latitude,altitude_msl_m,altitude_ellipsoid_m,geoid_separation_m,antenna_height_m,ground_height_msl_m,height_reference,line_id,chainage_m,lateral_offset_m,side,fix_status,satellites,hdop,correction_age_sec,samples,rtk_fixed_samples,horizontal_max_deviation_m,vertical_max_deviation_m,gst_samples,gst_horizontal_sigma_mean_m,gst_horizontal_sigma_max_m,gst_vertical_sigma_mean_m,gst_vertical_sigma_max_m,station_id,ntrip_mount,reference_frame,reference_frame_epoch,reference_frame_source,gate_profile,precision,recorded_at,recorded_at_utc,clock_unsynced,note"]
+        rows = ["id,type,name,longitude,latitude," + ",".join(HEIGHT_KEYS) + ",line_id,chainage_m,lateral_offset_m,side,fix_status,satellites,hdop,correction_age_sec,samples,rtk_fixed_samples,horizontal_max_deviation_m,vertical_max_deviation_m,gst_samples,gst_horizontal_sigma_mean_m,gst_horizontal_sigma_max_m,gst_vertical_sigma_mean_m,gst_vertical_sigma_max_m,station_id,ntrip_mount,reference_frame,reference_frame_epoch,reference_frame_source,gate_profile,precision,recorded_at,recorded_at_utc,clock_unsynced,note"]
         def quote(value, numeric=False):
             text = "" if value is None else str(value)
             # Numbers keep their minus sign; the prefix only guards text cells.

@@ -1,13 +1,34 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Common Raw-REPL layer for the board tools. Up to now, the same code was in the repository four times - in pull.py, push.py, mpexec.py and nmea.py. A correction had to be made four times each time; that's exactly what the commit was to "Secure tools against the watchdog". Two quirks of this environment are built in here: * No tcflush/reset_input_buffer - this throws it on this USB-CDC in the EIO container. The input is instead blanked. * The soft reboot dance when entering the Raw-REPL. It stops the running application and jumps over boot.py/main.py, so that the board remains operable even when it is hanging in a reboot loop.
-"""
+"""Serial Raw REPL primitives shared by the host tools.
+
+Entering raw REPL stops the application with a soft reboot that skips main.py.
+Input is drained without tcflush because some USB CDC drivers reject that call.
+Device code errors are distinct from transport errors and are never retried."""
 import os
 import time
+import sys
 
 import serial
 
-from espport import resolve_port
+from espport import resolve_port, require_device_access
+
+
+COMMAND_TIMEOUT_S = 15  # File operations normally finish within one Raw REPL round trip.
+SOFT_REBOOT_TIMEOUT_S = 6  # USB CDC may disappear briefly during a soft reboot.
+DEFAULT_ATTEMPTS = 5  # Recover from the short USB disconnects around board restarts.
+RETRY_DELAY_S = 1.5  # Let the board finish its initial reboot before reconnecting.
+PORT_WAIT_ATTEMPTS = 40  # Together with the interval, wait up to twenty seconds for USB.
+PORT_WAIT_INTERVAL_S = 0.5
+RESET_SETTLE_S = 0.5  # Give machine.reset time to disconnect before closing CDC.
+DEFAULT_WDT_TIMEOUT_MS = 90000  # Bound an abandoned transfer's application downtime.
+
+
+class DeviceError(RuntimeError):
+    """An exception returned by device code; never safe to retry automatically."""
+
+
+class TransportError(RuntimeError):
+    """Raw REPL framing or timeout failure."""
 
 
 class RawRepl:
@@ -18,16 +39,21 @@ class RawRepl:
         self.baud = baud
         self.timeout = timeout
         self.ser = None
+        # Set by enter_raw(): True only when the soft-reboot banner was read, so
+        # the application is known to be stopped (the fence drill requires it).
+        self.soft_rebooted = False
 
     # --- Connection ---------------------------------------------------------
 
     def open(self):
+        require_device_access()
         self.ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
         return self
 
     def connect_raw(self):
-        """Opening, entering Raw-REPL, deactivating watchdog - on a train. If you only call open() sits in the normal REPL: ex() does not get OK there and fails silently if the caller removes the exception.
-        """
+        """Open the serial connection, enter raw REPL, and extend the watchdog deadline.
+
+        Calling open() alone leaves the board in its current REPL mode."""
         self.open()
         self.enter_raw()
         self.defuse_wdt()
@@ -48,52 +74,88 @@ class RawRepl:
         except Exception:
             pass
 
-    # --- Grundoperationen ---------------------------------------------------
+    # --- Basic operations ---------------------------------------------------
 
     def drain(self):
-        """Entrance empty WITHOUT tcflush."""
+        """Discard pending input without using tcflush or reset_input_buffer."""
         previous_timeout = self.ser.timeout
         self.ser.timeout = 0.2
         while self.ser.read(256):
             pass
         self.ser.timeout = previous_timeout
 
-    def read_until(self, expected, tot=15):
+    def read_until(self, expected, timeout=COMMAND_TIMEOUT_S):
         buf = b""
-        ende = time.time() + tot
+        deadline = time.time() + timeout
         while not buf.endswith(expected):
             c = self.ser.read(1)
             if c:
                 buf += c
-            elif time.time() > ende:
-                raise RuntimeError("Timeout; expected %r, last received %r"
+            elif time.time() > deadline:
+                raise TransportError("Timeout; expected %r, last received %r"
                                    % (expected, buf[-80:]))
         return buf
 
-    def ex(self, cmd, timeout=15):
-        """execute code and return the output. timeout applies to the waiting time for the end of the output. The default value is sufficient for file operations; longer running code (series of measurements, recordings) needs more.
-        """
+    def start(self, cmd):
+        """Submit code and consume its raw REPL acknowledgement."""
         self.ser.write(cmd.encode() + b"\x04")
         ack = self.ser.read(2)
         if ack != b"OK":
-            raise RuntimeError("expected OK, received %r" % ack)
-        out = self.read_until(b"\x04", timeout)[:-1]
-        err = self.read_until(b"\x04", timeout)[:-1]
-        self.read_until(b">", timeout)
-        if err:
-            raise RuntimeError(err.decode("utf-8", "replace"))
-        return out
+            raise TransportError("expected OK, received %r" % ack)
+
+    def finish(self, timeout=COMMAND_TIMEOUT_S, *, stdout=b"", stdout_complete=False,
+               error_timeout=None):
+        """Collect stdout, device stderr, and the final prompt after start().
+
+        A caller observing a ready marker can supply already-read stdout. If it
+        consumed the stdout terminator too, stdout_complete avoids reading it twice.
+        """
+        if not stdout_complete:
+            stdout += self.read_until(b"\x04", timeout)[:-1]
+        error_timeout = timeout if error_timeout is None else error_timeout
+        error = self.read_until(b"\x04", error_timeout)[:-1]
+        if error:
+            try:
+                self.read_until(b">", error_timeout)
+            except (TransportError, OSError, serial.SerialException):
+                # Known device stderr must never become a retryable prompt failure.
+                pass
+            raise DeviceError(error.decode("utf-8", "replace"))
+        self.read_until(b">", error_timeout)
+        return stdout
+
+    def read_to_marker(self, marker, timeout):
+        """Return (stdout, completed) at a marker or the stdout terminator."""
+        output = b""
+        deadline = time.time() + timeout
+        while not (output.endswith(marker) or output.endswith(b"\x04")):
+            chunk = self.ser.read(1)
+            if chunk:
+                output += chunk
+            if time.time() > deadline:
+                error = TransportError("Timeout waiting for output marker %r" % marker)
+                error.output = output
+                raise error
+        complete = output.endswith(b"\x04")
+        return (output[:-1] if complete else output), complete
+
+    def ex(self, cmd, timeout=COMMAND_TIMEOUT_S):
+        """Execute code and return stdout, preserving the standard raw REPL framing."""
+        self.start(cmd)
+        return self.finish(timeout)
 
     def send_nowait(self, cmd):
-        """Send code without waiting for output. Needy for everything that leaves the board: machine.reset(), machine.bootloader().
-        """
+        """Submit code without waiting for acknowledgement or output.
+
+        Use this for reset and bootloader commands that disconnect the board."""
         self.ser.write(cmd.encode() + b"\x04")
 
-    # --- Einstieg -----------------------------------------------------------
+    # --- Entering the raw REPL -----------------------------------------------------------
 
     def enter_raw(self):
         """The soft reboot stops the application and jumps over main.py.
         """
+        self.soft_rebooted = False
         self.ser.write(b"\r\x03\x03")
         time.sleep(0.2)
         self.drain()
@@ -101,17 +163,22 @@ class RawRepl:
         self.read_until(b"raw REPL; CTRL-B to exit\r\n>")
         try:
             self.ser.write(b"\x04")
-            self.read_until(b"soft reboot\r\n", 6)
-            self.read_until(b"raw REPL; CTRL-B to exit\r\n>", 6)
+            self.read_until(b"soft reboot\r\n", SOFT_REBOOT_TIMEOUT_S)
+            self.soft_rebooted = True
+            self.read_until(b"raw REPL; CTRL-B to exit\r\n>", SOFT_REBOOT_TIMEOUT_S)
         except RuntimeError:
             # If CDC briefly disappears, enter Raw REPL again.
             self.drain()
             self.ser.write(b"\r\x03\x03\r\x01")
             self.read_until(b"raw REPL; CTRL-B to exit\r\n>")
 
-    def defuse_wdt(self, timeout_ms=90000):
-        """Boost the watchdog timeout. The application activates a 15-s hardware WDT. The application survives the soft reboot into the Raw-REPL - without this intervention, so the board resets in the middle of longer actions (transmit file, read NMEA). Switching off on the ESP32 is not, only delay. Side effect: no application runs after the set deadline by itself - and thus starts the board again in main.py. Until then, the device is completely dead: no Wi-Fi, no BLE, no AP. Therefore, 90 seconds and no more - the longest measured operation (pull.py) takes 16 seconds. And therefore the tools set the board back on its own at the end, instead of waiting the deadline. Exactly this reset logs on as WDT and so for the application, the next reset is marked as planned. The marking applies exactly once - the subsequent start consumes it.
-        """
+    def defuse_wdt(self, timeout_ms=DEFAULT_WDT_TIMEOUT_MS):
+        """Extend the hardware watchdog deadline while the application is paused.
+
+        The ESP32 watchdog cannot be disabled. The default deadline is 90 seconds;
+        callers may select a longer deadline and long-running device loops may feed it.
+        Without a final reset, the application remains unavailable until that deadline.
+        Mark the eventual reset as planned so it does not count as a failed boot."""
         try:
             self.ex("from machine import WDT\nWDT(0, %d)\n" % timeout_ms)
         except Exception:
@@ -119,50 +186,55 @@ class RawRepl:
         self.mark_planned_reset()
 
     def mark_planned_reset(self):
-        """Put Planned.reset on the board."""
+        """Write the one-shot planned.reset marker consumed by the next boot."""
         try:
             self.ex("f=open('planned.reset','w')\nf.write('1')\nf.close()")
         except Exception:
             pass
 
     def reset_board(self):
-        """Hard restart so that the application starts again immediately. Without this, the board stops after a transmission in the REPL until the upset watchdog closes - i.e. up to five minutes. Planned.reset() is set beforehand: machine.reset() logs on the ESP32-S3 as HARD and is therefore indistinguishable from a panic reset. Without the marking, the application would count any developer reset as a false start and go into safe mode after five transmissions.
-        """
+        """Restart the application immediately and mark the reset as planned.
+
+        A developer reset must not increment the application's failed-boot counter.
+        Otherwise the board remains in REPL until the configured watchdog deadline."""
         self.mark_planned_reset()
         try:
             self.send_nowait("import machine\nmachine.reset()")
-            time.sleep(0.5)
+            time.sleep(RESET_SETTLE_S)
         except Exception:
             pass
 
 
-def with_retry(operation, port=None, versuche=5, pause=1.5, name="Aktion",
-               restart=True, wdt_timeout_ms=90000):
-    """Runs work(repl) and repeats when connection is disconnected. The native USB-CDC disappears briefly when the board is rebooted; without repetition any longer transmission fails. work gets an open RawRepl in the Raw-REPL with deactivated watchdog and returns any value. restart=True restarts the board afterwards. This is more important than it sounds: the Raw-REPL holds the application, and until the deactivated watchdog closes, the device is NOT reachable - no Wi-Fi, no BLE, no configuration AP. If you do not want to do this (for example, to examine the state in the REPL), restart=false and then have to reset itself.
-    """
-    repl = None
-    for versuch in range(1, versuche + 1):
+def with_retry(operation, port=None, attempts=DEFAULT_ATTEMPTS, pause=RETRY_DELAY_S, name="action",
+               restart=True, wdt_timeout_ms=DEFAULT_WDT_TIMEOUT_MS):
+    """Run operation(repl), retrying transport failures on the selected serial port.
+
+    Every attempt enters raw REPL and extends the watchdog deadline. DeviceError
+    and caller errors propagate immediately. A successful operation restarts the
+    application unless restart=False, which leaves it paused in the normal REPL.
+    The serial connection closes after every attempt, including failed operations."""
+    repl = RawRepl(port)
+    for attempt in range(1, attempts + 1):
         try:
-            repl = RawRepl(port).open()
+            repl.open()
             repl.enter_raw()
             repl.defuse_wdt(wdt_timeout_ms)
-            ergebnis = operation(repl)
+            result = operation(repl)
             if restart:
                 repl.reset_board()
             else:
                 repl.leave_raw()
-            repl.close()
-            return ergebnis
-        except (RuntimeError, OSError, serial.SerialException) as e:
+            return result
+        except (TransportError, OSError, serial.SerialException) as e:
             print("%s: attempt %d/%d failed: %s"
-                  % (name, versuch, versuche, e))
-            if repl:
-                repl.close()
-            if versuch == versuche:
+                  % (name, attempt, attempts, e), file=sys.stderr)
+            if attempt == attempts:
                 raise
-            time.sleep(pause)
-            # Waiting for the device node to return.
-            for _ in range(40):
-                if os.path.exists(RawRepl(port).port):
-                    break
-                time.sleep(0.5)
+        finally:
+            repl.close()
+        time.sleep(pause)
+        # Keep the original selection while the device node returns after reboot.
+        for _ in range(PORT_WAIT_ATTEMPTS):
+            if os.path.exists(repl.port):
+                break
+            time.sleep(PORT_WAIT_INTERVAL_S)

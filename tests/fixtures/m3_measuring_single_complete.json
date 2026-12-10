@@ -1,0 +1,24 @@
+{
+  "active": false,
+  "collected": 0,
+  "total": 1,
+  "mean_h_sigma_m": null,
+  "mean_v_sigma_m": null,
+  "mean_alt_m": null,
+  "cancelled": false,
+  "waiting_reasons": [],
+  "rejected_samples": 0,
+  "mode": "fixed",
+  "phase": "complete",
+  "elapsed_sec": 0,
+  "samples": [
+    {
+      "h_sigma_m": 0.01,
+      "v_sigma_m": 0.02,
+      "qual": 4
+    }
+  ],
+  "limit_sec": null,
+  "last_reject_reason": 0,
+  "last_rejected_reasons": []
+}

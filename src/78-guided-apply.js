@@ -75,7 +75,7 @@ function apiFailure(error){
   return{status,code:typeof failure.code==="string"?failure.code:null,reasons:Array.isArray(failure.reasons)?failure.reasons.filter(reason=>typeof reason==="string"):null,definitive,uncertain:!definitive};
 }
 // Restart and result logic: a restart shows as a new boot id, a result belongs to a request only by its apply id.
-const CONFIG_ROUTE="device/connections/internet",FIELD_SETUP_ROUTE="measure/setup",RESTART_MARKER_KEY="rtk-restart-watch";
+const CONFIG_ROUTE="device/connections/edit",FIELD_SETUP_ROUTE="measure/setup",RESTART_MARKER_KEY="rtk-restart-watch";
 const RESTART_TIMING={probeMs:2000,probeTimeoutMs:3000,requestTimeoutMs:3000,backNoticeMs:1500,backDeadlineMs:90000,notRestartedMs:20000,resultDeadlineMs:90000,settleDeadlineMs:60000,ntripObserveMs:30000,ntripSettleMs:2000,markerMaxAgeMs:600000};
 // Top-level marker fields (sessionStorage, this tab only); `attempt` keeps key names plus RESTART_MARKER_FIELDS.
 const RESTART_MARKER_KEYS=["kind","route","started_ms","phase","apply_id","boot_id","uncertain","target_ssid","host","attempt","sections","kept","result","outcome"];
@@ -87,10 +87,8 @@ function newApplyId(random){return Array.from((random||(n=>crypto.getRandomValue
 function restartAnswerAccepted(kind,payload){return Object.prototype.hasOwnProperty.call(RESTART_ANSWER_FLAGS,kind)&&plainObject(payload)&&payload[RESTART_ANSWER_FLAGS[kind]]===true;}
 function restoreScope(payload){const answer=plainObject(payload)?payload:{};return{sections:stringItems(answer.sections),kept:stringItems(answer.kept)};}
 // Wi-Fi verdict codes of net.py and cfg.py; the texts complete "Not applied: {cause}."
-const CONFIG_FAILURE_CAUSES={access_point_not_found:["ui.guided_cause_access_point_not_found","the Wi-Fi network was not found"],authentication_failed:["ui.guided_cause_authentication_failed","the Wi-Fi password was rejected"],association_failed:["ui.guided_cause_association_failed","the device could not join the Wi-Fi network"],connection_timeout:["ui.guided_cause_connection_timeout","the connection attempt timed out"],connection_lost:["ui.guided_cause_connection_lost","the connection was lost during the check"],apply_interrupted:["ui.guided_cause_apply_interrupted","a restart interrupted the check"],setup_mode:["ui.guided_cause_setup_mode","the device started in setup mode before the check"],storage_error:["ui.guided_cause_storage_error","the device could not store the change"]};
-function failureCause(code){const cause=Object.prototype.hasOwnProperty.call(CONFIG_FAILURE_CAUSES,code)?CONFIG_FAILURE_CAUSES[code]:null;return cause?tr(cause[0],cause[1]):tr("ui.guided_cause_unknown","unknown cause ({code})",{code:String(code??"?")});}
-// Symbol of a step state; the panel always shows it next to the step name and its detail, never as colour alone.
-const CONFIG_STEP_MARKS={ok:"✓",wait:"…",off:"○",fail:"✕"};
+const CONFIG_FAILURE_CAUSES={access_point_not_found:"ui.guided_cause_access_point_not_found",authentication_failed:"ui.guided_cause_authentication_failed",association_failed:"ui.guided_cause_association_failed",connection_timeout:"ui.guided_cause_connection_timeout",connection_lost:"ui.guided_cause_connection_lost",apply_interrupted:"ui.guided_cause_apply_interrupted",setup_mode:"ui.guided_cause_setup_mode",storage_error:"ui.guided_cause_storage_error"};
+function failureCause(code){const cause=Object.prototype.hasOwnProperty.call(CONFIG_FAILURE_CAUSES,code)?CONFIG_FAILURE_CAUSES[code]:null;return cause?tr(cause):tr("ui.guided_cause_unknown","unknown cause ({code})",{code:String(code??"?")});}
 function restartStepLabel(step){return step==="wifi"?tr("ui.guided_step_wifi","Wi-Fi"):step==="storage"?tr("ui.guided_step_storage","Survey storage"):step==="ntrip"?"NTRIP":"HTTP";}
 // A parked client (retry limit) only tries again after a saved caster change, a Wi-Fi loss or a restart: fail, not wait.
 function ntripStep(live){
@@ -123,6 +121,13 @@ function stepsSettled(steps){return Array.isArray(steps)&&steps.length>0&&steps.
 // Only a different boot id proves a restart; uptime does not (a fresh process may keep its id).
 function bootChanged(marker,live){const id=live&&live.system?live.system.boot_id:undefined;return typeof id==="string"?id!==marker.boot_id:null;}
 // A final result is this request's only with the same apply id; any other final result is merely observed.
+// The time of a stored result (#119): only for the same device start, two finite uptimes taken as they are and a finite
+// arrival time of the live answer read with it; otherwise no time is claimed.
+function configResultTime(result,live,liveAtMs){const system=live&&plainObject(live.system)?live.system:{},then=result&&result.uptime_sec,now=system.uptime_sec;if(typeof system.boot_id!=="string"||!result||result.boot_id!==system.boot_id||!Number.isFinite(then)||!Number.isFinite(now)||now<then||!Number.isFinite(liveAtMs)||liveAtMs<=0)return null;return new Date(liveAtMs-(now-then)*1000);}
+// #119 V3: until the session is back the list is HTTP and the sign-in that lies ahead; only in "back" does the sign-in run.
+function restartPanelRows(steps,phase,hasOutcome){const before=!hasOutcome&&!["verifying","settling","final"].includes(phase),rows=before?[steps[0],{step:"signin",state:"wait",detail:phase==="back"?tr("restart.signin_detail","Your session ended. Sign in to continue checking."):tr("restart.signin_ahead","The session ends with the restart. After signing in with the device code this check continues.")}]:steps.slice();return{before,rows,active:rows.find(item=>item.state==="wait"&&(item.step!=="signin"||phase==="back"))};}
+// What the action bar shows for the caster steps; reads the projected rows and the live trial, decides nothing about them.
+function ntripDockView({rows,trial,begun,closed,busy,retryHidden}){const running=trial?.state==="running",reverted=trial?.state==="reverted",active=rows.some(row=>row.state==="active"),shown=Boolean(begun||running||reverted&&!closed||!retryHidden);return{shown,endpoint:running?trial.previous_label||"—":null,edit:Boolean(begun&&!busy&&rows.some(row=>row.state==="fail")),close:Boolean(!busy&&(begun?!active||!retryHidden:reverted&&!closed)),covered:Boolean(shown&&active&&busy)};}
 function judgeConfigResult(marker,result){
   const status=plainObject(result)?result.status:null;
   if(status!=="connected"&&status!=="failed")return{state:"none"};
@@ -220,7 +225,7 @@ function restartOutcomeView(outcome,marker,context){
   if(state==="not_restarted")return view(state,facts.uncertain||own.uncertain?tr("ui.guided_outcome_not_restarted_uncertain","It is not clear whether the device received the request; it did not restart."):tr("ui.guided_outcome_not_restarted","The device did not restart; the change is not applied yet."),[],own.kind==="apply"?["retry_apply","close"]:["close"]);
   if(state==="done")return view(state,tr("ui.guided_outcome_done","Restart complete."),steps(),["close"]);
   if(state==="restart_observed")return view(state,tr("ui.guided_outcome_restart_observed","A restart was observed. The answer to the request was lost, so it is not certain that this request caused it."),steps(),["close"]);
-  if(state==="open")return view(state,tr("ui.guided_outcome_open","No final result yet. The steps above show the current state; reload this page later."),[],["close"]);
+  if(state==="open")return view(state,tr("restart.open","No final result yet. Reload this page later to check the device."),[],["close"]);
   const phase=seen.phase||own.phase||"restarting";
   if(phase==="resuming")return view(phase,tr("ui.guided_phase_resuming","Checking whether the device restarted …"),[],[]);
   if(phase==="back")return view(phase,tr("ui.guided_phase_back","The device is reachable again – sign in to see the result."),[],[]);
@@ -282,7 +287,7 @@ async function watchRestart(marker,deps){
   for(;;){
     if(marker.phase==="restarting"){
       const answer=await probe();now=deps.now();if(!deps.alive())return null;
-      seen.probe=answer;seen.live=null;
+      seen.probe=answer;seen.live=null;seen.steps=restartSteps(null,answer!=="unreachable");
       if(answer==="authenticated"){seen.live=await ask(deps.live);now=deps.now();if(!deps.alive())return null;}
       if(bootChanged(marker,seen.live)===false){if(seen.sameBootSinceMs===null)seen.sameBootSinceMs=now;}
       else seen.sameBootSinceMs=null;
@@ -321,7 +326,7 @@ async function watchRestart(marker,deps){
     if(next.phase==="final")return finish(next.outcome);
     await deps.sleep(t.probeMs);now=deps.now();if(!deps.alive())return null;
     const live=await ask(deps.live);now=deps.now();if(!deps.alive())return null;
-    if(live){seen.live=live;seen.steps=restartSteps(live,true);}
+    seen.live=live;seen.steps=restartSteps(live,live!==null);
     if(restartOutcome(marker,seen,now).phase!=="final")show(marker.result);
   }
 }

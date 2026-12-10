@@ -11,6 +11,7 @@ socket cannot delay the others.
 import uasyncio as asyncio
 import time
 
+from access import constant_time_equal
 from cfg import CONFIG, log
 from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle, throttle_note
 from state import SimpleQueue, app, shutdown_event
@@ -42,18 +43,6 @@ TCP_BATCH_SENTENCES = 16
 # Match the UART parser's bounded catch-up turns. TCP can hold sixteen normal
 # NMEA sentences in one write, including sentences longer than 64 bytes.
 NMEA_WORK_BATCH_SENTENCES = 16
-
-
-def _secret_equal(left, right):
-    """Comparison without premature termination in the case of a wrong sign."""
-    left = left if isinstance(left, bytes) else str(left or "").encode()
-    right = right if isinstance(right, bytes) else str(right or "").encode()
-    difference = len(left) ^ len(right)
-    for index in range(max(len(left), len(right))):
-        a = left[index] if index < len(left) else 0
-        b = right[index] if index < len(right) else 0
-        difference |= a ^ b
-    return difference == 0
 
 
 def _max_clients():
@@ -99,7 +88,7 @@ async def _authenticate_client(reader, writer, started_ms=None):
         line = bytes(raw).strip()
         supplied = line[5:] if line.startswith(b"AUTH ") else b""
         expected = (app.identity or {}).get("stream_token", "")
-        if not expected or not _secret_equal(supplied, expected):
+        if not expected or not constant_time_equal(supplied, expected):
             app.stats["tcp_auth_failures"] = app.stats.get("tcp_auth_failures", 0) + 1
             writer.write(b"ERR AUTH\r\n")
             await asyncio.wait_for(writer.drain(),
@@ -443,9 +432,9 @@ async def nmea_tcp_task():
                     raise
                 log("WARN", "GNSS", "Legacy-NMEA-Port %d unavailable: %s"
                     % (port, e))
-        aktive_ports = [port for port, _srv in servers]
+        active_ports = [port for port, _srv in servers]
         log("INFO", "GNSS", "NMEA-TCP listening on port(s) %s."
-            % ", ".join(str(p) for p in aktive_ports))
+            % ", ".join(str(p) for p in active_ports))
         while not shutdown_event.is_set():
             await asyncio.sleep(1)
     finally:

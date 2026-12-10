@@ -3,214 +3,346 @@
 
 The route helpers run under Node straight from the single-line declarations of app.js.
 """
+
+from navigation_fixtures import (
+    APP_JS,
+    APP_LINES,
+    AREA_PREFIXES,
+    DEVICE_STATUS,
+    EXPORT_PREFIXES,
+    EXPORT_STUBS,
+    GATE_VALUES,
+    HISTORY_PREFIXES,
+    HISTORY_STUBS,
+    LIBRARY_CACHE_PREFIXES,
+    LIBRARY_STUBS,
+    LIBRARY_TRACKING,
+    METHOD_PREFIXES,
+    PROJECT_ACTION_STUBS,
+    PROJECT_MENU_PREFIXES,
+    PROJECT_MENU_STUBS,
+    PROJECT_NAME_TEXT_STUBS,
+    REMINDER_PREFIXES,
+    ROOT,
+    ROUTE_PREFIXES,
+    SESSION_STUB,
+    SETTINGS_KIT_STUB,
+    STORE_STUB,
+    SETUP_KIT_STUB,
+    STORAGE_OWNER,
+    SUMMARY_PREFIXES,
+    TEXT_STUB,
+    TREE_STUB,
+    app_line,
+    multi_line_function,
+    run_app_node,
+    source
+)
 import json
-import os
+from pathlib import Path
 import re
-import subprocess
 import unittest
 
 from support import ui
-import test_ui
+import ui_fixtures as test_ui
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NODE = test_ui.NODE
-APP_JS = test_ui.APP_JS
-APP_LINES = APP_JS.split("\n")
 # Shared Node prelude: loads the dictionaries and offers eq() to collect failed expectations.
-NODE_PRELUDE = r"""
-"use strict";
-globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const dict = RtkI18n.dictionaries;
-const failures = [];
-const eq = (name, actual, expected) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
-    failures.push(name + ": got " + JSON.stringify(actual) + " expected " + JSON.stringify(expected));
-};
-"""
-ROUTE_PREFIXES = ("const MEASURE_ROUTE=", "const ROUTES=", "const LEGACY_ROUTES=", "function resolveRoute(",
-                  "function routeHash(")
-AREA_PREFIXES = ("const tr=",) + ROUTE_PREFIXES + ("const AREAS=", "const ROUTE_META=", "function contextLinks(")
 # Only the alias table itself may name an alias (Task 4: the transitional legacyDeviceMount is gone).
-ALIAS_EXEMPT_PREFIXES = ("const LEGACY_ROUTES=",)
 
 
-def app_declarations(prefixes):
-    """One single-line app.js declaration per prefix; a missing one is reported by name."""
-    found = []
-    for prefix in prefixes:
-        lines = [line for line in APP_LINES if line.startswith(prefix)]
-        if not lines:
-            raise AssertionError("declaration missing: " + prefix)
-        if len(lines) != 1:
-            raise AssertionError("declaration not unique: " + prefix)
-        found.append(lines[0])
-    return "\n".join(found)
 
 
-def run_app_node(prefixes, body, stubs="", asynchronous=False):
-    """Run a Node body after the named declarations; stubs come before them, the body uses eq() and fills `out`.
-
-    With asynchronous=True the body runs inside an async function and may use await.
-    """
-    if NODE is None:
-        raise unittest.SkipTest("node is unavailable")
-    report = "out.failures = failures;\nconsole.log(JSON.stringify(out));\n"
-    if asynchronous:
-        body = "(async () => {\n" + body + "\n})().then(() => {\n" + report + \
-            "}, error => { console.error(error && error.stack || String(error)); process.exit(1); });\n"
-        report = ""
-    script = NODE_PRELUDE + stubs + "\n" + app_declarations(prefixes) + "\nconst out = {};\n" + body + \
-        "\n" + report
-    run = subprocess.run([NODE, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=20)
-    if run.returncode != 0:
-        raise AssertionError(run.stderr)
-    return json.loads(run.stdout)
 
 
-def source(name):
-    with open(os.path.join(ROOT, "src", name), encoding="utf-8") as handle:
-        return handle.read()
+
+
+class TestTargetRoutes(unittest.TestCase):
+    """#110: nine target pages, flat aliases and legacy mount bridges."""
+
+    def test_route_table_is_the_nine_target_routes(self):
+        out = run_app_node(ROUTE_PREFIXES, r"""
+eq("routes", ROUTES, [
+  {view: "measure", path: "measure", area: "measure", focus: ["why"], root: true, layout: "field"},
+  {view: "measure-stakeout", path: "measure/stakeout", area: "measure", rest: true, root: true, layout: "field"},
+  {view: "field-setup", path: "measure/setup", area: "measure", parent: "measure", focus: ["method", "rules", "frame", "correction"], layout: "wide"},
+  {view: "projects", path: "projects", area: "projects", root: true},
+  {view: "archive", path: "archive", area: "projects", root: true},
+  {view: "project", path: "projects/:id", area: "projects", parent: "projects", focus: ["lines", "points", "stakeout", "import"], layout: "wide"},
+  {view: "device", path: "device", area: "device", focus: ["status", "connections", "access", "display", "maintenance", "changes"], root: true},
+  {view: "connections-edit", path: "device/connections/edit", area: "device", parent: "connections", focus: ["wifi", "ntrip", "fallback"]},
+  {view: "diagnostics", path: "device/diagnostics", area: "device", parent: "device", focus: ["log", "rtcm", "field", "console"], layout: "wide"}]);
+const cases = [
+  ["", "measure", "measure", "measure", {}, "measure"],
+  ["#measure?x=1", "measure", "measure", "measure", {}, "measure"],
+  ["#measure/x", "measure", "measure", "measure", {}, "measure"],
+  ["#nonsense", "measure", "measure", "measure", {}, "measure"],
+  ["#measure/setup/frame", "field-setup", "field-setup", "measure/setup/frame", {focus: "frame"}, "measure"],
+  ["#measure/setup/correction", "field-setup", "field-setup", "measure/setup/correction", {focus: "correction"}, "measure"],
+  ["#measure/setup/bogus", "field-setup", "field-setup", "measure/setup", {}, "measure"],
+  ["#archive/x", "archive", "archive", "archive", {}, "projects"],
+  ["#projects/", "projects", "projects", "projects", {}, "projects"],
+  ["#projects/p1/points", "project", "project", "projects/p1/points", {id: "p1", focus: "points"}, "projects"],
+  ["#projects/%E0%A4%A", "project", "project", "projects/%25E0%25A4%25A", {id: "%E0%A4%A"}, "projects"],
+  ["#/device/access/", "device", "device", "device/access", {focus: "access"}, "device"],
+  ["#device/nope", "device", "device", "device", {}, "device"],
+  ["#device/diagnostics/field", "diagnostics", "diagnostics", "device/diagnostics/field", {focus: "field"}, "device"],
+  ["#device/connections/edit/wifi", "connections-edit", "connections-edit", "device/connections/edit/wifi", {focus: "wifi"}, "device"]];
+for (const [hash, view, page, path, params, root] of cases) {
+  let route;
+  try { route = resolveRoute(hash); } catch (error) { failures.push(hash + ": threw " + error.message); continue; }
+  eq(hash, [route.view, route.page, route.path, route.params, route.root], [view, page, path, params, root]);
+  eq(hash + " is stable", resolveRoute("#" + route.path).path, route.path);
+}
+for (const route of ROUTES) {
+  const base = route.path.includes(":id") ? {id: "a/b c"} : {};
+  for (const focus of [undefined, ...(route.focus || [])]) {
+    const params = focus ? Object.assign({}, base, {focus}) : base, back = resolveRoute("#" + routeHash(route.view, params));
+    eq(route.view + " " + focus, [back.page, back.path], [route.view, routeHash(route.view, params)]);
+  }
+}
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_connections_edit_mounts_itself_for_every_focus(self):
+        out = run_app_node(AREA_PREFIXES, r"""
+for (const [hash, focus] of [["#device/connections/edit", undefined], ["#device/connections/edit/wifi", "wifi"],
+                             ["#device/connections/edit/ntrip", "ntrip"], ["#device/connections/edit/fallback", "fallback"]]) {
+  const route = resolveRoute(hash);
+  eq(hash + " view", route.view, "connections-edit");
+  eq(hash + " bridge", routeBridge(route), null);
+  eq(hash + " focus", route.params.focus, focus);
+}
+eq("no bridge rows", BRIDGES.some(row => row.page === "connections-edit"), false);
+""")
+        self.assertEqual(out["failures"], [])
+        router = source("90-live-router.js")
+        self.assertEqual(router.count('"connections-edit":(route,signal)=>mountConfiguration(signal)'), 1)
+        self.assertNotIn("mountNtripRoute", router)
+
+    def test_retired_hashes_fall_back_to_their_area(self):
+        out = run_app_node(ROUTE_PREFIXES, r"""
+for (const [old, path] of [["status", "measure"], ["stakeout", "measure"],
+  ["device/configuration", "device"], ["device/connections/internet", "device"],
+  ["device/info/changes", "device"], ["projects/p1/stakeout/targets", "projects/p1"]]) {
+  eq(old, resolveRoute("#" + old).path, path);
+}
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_parameterized_stakeout_bookmarks(self):
+        out = run_app_node(ROUTE_PREFIXES + ("const currentRoute=",), r"""
+const pick = route => [route.path, route.page, route.view, route.params];
+// #113 A1: the old target list is the project's stakeout tab (the same page as the overview).
+eq("list", pick(resolveRoute("#projects/a%2Fb/stakeout/targets")),
+  ["projects/a%2Fb", "project", "project", {id: "a/b"}]);
+// #113 A2: the import is a sheet of that tab; both import bookmarks are the project page with the focus import.
+eq("import", pick(resolveRoute("#projects/a%2Fb/stakeout/import")),
+  ["projects/a%2Fb", "project", "project", {id: "a/b"}]);
+eq("import focus", pick(resolveRoute("#projects/a%2Fb/import")),
+  ["projects/a%2Fb/import", "project", "project", {id: "a/b", focus: "import"}]);
+eq("overview", pick(resolveRoute("#projects/a%2Fb/stakeout")),
+  ["projects/a%2Fb/stakeout", "project", "project", {id: "a/b", focus: "stakeout"}]);
+// #113 B1: the old target dial is the project's stakeout tab; the guide is the field page's stakeout mode.
+eq("dial", pick(resolveRoute("#projects/a%2Fb/stakeout/target/so-x%2F1%2F3")),
+  ["projects/a%2Fb", "project", "project", {id: "a/b"}]);
+eq("dial root", resolveRoute("#projects/p1/stakeout/target/t1").root, "projects");
+eq("measure stakeout target", pick(resolveRoute("#measure/stakeout/so-x%2F1")),
+  ["measure/stakeout/so-x%2F1", "measure-stakeout", "measure-stakeout", {rest: ["so-x/1"]}]);
+eq("measure stakeout root", pick(resolveRoute("#measure/stakeout")), ["measure/stakeout", "measure-stakeout", "measure-stakeout", {}]);
+eq("two segments fall back", resolveRoute("#measure/stakeout/a/b").path, "measure/stakeout");
+eq("unknown stakeout part", resolveRoute("#projects/a%2Fb/stakeout/bogus").path, "projects/a%2Fb");
+for (const hash of ["#projects/%E0%A4%A/stakeout/target/%E0", "#measure/stakeout/%E0%A4%A", "#%%%"]) {
+  try { resolveRoute(hash); } catch (error) { failures.push(hash + " threw " + error.message); }
+}
+globalThis.location = {hash: "#device/connections/edit"};
+eq("current route", currentRoute().path, "device/connections/edit");
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_sign_in_return_to_retired_hash_canonicalizes(self):
+        out = run_app_node(ROUTE_PREFIXES + ("const signInTarget=", "function signInHash(", "const currentRoute=",
+                                             "function canonicalizeRoute("), r"""
+const cases = [
+  [["#device/configuration", ""], "device"],
+  [["", "?return=/%23device/connections/edit/ntrip"], "device/connections/edit/ntrip"],
+  [["#measure/stakeout", ""], "measure/stakeout"],
+  [["#measure/stakeout/so-x%2F1", ""], "measure"]];
+for (const [args, expected] of cases) eq(JSON.stringify(args), resolveRoute(signInHash(...args)).path, expected);
+const writes = [];
+globalThis.location = {hash: "#device/info", pathname: "/", search: "?x=1"};
+globalThis.history = {state: {keep: true}, replaceState(state, title, url) { writes.push([state, url]); }};
+eq("canonical route", canonicalizeRoute().path, "device");
+eq("replaced in place", writes, [[{keep: true}, "/?x=1#device"]]);
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_diagnostics_has_no_bridge_rows(self):
+        out = run_app_node(AREA_PREFIXES, r"""
+eq("no diagnostics bridge", BRIDGES.filter(row => row.page === "diagnostics"), []);
+const cases = [["device/diagnostics", "device/diagnostics"], ["device/diagnostics/log", "device/diagnostics/log"],
+  ["device/diagnostics/rtcm", "device/diagnostics/rtcm"], ["device/diagnostics/field", "device/diagnostics/field"],
+  ["device/diagnostics/console", "device/diagnostics/console"]];
+RtkI18n.setLanguage("en");
+for (const [hash, path] of cases) {
+  const route = resolveRoute("#" + hash);
+  eq(hash, [route.view, route.page, route.path], ["diagnostics", "diagnostics", path]);
+  eq(hash + " parent", routeParent(route), {href: "/#device", title: dict.en["app.device"]});
+}
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_retired_view_names_build_their_new_hash(self):
+        out = run_app_node(ROUTE_PREFIXES, r"""
+const expected = {connections: "measure", display: "measure", maintenance: "measure",
+  "device-info": "measure", "device-changes": "measure", ntrip: "measure",
+  why: "measure", "measurement-rules": "measure", stakeout: "measure", nope: "measure"};
+for (const [view, hash] of Object.entries(expected)) eq(view, routeHash(view, {}), hash);
+eq("field setup focus", routeHash("field-setup", {focus: "frame"}), "measure/setup/frame");
+eq("project id is one escaped segment", routeHash("project", {id: "a/b c"}), "projects/a%2Fb%20c");
+const seen = new Set();
+for (const row of BRIDGES) {
+  if (seen.has(row.view)) continue;
+  seen.add(row.view);
+  eq(row.view + " lands on its page", resolveRoute(routeHash(row.view, {id: "p1"})).page, row.page);
+}
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_bridge_rows_are_owned_and_mounted(self):
+        out = run_app_node(ROUTE_PREFIXES + ("function viewFallback(",), r"""
+// Owner lane per bridged page (the compact rows carry no lane; the comment above BRIDGES names the same owners).
+const lanes = {measure: "#112", "measure-stakeout": "#113", "field-setup": "#115", device: "#118", "connections-edit": "#119", diagnostics: "#120"};
+for (const row of BRIDGES) {
+  const page = ROUTES.find(route => route.view === row.page), name = row.page + "/" + row.focus;
+  eq(name + " lane", Boolean(lanes[row.page]), true);
+  eq(name + " page", Boolean(page), true);
+  eq(name + " focus", row.focus === "" || ((page || {}).focus || []).includes(row.focus), true);
+  eq(name + " parent", !row.parent || ROUTES.some(route => route.view === row.parent) || BRIDGES.some(other => other.view === row.parent), true);
+}
+eq("no stakeout bridge", bridgeRow("measure-stakeout", undefined), null);
+eq("no bridge", bridgeRow("device", undefined), null);
+out.views = [...new Set(BRIDGES.map(row => row.view).concat(ROUTES.map(route => route.view)))];
+eq("unmounted page falls back", viewFallback(resolveRoute("#archive")), "measure");
+""", stubs="const VIEW_MOUNTS = {measure: () => {}};")
+        self.assertEqual(out["failures"], [])
+        mounts = source("90-live-router.js") + source("95-stakeout.js")
+        for view in out["views"]:
+            self.assertTrue(re.search(r'(VIEW_MOUNTS\["%s"\]=|[{,]"?%s"?:)' % (re.escape(view), re.escape(view)), mounts), view)
+
+    def test_device_log_row_title_comes_from_the_dictionary(self):
+        # #120 unit A retired the log view, but the device page's log row still uses ui.route_log: the real tr() and the
+        # shipped dictionary answer it in both languages, without the English fallback.
+        self.assertIn('tr("ui.route_log","Log")', (Path(ROOT) / "src/75-device.js").read_text(encoding="utf-8"))
+        out = run_app_node(("const tr=",), r"""
+for (const [language, word] of [["de", "Protokoll"], ["en", "Log"]]) {
+  RtkI18n.setLanguage(language);
+  eq(language + " dictionary", dict[language]["ui.route_log"], word);
+  eq(language + " lookup", [tr("ui.route_log"), tr("ui.route_log", "Log")], [word, word]);
+}
+RtkI18n.setLanguage("en");
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_every_page_and_bridge_has_a_title(self):
+        out = run_app_node(AREA_PREFIXES, r"""
+const views = new Set(ROUTES.map(route => route.view).concat(BRIDGES.map(row => row.view)));
+for (const area of Object.values(AREAS)) for (const page of area.pages || []) views.add(page);
+for (const language of ["en", "de"]) {
+  RtkI18n.setLanguage(language);
+  for (const view of views) {
+    const meta = ROUTE_META[view] ? ROUTE_META[view]() : [];
+    eq(language + " " + view, meta.length === 1 && typeof meta[0] === "string" && meta[0].length > 0 && !meta[0].includes("."), true);
+    eq(language + " " + view + " title", routeTitle(view), meta[0]);
+  }
+}
+eq("edit title", routeTitle("connections-edit"), "Verbindungen bearbeiten");
+eq("field", routeTitle("measure"), dict.de["shell.nav_field"]);
+RtkI18n.setLanguage("en");
+eq("edit title en", routeTitle("connections-edit"), "Edit connections");
+eq("field en", [routeTitle("measure"), routeTitle("measure-stakeout")], ["Field", "Field"]);
+eq("parents", ["device/display", "device/connections/edit", "device/diagnostics/log", "measure/setup/rules", "measure/stakeout/t1"]
+  .map(path => routeParent(resolveRoute(path))), [null, {href: "/#device/connections", title: "Connections"},
+  {href: "/#device", title: "Device"}, {href: "/#measure", title: "Field"}, null]);
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_live_poll_interval_is_zero_on_measure_stakeout(self):
+        out = run_app_node(("const MEASURE_ROUTE=", "function livePollIntervalMs("), r"""
+const cases = {"measure/stakeout": 0, "measure/stakeout/so-x%2F1": 0, "measure/stakeoutx": 5000, "measure": 2000,
+  "measure/why": 2000, "projects/p1": 2000, "measure/setup": 5000, "device": 5000, "stakeout": 5000};
+for (const [path, delay] of Object.entries(cases)) eq(path, livePollIntervalMs(path), delay);
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_device_sections_are_focuses_of_one_page(self):
+        # #118: a device section is a focus of the device page, never a view of its own; the editor goes back to its section.
+        out = run_app_node(AREA_PREFIXES + ("const DEVICE_SECTIONS=",), r"""
+eq("the five sections", DEVICE_SECTIONS, ["status", "connections", "access", "display", "maintenance"]);
+eq("no bridge row of a section is left", BRIDGES.filter(row => row.page === "device").map(row => row.focus), []);
+for (const id of DEVICE_SECTIONS) {
+  const route = resolveRoute("#device/" + id);
+  eq(id, [route.view, route.page, route.path, route.params, routeIsRoot(route), routeBridge(route)], ["device", "device", "device/" + id, {focus: id}, true, null]);
+}
+for (const path of ["device/connections/edit", "device/connections/edit/wifi", "device/connections/edit/ntrip", "device/connections/edit/fallback"])
+  eq(path + " back", routeParent(resolveRoute(path)), {href: "/#device/connections", title: routeTitle("connections")});
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_root_flag_drives_root_views(self):
+        # #113 B1: a stakeout target link (measure/stakeout/<tid>) is the field page's stakeout mode, a root.
+        out = run_app_node(AREA_PREFIXES, r"""
+for (const path of ["measure", "measure/why", "measure/stakeout", "measure/stakeout/t1", "projects", "archive", "device", "device/status", "device/connections", "device/access", "device/display", "device/maintenance"])
+  eq(path + " root", routeIsRoot(resolveRoute(path)), true);
+for (const path of ["measure/setup", "projects/p1", "projects/p1/stakeout", "device/connections/edit",
+  "device/diagnostics", "device/diagnostics/log"])
+  eq(path + " sub", routeIsRoot(resolveRoute(path)), false);
+""")
+        self.assertEqual(out["failures"], [])
+
+    def test_three_areas_and_no_context_navigation(self):
+        out = run_app_node(AREA_PREFIXES + ("function navigation(",), r"""
+eq("areas", Object.keys(AREAS), ["measure", "projects", "device"]);
+for (const language of ["en", "de"]) {
+  RtkI18n.setLanguage(language);
+  const links = navigation();
+  out[language] = links.map(link => link.children[1].attrs.textRaw);
+  out[language + "-keys"] = ["shell.nav_field", "app.projects", "app.device"].map(key => dict[language][key]);
+  eq(language + " hrefs", links.map(link => link.attrs.href), ["/#measure", "/#projects", "/#device"]);
+  eq(language + " routes", links.map(link => link.attrs["data-route"]), ["measure", "projects", "device"]);
+  eq(language + " bridge", links.map(link => link.attrs["data-bridge"] || null), [null, null, null]);
+  eq(language + " icons", links.map(link => link.children[0].attrs.class), ["nav-icon nav-icon-circle", "nav-icon nav-icon-diamond", "nav-icon nav-icon-square"]);
+}
+""", stubs="const h = (tag, attrs, ...children) => ({tag, attrs: attrs || {}, children});")
+        self.assertEqual(out["failures"], [])
+        self.assertEqual(out["en"], ["Field", "Projects", "Device"])
+        self.assertEqual(out["de"], out["de-keys"])
+        self.assertNotEqual(out["de"], out["en"])
+        self.assertNotIn("desktop-context-nav", ui.APP_V2)
+        self.assertNotIn("context-nav", ui.APP_V2)
+        self.assertNotIn("contextLinks(", APP_JS)
+        css = test_ui.APP_CSS
+        nav = re.search(r"\.mobile-nav\{([^}]*)\}", css).group(1)
+        self.assertIn("grid-auto-flow:column", nav)
+        self.assertNotIn("repeat(4", nav)
+        self.assertNotIn(".context-nav", css)
 
 
 class TestRouteModel(unittest.TestCase):
 
-    def test_routes_resolve_canonical_paths(self):
-        out = run_app_node(ROUTE_PREFIXES, r"""
-const cases = [
-  ["", "measure", "measure", {}, "measure"],
-  ["#measure", "measure", "measure", {}, "measure"],
-  ["#measure/setup", "field-setup", "measure/setup", {}, "measure"],
-  ["#measure/setup/frame", "field-setup", "measure/setup/frame", {focus: "frame"}, "measure"],
-  ["#measure/setup/method", "field-setup", "measure/setup/method", {focus: "method"}, "measure"],
-  ["#measure/setup/bogus", "field-setup", "measure/setup", {}, "measure"],
-  ["#measure/x", "measure", "measure", {}, "measure"],
-  ["#archive", "archive", "archive", {}, "projects"],
-  ["#projects", "projects", "projects", {}, "projects"],
-  ["#projects/project-0000abcd-0001", "project", "projects/project-0000abcd-0001", {id: "project-0000abcd-0001"}, "projects"],
-  ["#projects/a%2Fb", "project", "projects/a%2Fb", {id: "a/b"}, "projects"],
-  ["#projects/", "projects", "projects", {}, "projects"],
-  ["#projects/p1/stakeout", "project-stakeout", "projects/p1/stakeout", {id: "p1", rest: []}, "projects"],
-  ["#projects/p1/stakeout/target/t%201", "project-stakeout", "projects/p1/stakeout/target/t%201",
-   {id: "p1", rest: ["target", "t 1"]}, "projects"],
-  ["#/device/connections/access/", "connections", "device/connections/access", {focus: "access"}, "device"],
-  ["#device/connections/internet", "connections", "device/connections/internet", {focus: "internet"}, "device"],
-  ["#device/connections/bogus", "connections", "device/connections", {}, "device"],
-  ["#device", "device", "device", {}, "device"],
-  ["#device/display", "display", "device/display", {}, "device"],
-  ["#device/diagnostics", "diagnostics", "device/diagnostics", {}, "device"],
-  ["#device/diagnostics/rtcm", "rtcm", "device/diagnostics/rtcm", {}, "device"],
-  ["#device/diagnostics/log", "log", "device/diagnostics/log", {}, "device"],
-  ["#device/diagnostics/console", "console", "device/diagnostics/console", {}, "device"],
-  ["#device/maintenance", "maintenance", "device/maintenance", {}, "device"],
-  ["#device/nope", "device", "device", {}, "device"],
-  ["#measure?x=1", "measure", "measure", {}, "measure"],
-  ["#Status", "measure", "measure", {}, "measure"],
-  ["#nonsense", "measure", "measure", {}, "measure"],
-  ["#archive/x", "archive", "archive", {}, "projects"],
-  // A broken escape stays raw (no throw); its canonical form escapes the percent signs.
-  ["#projects/%E0%A4%A", "project", "projects/%25E0%25A4%25A", {id: "%E0%A4%A"}, "projects"]];
-for (const [hash, view, path, params, root] of cases) {
-  let route;
-  try { route = resolveRoute(hash); } catch (error) { failures.push(hash + ": threw " + error.message); continue; }
-  eq(hash, [route.view, route.path, route.params, route.root], [view, path, params, root]);
-  // The canonical path resolves to itself: a replaced hash never loops.
-  eq(hash + " is stable", resolveRoute("#" + route.path).path, route.path);
-}
-""")
-        self.assertEqual(out["failures"], [])
-
-    def test_legacy_routes_land_on_their_new_place(self):
-        out = run_app_node(ROUTE_PREFIXES, r"""
-const expected = {"status": "measure", "device/settings": "device/display",
-  "device/configuration": "device/connections/internet", "device/access": "device/connections/access",
-  "device/rtcm": "device/diagnostics/rtcm", "device/log": "device/diagnostics/log",
-  "device/module": "device/diagnostics/console", "device/label": "device/connections/access"};
-eq("aliases", Object.keys(LEGACY_ROUTES).sort(), Object.keys(expected).sort());
-for (const [alias, target] of Object.entries(expected)) {
-  eq("#" + alias, resolveRoute("#" + alias).path, target);
-  eq("#" + alias + " target is not an alias", Object.prototype.hasOwnProperty.call(LEGACY_ROUTES, target), false);
-}
-eq("diagnostics stays", resolveRoute("#device/diagnostics").path, "device/diagnostics");
-eq("label is the access group", [resolveRoute("#device/label").view, resolveRoute("#device/label").params],
-  ["connections", {focus: "access"}]);
-eq("no label view", ROUTES.some(route => route.view === "label"), false);
-const paths = ROUTES.map(route => route.path);
-eq("no alias is a route", Object.keys(LEGACY_ROUTES).filter(alias => paths.includes(alias)), []);
-""")
-        self.assertEqual(out["failures"], [])
-
-    def test_route_hash_round_trips(self):
-        out = run_app_node(ROUTE_PREFIXES, r"""
-let checked = 0;
-for (const route of ROUTES) {
-  const base = route.path.includes(":id") ? {id: "a/b c"} : {};
-  const variants = [base];
-  for (const focus of route.focus || []) variants.push(Object.assign({}, base, {focus}));
-  if (route.rest) { variants.length = 0; variants.push(Object.assign({}, base, {rest: []}), Object.assign({}, base, {rest: ["target", "t 1"]})); }
-  for (const params of variants) {
-    const hash = routeHash(route.view, params), back = resolveRoute("#" + hash);
-    eq(route.view + " " + JSON.stringify(params), {view: back.view, params: back.params}, {view: route.view, params});
-    eq(route.view + " has no hash sign", hash.startsWith("#"), false);
-    checked += 1;
-  }
-}
-eq("project id is one escaped segment", routeHash("project", {id: "a/b c"}), "projects/a%2Fb%20c");
-eq("every view checked", checked >= 19, true);
-""")
-        self.assertEqual(out["failures"], [])
-
     def test_views_without_a_mount_fall_back(self):
         out = run_app_node(ROUTE_PREFIXES + ("function viewFallback(",), r"""
-eq("stakeout", viewFallback(resolveRoute("#projects/p1/stakeout/import")), "projects/p1");
-eq("stakeout escaped id", viewFallback(resolveRoute("#projects/a%2Fb/stakeout")), "projects/a%2Fb");
+eq("the old target dial is the project page", viewFallback(resolveRoute("#projects/a%2Fb/stakeout/target/so-1%2F1%2F1")), null);
+eq("the import is the project page", viewFallback(resolveRoute("#projects/a%2Fb/stakeout/import")), null);
+eq("the stakeout tab is the project page", viewFallback(resolveRoute("#projects/a%2Fb/stakeout")), null);
 eq("measure", viewFallback(resolveRoute("#measure")), null);
 eq("project", viewFallback(resolveRoute("#projects/p1")), null);
 """, stubs="const VIEW_MOUNTS = {measure: () => {}, projects: () => {}, project: () => {}};")
         self.assertEqual(out["failures"], [])
 
-    def test_context_links_follow_the_areas(self):
-        out = run_app_node(AREA_PREFIXES, r"""
-const de = dict.de;
-eq("device", contextLinks("device").map(link => link.href),
-  ["/#device", "/#device/connections", "/#device/display", "/#device/diagnostics", "/#device/maintenance"]);
-eq("measure", contextLinks("measure").map(link => link.href), ["/#measure", "/#measure/setup"]);
-eq("projects", contextLinks("projects").map(link => link.href), ["/#projects", "/#archive"]);
-eq("views", contextLinks("device").map(link => link.view), ["device", "connections", "display", "diagnostics", "maintenance"]);
-RtkI18n.setLanguage("de");
-eq("device de", contextLinks("device").map(link => link.label),
-  [de["ui.route_device_overview"], de["ui.route_connections"], de["ui.route_display"], de["ui.route_diagnostics"],
-   de["ui.route_maintenance"]]);
-eq("measure de", contextLinks("measure").map(link => link.label), [de["app.measure"], de["ui.route_field_setup"]]);
-eq("projects de", contextLinks("projects").map(link => link.label), [de["app.projects"], de["ui.route_archive"]]);
-eq("german differs", de["ui.route_connections"] !== dict.en["ui.route_connections"], true);
-RtkI18n.setLanguage("en");
-eq("device en", (contextLinks("device")[2] || {}).label, "Operation & display");
-eq("unknown area", contextLinks("nowhere"), []);
-""")
-        self.assertEqual(out["failures"], [])
-
-    def test_every_view_has_a_title_and_kicker(self):
-        out = run_app_node(AREA_PREFIXES, r"""
-const de = dict.de;
-for (const route of ROUTES) {
-  const meta = ROUTE_META[route.view];
-  if (route.view === "project" || route.view === "project-stakeout") { eq(route.view + " uses the project name", meta, undefined); continue; }
-  const texts = meta ? meta() : [];
-  eq(route.view + " title and kicker", texts.length === 2 && texts.every(text => typeof text === "string" && text.length > 0), true);
-}
-RtkI18n.setLanguage("de");
-eq("connections de", ROUTE_META.connections(), [de["ui.route_connections"], de["ui.route_connections_kicker"]]);
-eq("field setup de", ROUTE_META["field-setup"](), [de["ui.route_field_setup"], de["ui.route_field_setup_kicker"]]);
-eq("console de", ROUTE_META.console(), [de["ui.route_console"], de["ui.route_diagnostics"]]);
-eq("area labels de", Object.keys(AREAS).map(area => AREAS[area].navLabel()),
-  [de["ui.context_nav_measure"], de["ui.context_nav_projects"], de["ui.context_nav_device"]]);
-""", stubs="const localText = value => value;")
-        self.assertEqual(out["failures"], [])
-
     def test_sign_in_hash_reads_the_return_parameter(self):
         out = run_app_node(("const signInTarget=", "function signInHash("), r"""
 const cases = [
-  [["", "?return=%2Fui-v2%23device%2Fconfiguration"], "#device/configuration"],
+  [["", "?return=%2F%23device%2Fconnections%2Fedit"], "#device/connections/edit"],
   [["#projects/p1", ""], "#projects/p1"],
   [["", ""], "#measure"],
   [["", undefined], "#measure"],
@@ -229,58 +361,40 @@ eq("fallback", signInTarget("#Device"), "#measure");
 
 class TestCanonicalLinks(unittest.TestCase):
 
-    def aliases(self):
-        out = run_app_node(("const LEGACY_ROUTES=",), "out.aliases = Object.keys(LEGACY_ROUTES);")
-        self.assertTrue(out["aliases"], "LEGACY_ROUTES is empty")
-        return out["aliases"]
-
-    def test_app_links_use_canonical_routes(self):
-        aliases = self.aliases()
-        # 1. Generated links: no alias anywhere except in the alias table itself.
-        generated = "\n".join(line for line in APP_LINES if not line.startswith("const LEGACY_ROUTES="))
-        for alias in aliases:
-            for form in ('"/#' + alias + '"', 'hash="' + alias + '"'):
-                self.assertNotIn(form, generated)
+    def test_owned_links_are_canonical(self):
         self.assertNotIn('livePollIntervalMs("status")', APP_JS)
         self.assertNotIn('location.hash="status"', APP_JS)
         self.assertIn('href="/#measure"', ui.APP_V2)
         self.assertNotIn("/#status", ui.APP_V2)
-        # The device overview menu builds its hrefs as "/#device/"+item[0] from its links table.
-        device = next(line for line in APP_LINES if line.startswith("async function mountDevice("))
-        self.assertIn('h("a",{href:"/#device/"+item[0]}', device)
-        table = re.search(r"const links=\[(.*?)\],menu=", device)
-        self.assertIsNotNone(table)
-        menu = ["device/" + target for target in re.findall(r"\['([^']+)',", table.group(1))]
-        self.assertEqual(menu, ["device/connections", "device/display", "device/diagnostics", "device/maintenance"])
-        # 2. Publicly resolved routes are canonical and never an alias.
+        # #118: the device page has no menu of views; its sections are the focus values of the device route.
+        menu = json.loads(app_line("const DEVICE_SECTIONS=").split("=", 1)[1].rstrip(";"))
+        self.assertEqual(menu, ["status", "connections", "access", "display", "maintenance"])
+        # Owned and generated routes are canonical.
         out = run_app_node(AREA_PREFIXES + ("function navigation(", "const HELP_ROUTES=", "const CONFIG_ROUTE="), r"""
 const canonical = (name, value) => {
   eq(name + " canonical", resolveRoute("#" + value).path, value);
-  eq(name + " no alias", Object.prototype.hasOwnProperty.call(LEGACY_ROUTES, value), false);
 };
-canonical("CONFIG_ROUTE", CONFIG_ROUTE);
+const lands = (name, value, page, focus) => {
+  const route = resolveRoute("#" + value);
+  eq(name + " page", [route.page, route.path.slice(routeHash(route.page, {id: route.params.id}).length + 1) || null], [page, focus]);
+};
 canonical("FIELD_SETUP_ROUTE", FIELD_SETUP_ROUTE);
-eq("routes", [CONFIG_ROUTE, FIELD_SETUP_ROUTE], ["device/connections/internet", "measure/setup"]);
-eq("help routes", HELP_ROUTES, {corrections: "device/connections/internet", wifi: "device/connections/internet",
+canonical("CONFIG_ROUTE", CONFIG_ROUTE);
+eq("CONFIG_ROUTE page", resolveRoute("#" + CONFIG_ROUTE).page, "connections-edit");
+eq("help routes", HELP_ROUTES, {corrections: "device/connections/edit", wifi: "device/connections/edit",
   diagnostics: "device/diagnostics"});
-for (const [key, value] of Object.entries(HELP_ROUTES)) canonical("HELP_ROUTES." + key, value);
+lands("HELP_ROUTES.corrections", HELP_ROUTES.corrections, "connections-edit", null);
+canonical("HELP_ROUTES.diagnostics", HELP_ROUTES.diagnostics);
 for (const route of ROUTES) if (!route.path.includes(":id")) canonical("ROUTES " + route.view, route.path);
-for (const area of Object.keys(AREAS))
-  for (const link of contextLinks(area)) canonical("context " + link.href, link.href.replace(/^\/#/, ""));
 const tabs = navigation();
-eq("three tabs", tabs.map(tab => tab.attrs.href), ["/#measure", "/#projects", "/#device"]);
-eq("tab routes", tabs.map(tab => tab.attrs["data-route"]), ["measure", "projects", "device"]);
+out.tabs = tabs.map(tab => [tab.attrs.href, tab.attrs["data-route"], tab.attrs["data-bridge"] || null]);
 for (const tab of tabs) canonical("tab " + tab.attrs.href, tab.attrs.href.replace(/^\/#/, ""));
-for (const value of """ + json.dumps(menu) + r""") canonical("device menu " + value, value);
+for (const id of """ + json.dumps(menu) + r""") canonical("device section " + id, "device/" + id);
+eq("device sections are focus values", """ + json.dumps(menu) + r""".every(id => ROUTES.find(route => route.view === "device").focus.includes(id)), true);
 """, stubs="const h = (tag, attrs, ...children) => ({tag, attrs: attrs || {}, children});")
         self.assertEqual(out["failures"], [])
-        # 3. No internal comparison with an alias outside the exempt lines.
-        for line in APP_LINES:
-            if line.startswith(ALIAS_EXEMPT_PREFIXES):
-                continue
-            for alias in list(aliases) + ["status"]:
-                self.assertNotIn('path==="' + alias + '"', line, line[:120])
-
+        self.assertEqual(out["tabs"], [["/#measure", "measure", None], ["/#projects", "projects", None],
+                                       ["/#device", "device", None]])
     def test_boot_and_render_canonicalize_first(self):
         self.assertIn("canonicalizeRoute();resumeRestartWatch();renderRoute();", source("99-boot.js"))
         render = next(line for line in APP_LINES if line.startswith("async function renderRoute("))
@@ -294,40 +408,16 @@ for (const value of """ + json.dumps(menu) + r""") canonical("device menu " + va
 
 
 # Field setup (Task 2): the measurement method is a device value, read from the live snapshot.
-METHOD_PREFIXES = ("const MEASUREMENT_METHODS=", "function measurementSamples(", "function liveMethod(",
-                   "function adoptMeasurementSamples(", "let methodWrite=", "async function saveMeasurementSamples(",
-                   "function invalidateLive(")
 # A store that counts set() calls and notifies its listeners like the real one.
-STORE_STUB = r"""
-let requestSerial = 0;
-// No live stream here: invalidateLive() (#27 rule R3) only raises the serial.
-const liveSource = {renew() {}};
-const store = {state: {live: null}, sets: 0, listeners: new Set(),
-  set(patch) { this.sets += 1; Object.assign(this.state, patch); this.listeners.forEach(fn => fn(this.state)); },
-  subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }};
-"""
 # Minimal h(): plain objects, so cards can be inspected without a DOM.
-TREE_STUB = r"""
-const h = (tag, attrs, ...children) => ({tag, attrs: attrs || {}, children: children.flat(Infinity), setAttribute(name, value) { this.attrs[name] = value; }});
-const walk = (node, found = []) => { if (node && typeof node === "object") { found.push(node); (node.children || []).forEach(child => walk(child, found)); } return found; };
-const textOf = node => walk(node).map(item => [item.attrs.text, ...(item.children || []).filter(child => typeof child === "string")].filter(Boolean).join(" ")).join(" ");
-const iconButton = (label, handler, kind) => h("button", {text: label, kind, handler});
-"""
-GATE_VALUES = r"""{required_fix: "RTK_FIXED", quality_window_samples: 5, min_satellites: 10, max_hdop: 1.5,
-  max_correction_age_sec: 5, max_gst_horizontal_sigma_m: 0.05, max_gst_vertical_sigma_m: 0.1, max_horizontal_spread_m: 0.05}"""
 
 
-def multi_line_function(prefix):
-    """A function whose declaration spans lines (restoreSurvey): from its first line to the closing brace at column 0."""
-    start = APP_JS.index("\n" + prefix) + 1
-    return APP_JS[start:APP_JS.index("\n}\n", start) + 2]
 
 
-def app_line(prefix):
-    lines = [line for line in APP_LINES if line.startswith(prefix)]
-    if len(lines) != 1:
-        raise AssertionError("declaration missing or not unique: " + prefix)
-    return lines[0]
+
+
+# gateCard shows the lock of a running rule command (#115 T1.0).
+GATE_LOCK_PREFIXES = ("let gateRun=", "function syncGateLock(", "function gateCardLock(")
 
 
 class TestFieldSetup(unittest.TestCase):
@@ -433,10 +523,12 @@ const first = saveMeasurementSamples(10);
 eq("buttons locked during the PUT", buttons.map(button => button.disabled), [true, true, true, true]);
 const second = saveMeasurementSamples(10);
 eq("one PUT", puts, [["/api/measurement-gate", {samples: 10}]]);
+eq("the tap is a command activity when it starts (R-166)", touches, [false]);
 eq("no early notification", log.length, 0);
 release({samples: 10});
 const [a, b] = await Promise.all([first, second]);
 eq("both calls end with the saved answer", [a, b === a], [{samples: 10}, true]);
+eq("and when it ends, with the one fresh read", touches, [false, true]);
 eq("one notification after unlocking", log, [{write: null, disabled: [false, false, false, false], value: 10}]);
 eq("serial", requestSerial, 1);
 eq("success", successes, ["Measurement method saved for new measurements"]);
@@ -447,10 +539,16 @@ const failed = await saveMeasurementSamples(1);
 eq("failure", [failed, log.length, buttons.map(button => button.disabled), errors, requestSerial],
   [null, 1, [false, false, false, false], ["refused"], 1]);
 eq("still one PUT per save", puts.length, 2);
+eq("a failed tap starts and ends as well", touches, [false, true, false, true]);
 eq("live unchanged", liveMethod(store.state.live), 10);
-""", stubs=STORE_STUB + r"""
-const tr = (key, fallback) => fallback;
-const buttons = [{}, {}, {}, {}].map(button => Object.assign(button, {disabled: false}));
+""", stubs=STORE_STUB + test_ui.tr_stub(text=False) + r"""
+const touches = [], gateTouch = end => { touches.push(Boolean(end)); };
+const buttons = [{}, {}, {}, {}].map(button => Object.assign(button, {disabled: false, update(patch){this.disabled=patch.disabled;}}));
+const setupText=(key,fallback)=>fallback;
+const syncMethodLock=(card,locked)=>buttons.forEach(button=>button.update({disabled:locked}));
+const methodFocusReturn=()=>()=>{};
+const controller=new AbortController(),card={isConnected:true,querySelectorAll:()=>buttons};
+const sectionTarget=()=>({section:card,signal:controller.signal});
 const main = {querySelectorAll: selector => selector === ".measurement-choice button" ? buttons : []};
 const puts = [], successes = [], errors = [];
 let hold = null, fail = false;
@@ -461,16 +559,17 @@ const showSuccess = message => successes.push(message), showError = error => err
         self.assertEqual(out["failures"], [])
 
     def test_gate_read_does_not_touch_the_method(self):
-        out = run_app_node(METHOD_PREFIXES + ("function gateCard(", "function methodQualityHint(",
-                                              "async function fillGateCard("), r"""
+        out = run_app_node(METHOD_PREFIXES + ("function setupRuleRows(", "function gateCard(", "function methodQualityHint(",
+                                              "async function fillGateCard(", "function gateLimitFormat(", "function setupCard(") + GATE_LOCK_PREFIXES, r"""
 store.state.live = {measurement_defaults: {samples: 10}};
 const section = {isConnected: true, replaced: null, replaceWith(node) { this.replaced = node; }};
 await fillGateCard(section, new AbortController().signal);
 eq("gate GET", gets, [["/api/measurement-gate", true]]);
 eq("card replaced", section.replaced && section.replaced.attrs["data-card"], "gate");
+eq("the section carries the refreshed window", walk(section.replaced).filter(node => node.tag === "dd").map(node => node.attrs.textRaw)[1], "12");
 // The method hint takes the refreshed sample window in place; nothing else on the page is queried.
 eq("hint follows the window", /last 12 accepted samples/.test(hint.textContent), true);
-eq("only the hint is looked up", queried, ['[data-card="method"] [data-hint="method-quality"]']);
+eq("only the method card is looked up", queried, ['[data-card="method"]']);
 hint.textContent = "untouched";
 eq("no store write", store.sets, 0);
 eq("serial unchanged", requestSerial, 0);
@@ -487,11 +586,10 @@ detached.isConnected = false;
 await pending2;
 eq("detached: no replace", detached.replaced, null);
 eq("detached: hint untouched", hint.textContent, "untouched");
-""", stubs=STORE_STUB + TREE_STUB + r"""
-const tr = (key, fallback, values) => fallback.replace(/\{(\w+)\}/g, (all, name) => values && name in values ? String(values[name]) : all);
+""", stubs=STORE_STUB + TREE_STUB + SETUP_KIT_STUB + test_ui.tr_stub() + r"""
 const localText = value => value;
 const hint = {textContent: "mount"}, queried = [];
-const main = {querySelectorAll: () => [], querySelector: selector => { queried.push(selector); return hint; }};
+const main = {querySelectorAll: () => [], querySelector: selector => { queried.push(selector); return {querySelector:selector=>selector.includes("method-quality")?hint:null}; }};
 const gets = [];
 const api = {json: async (path, options) => { gets.push([path, Boolean(options && options.signal)]);
   return {samples: 5, values: Object.assign(""" + GATE_VALUES + r""", {quality_window_samples: 12}), deviations: []}; }};
@@ -524,25 +622,34 @@ const editMeasurementGate = () => {}, resetMeasurementGate = () => {};
             line = app_line(prefix)
             self.assertNotIn("renderRoute(", line, prefix)
             self.assertTrue(line.startswith(prefix + "){const target=sectionTarget('[data-card=\"gate\"]');"), prefix)
-            self.assertIn("refreshSection(target,fillGateCard)", line, prefix)
+            # R-166: the command's fresh read is the one of its end (run.end() → gateTouch), never a second one.
+            self.assertNotIn("refreshSection(", line, prefix)
+            self.assertIn("finally{await run.end();}", line, prefix)
+        self.assertIn("refreshSection(sectionTarget('[data-card=\"gate\"]'),fillGateCard)", app_line("let gateRun="))
+        self.assertIn('api.put("/api/measurement-gate",values,{signal:owner})', app_line("async function editMeasurementGate("))
         self.assertNotIn("renderRoute(", app_line("async function refreshSection("))
         self.assertNotIn("methodWrite", app_line("async function mountFieldSetup("))
 
     def test_field_setup_page_marks_new_measurements(self):
         out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "const sampleLabel=", "const CONFIG_ROUTE=")
-                           + METHOD_PREFIXES + ("function methodCard(", "function methodQualityHint(", "function gateCard(",
-                                                "function fieldSetupCard("), r"""
+                           + METHOD_PREFIXES + ("function setupMethodLabel(", "function setupMethodOptions(", "function syncMethodAttributes(", "function setupRuleRows(", "function methodCard(", "function methodQualityHint(", "function gateCard(",
+                                                "function fieldSetupCard(", "function setupHelp(", "const trText=", "function gateLimitFormat(", "function setupCard(") + GATE_LOCK_PREFIXES, r"""
 const pressed = card => walk(card).filter(node => node.tag === "button" && node.attrs["aria-pressed"] !== undefined)
   .map(node => [node.attrs.text, String(node.attrs["aria-pressed"])]);
 const badge = card => walk(card).filter(node => /\bscope-badge\b/.test(node.attrs.class || "")).map(node => node.attrs.text);
 const hint = (card, name) => walk(card).filter(node => node.attrs["data-hint"] === name);
 for (const lang of ["en", "de"]) {
   RtkI18n.setLanguage(lang);
-  const words = dict[lang], card = methodCard("quality", 7), quality = sampleLabel("quality");
+  const words = dict[lang], card = methodCard("quality", 7), quality = setupMethodLabel("quality",7);
   eq(lang + " method card", card.attrs["data-card"], "method");
-  eq(lang + " four choices", pressed(card).map(item => item[0]), [1, 5, 10, "quality"].map(sampleLabel));
+  eq(lang + " four choices", pressed(card).map(item => item[0]), [1, 5, 10, "quality"].map(value=>setupMethodLabel(value,7)));
   eq(lang + " only quality pressed", pressed(card).filter(item => item[1] === "true").map(item => item[0]), [quality]);
-  eq(lang + " badge", badge(card), [words["ui.new_measurements_only"]]);
+  eq(lang + " no scope badge", [badge(card), textOf(card).includes(words["ui.new_measurements_only"])], [[], false]);
+  eq(lang + " two columns, no fixed orientation", [walk(card).find(node => node.columns !== undefined).columns, walk(card).some(node => node.attrs["aria-orientation"] !== undefined)], [2, false]);
+  const folded = walk(card).filter(node => node.tag === "details");
+  eq(lang + " one folded explanation", folded.map(node => [node.open, node.attrs.title]), [[false, words["setup.quality_how"]]]);
+  eq(lang + " the explanation is inside it", hint(folded[0], "method-quality").length, 1);
+  eq(lang + " saved immediately", textOf(card).includes(words["setup.method_now"]), true);
   const help = textOf(card);
   eq(lang + " help text exists", typeof words["ui.method_quality_help"], "string");
   eq(lang + " window count", help.includes(String(words["ui.method_quality_help"]).replace("{count}", "7")), true);
@@ -553,16 +660,34 @@ for (const lang of ["en", "de"]) {
   eq(lang + " gate card", dgps.attrs["data-card"], "gate");
   eq(lang + " frame mix hint", hint(dgps, "frame-mix").length, 1);
   eq(lang + " reset text", walk(dgps).some(node => node.tag === "button" && node.attrs.text === words["ui.rules_reset"]), true);
-  eq(lang + " deviations shown", walk(dgps).filter(node => node.items).map(node => node.items.length), [1]);
+  eq(lang + " edit action", walk(dgps).filter(node => node.tag === "button" && node.dataset.action === "edit-rules").map(node => node.attrs.text), [words["setup.rules_edit"]]);
+  eq(lang + " no link to a sub page", walk(dgps).filter(node => node.tag === "a").length, 0);
+  const rows = card => { const list = walk(card).find(node => node.tag === "dl"); return list.children.map(node => [node.tag, node.attrs.textRaw]); };
+  const comma = lang === "de" ? "," : ".", better = lang === "de" ? RtkI18n.v2de["DGPS or better"] : "DGPS or better";
+  eq(lang + " eight rule values", rows(dgps), [["dt", words["setup.rule_fix"]], ["dd", better], ["dt", words["setup.rule_window"]], ["dd", "5"],
+    ["dt", "H ≤"], ["dd", "0" + comma + "05 m"], ["dt", localText("Satellites ≥")], ["dd", "10"], ["dt", "V ≤"], ["dd", "0" + comma + "10 m"],
+    ["dt", "HDOP ≤"], ["dd", "1" + comma + "5"], ["dt", localText("Correction age ≤")], ["dd", "5 s"], ["dt", localText("Horizontal spread ≤")], ["dd", "0" + comma + "05 m"]]);
+  eq(lang + " labels are translated", [localText("Satellites ≥"), localText("Correction age ≤"), localText("Horizontal spread ≤")].every(text => typeof text === "string" && text.length > 2), true);
+  eq(lang + " deviations shown", walk(dgps).filter(node => node.attrs.class==="kit-badge").map(node => node.attrs.text), [words["setup.deviation"].replace("{count}","1")]);
   eq(lang + " deviations kept", settingsGateDeviations.length, 1);
   eq(lang + " no frame mix for RTK FIXED", hint(gateCard({values: """ + GATE_VALUES + r""", deviations: []}), "frame-mix").length, 0);
-  const setup = fieldSetupCard({});
-  eq(lang + " frame epoch help", hint(setup, "frame-epoch").map(node => node.attrs.text), [words["ui.frame_epoch_help"]]);
-  eq(lang + " setup badge", badge(setup), [words["ui.new_measurements_only"]]);
+  eq(lang + " a missing value has no unit", rows(gateCard({values: {}, deviations: []})).filter(row => row[0] === "dd").map(row => row[1]), Array(8).fill("—"));
+  eq(lang + " finer limits keep their digits", rows(gateCard({values: {max_gst_horizontal_sigma_m: 0.035, max_correction_age_sec: 2.5, max_hdop: 2}, deviations: []})).filter(row => row[0] === "dd").map(row => row[1]).filter(text => text !== "—"),
+    ["0" + comma + "035 m", "2" + comma + "0", "2" + comma + "5 s"]);
+  const setup = fieldSetupCard({}), helps = walk(setup).filter(node => node.tag === "details");
+  eq(lang + " three closed helps behind a question mark", helps.map(node => [node.attrs.class, Boolean(node.attrs.open || node.open), node.children[0].tag, node.children[0].attrs.textRaw]), Array(3).fill(["setup-help", false, "summary", "?"]));
+  eq(lang + " one short help per field", walk(setup).filter(node => node.tag === "small").map(node => node.attrs.text), ["setup.height_short", "setup.frame_short", "setup.epoch_short"].map(key => words[key]));
+  eq(lang + " short helps fit 28 characters", ["setup.height_short", "setup.frame_short", "setup.epoch_short"].every(key => words[key].length <= 28), true);
+  eq(lang + " summary named after the field", helps[0].children[0].attrs["aria-label"], words["setup.help_more"].replace("{field}", words["ui.antenna_height"] + " (m)"));
+  eq(lang + " frame epoch help in its details", [hint(setup, "frame-epoch").length, hint(helps[2], "frame-epoch").map(node => node.attrs.textRaw)], [1, [words["ui.frame_epoch_help"]]]);
+  eq(lang + " long helps in the details", helps.map(node => node.children[1].attrs.textRaw), [words["ui.antenna_height_help"] + " " + words["setup.height_empty"], words["setup.frame_help"] + " " + words["ui.field_setup_points_keep"], words["ui.frame_epoch_help"]]);
+  eq(lang + " points keep only in the frame details", textOf(setup).split(words["ui.field_setup_points_keep"]).length, 2);
+  eq(lang + " no badge on the rules and the field setup", [badge(dgps), badge(setup), textOf(dgps).includes(words["ui.new_measurements_only"]), textOf(setup).includes(words["ui.new_measurements_only"])], [[], [], false, false]);
   eq(lang + " points keep", textOf(setup).includes(words["ui.field_setup_points_keep"]), true);
+  eq(lang + " no configuration link (the correction row of the chrome leads there)", walk(setup).filter(node => node.tag === "a").length, 0);
 }
 RtkI18n.setLanguage("en");
-""", stubs=STORE_STUB + TREE_STUB + r"""
+""", stubs=STORE_STUB + TREE_STUB + SETUP_KIT_STUB + r"""
 const main = {querySelectorAll: () => []};
 const dataRow = (label, value) => h("div", {class: "data-row"}, h("span", {text: label}), h("b", {textRaw: value}));
 const frameMixHint = fix => fix === "DGPS" ? "mix" : "";
@@ -574,19 +699,6 @@ const editMeasurementGate = () => {}, resetMeasurementGate = () => {}, saveField
 
 
 # Measure summary (#24-UI Task 3) and the #38a reminder: pure helpers under Node, sessionStorage stubbed.
-REMINDER_PREFIXES = ("const tr=", "let staleSinceSeq=", "function fixIsUsable(") + ROUTE_PREFIXES + (
-    "let frameReminderHidden=", "function frameReminderDismissed(", "function dismissFrameReminder(",
-    "function frameReminderInfo(")
-SUMMARY_PREFIXES = REMINDER_PREFIXES + ("const V2_DE=", "function localText(", "const fmt=", "const sampleLabel=",
-                                        "function capacityText(", "const MEASUREMENT_METHODS=",
-                                        "function measurementSamples(", "function fieldSummaryRows(")
-SESSION_STUB = r"""
-const sessionData = new Map();
-let sessionThrows = false;
-globalThis.sessionStorage = {
-  getItem(key) { if (sessionThrows) throw new Error("blocked"); return sessionData.has(key) ? sessionData.get(key) : null; },
-  setItem(key, value) { if (sessionThrows) throw new Error("blocked"); sessionData.set(key, String(value)); }};
-"""
 
 
 class TestMeasureSummary(unittest.TestCase):
@@ -670,193 +782,56 @@ eq("signature changes when the reminder is hidden", signature(empty) !== shown, 
         self.assertEqual(out["failures"], [])
 
     def test_measure_screen_order(self):
-        mount = app_line("function mountStatus(){")
-        primary = re.search(r'h\("div",\{class:"status-primary"\},([\w,]+)\)', mount)
-        self.assertIsNotNone(primary, "status-primary column")
-        classes = []
-        for name in primary.group(1).split(","):
-            found = re.search(r"\b" + name + r'=h\("(?:section|div)",\{class:"([^"]*)"', mount)
-            self.assertIsNotNone(found, name)
-            classes.append(next(item for item in found.group(1).split()
-                                if item in ("status-project", "readiness-hero", "status-setup", "status-last",
-                                            "field-actions")))
-        self.assertEqual(classes, ["status-project", "readiness-hero", "status-setup", "status-last", "field-actions"])
+        mount = test_ui.app_function_source("function mountStatus(")
+        lead = re.search(r'replace\(slots\.lead,([\w,]+)\);replace\(slots\.context,([\w,]+)\);', mount)
+        self.assertIsNotNone(lead, "native Measure content in the field places")
+        self.assertEqual(lead.group(1).split(","), ["hero", "last"])
+        self.assertEqual(lead.group(2).split(","), ["setup", "reminders", "lineContext", "quality", "capacityBox", "diagnostics"])
+        for name in ('setup.classList.add("field-setup-summary")', 'hero.classList.add("readiness-hero"',
+                     'last.classList.add("status-last")', 'title:tr("ui.field_setup"'):
+            self.assertIn(name, mount)
+        self.assertIn('slots.actions(actions,"single")', mount)
+        self.assertNotIn("footer", mount)
         self.assertNotIn("contextRow('Measurement')", mount)
-        self.assertIn('class:"tool-card status-last"', mount)
+        self.assertIn('last=ui.card()', mount)
         # The summary renders as the last step of the single updateStatus (#29b E7), exactly once.
-        self.assertEqual(APP_JS.count("renderFieldSummary(live);"), 1)
-        self.assertTrue(app_line("function updateStatus(").endswith("renderFieldSummary(live);}"))
+        self.assertEqual(APP_JS.count("renderFieldSummary(l);"), 1)
+        self.assertIn("renderFieldSummary(l);", test_ui.app_function_source("function renderStatusCore("))
+        self.assertEqual(APP_JS.count("function updateStatus("), 1)
         self.assertIsNone(re.search(r"^updateStatus=", APP_JS, re.M), "no updateStatus layer")
 
 
 # Device overview and connections (#24-UI Task 4): four areas, one connections page, secrets without the QR module.
-DEVICE_STATUS = r"""{system: {display_name: "RTK-TEST", version: "VTEST", uptime_sec: 120, reset_cause: "HARD", ip: "192.0.2.1"},
-  board: {fs_total_bytes: 1000000, fs_free_bytes: 100000, wifi_rssi: -55},
-  stats: {wifi_ssid_aktiv: "Field <net>", ntrip_state: "streaming", ble_auth_failures: 1, nmea_tcp_auth_failures: 2},
-  fix: {qual: 4, fix_status_text: "RTK_FIXED", sats: 17},
-  rtcm: {msm: ["MSM5"], mount: "MOUNT", epoch_age_sec: 2, stale: false},
-  ble: {clients: 1}, nmea_tcp: {clients: 2}, log_entries: 4}"""
 # Every text of a node tree, translated (text) and raw (textRaw) alike.
-TEXT_STUB = r"""
-const textAll = node => walk(node).map(item => [(item.attrs || {}).text, (item.attrs || {}).textRaw].filter(value => value != null).join(" ")).join(" ");
-const notices = node => walk(node).filter(item => (item.attrs || {})["data-notice"]).map(item => item.attrs["data-notice"]);
-const replace = (target, ...children) => { target.children = children.flat(Infinity); };
+
+
+DEVICE_KIT_STUB = r"""
+function kitNode(tag,model={}){const n=h(tag,model,...(model.content||[]));n.append=(...items)=>n.children.push(...items);n.classList={add:value=>n.attrs.class=(n.attrs.class||"")+" "+value};n.update=patch=>{Object.assign(n.attrs,patch);if(patch.badge&&!n.children.includes(patch.badge))n.children.push(patch.badge);};return n;}
+const ui={card:m=>kitNode("section",{class:"kit-card",...m}),heroTile:m=>kitNode("article",m),listRow:m=>kitNode("a",m),stateMark:state=>kitNode("span",{state}),badge:(kind,text)=>kitNode("b",{kind,text}),button:(kind,m)=>kitNode("button",{kind,text:m.label,handler:m.onActivate})};
 """
 
 
 class TestDeviceAreas(unittest.TestCase):
 
-    def test_device_overview_has_four_areas(self):
-        out = run_app_node(AREA_PREFIXES + ("const V2_DE=", "function localText(", "function authFailureTotal(",
-                                            "function capacityText(", "function themeLabel(", "async function mountDevice("), r"""
-const status = """ + DEVICE_STATUS + r""";
-const run = async (lang, aborted) => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; store.state = {}; api.calls = [];
-  const controller = new AbortController();
-  api.answer = () => { if (aborted) controller.abort(); return status; };
-  await mountDevice(controller.signal);
-  return main;
-};
-await run("en", false);
-eq("one status request", api.calls, ["/status"]);
-const nav = walk(main).filter(node => node.tag === "nav" && node.attrs.class === "device-links");
-eq("one menu", nav.length, 1);
-const links = walk(nav[0]).filter(node => node.tag === "a");
-eq("four areas", links.map(link => link.attrs.href),
-  ["/#device/connections", "/#device/display", "/#device/diagnostics", "/#device/maintenance"]);
-const linkText = () => walk(main).filter(node => node.tag === "a").map(link => {
-  const parts = walk(link);
-  return [parts.find(node => node.tag === "b"), parts.find(node => node.tag === "small")].map(node => node && (node.attrs.text || node.attrs.textRaw));
-});
-eq("titles and short lines", linkText(), [["Connections", "Field <net> · streaming · 1 BLE · 2 TCP"],
-  ["Operation & display", "English · Automatic"], ["Diagnostics", "MSM5 · 4 entries"],
-  ["Maintenance", "Configuration backup · restart"]]);
-const metrics = walk(main).filter(node => node.tag === "article" && /device-metric/.test(node.attrs.class || ""))
-  .map(card => card.children.map(child => child && child.attrs && (child.attrs.text || child.attrs.textRaw)));
-eq("metrics", metrics, [["Network", "Field <net>", "-55 dBm · 192.0.2.1"], ["GNSS", "RTK_FIXED", "17 satellites"],
-  ["Corrections", "MSM5", "MOUNT · 2.0 s"], ["Storage", "0.9 / 1.0 MB", "Storage is running low"]]);
-eq("no restart button", walk(main).filter(node => node.tag === "button" && /Restart/.test(node.attrs.text || "")).length, 0);
-eq("identity", textAll(main).includes("RTK-TEST"), true);
-eq("status kept", store.state.status === status, true);
-await run("de", false);
-const de = dict.de;
-eq("german titles", linkText().map(item => item[0]),
-  [de["ui.route_connections"], de["ui.route_display"], de["ui.route_diagnostics"], de["ui.route_maintenance"]]);
-eq("german short lines", linkText().slice(1).map(item => item[1]),
-  ["Deutsch · " + de["ui.theme_auto"],
-   "MSM5 · 4 " + RtkI18n.v2de["entries"], de["ui.device_link_maintenance"]]);
-await run("en", true);
-eq("aborted: skeleton only", main.children.map(node => node.tag), ["skeleton"]);
-eq("aborted: no status kept", store.state.status, undefined);
-RtkI18n.setLanguage("en");
-""", stubs=TREE_STUB + TEXT_STUB + r"""
-const main = {children: []};
-const store = {state: {}, set(patch) { Object.assign(this.state, patch); }};
-const api = {calls: [], answer: null, json: async (path, options) => { api.calls.push(path); if (!options || !options.signal) throw new Error("no signal"); return api.answer(); }};
-const skeleton = () => h("skeleton", {});
-const fmt = (value, digits = 2) => Number(value).toFixed(digits);
-const quantity = (count, one, many) => count + " " + (count === 1 ? one : many);
-const duration = seconds => seconds + " s";
-const setConnection = () => {};
-const $ = () => ({textContent: ""});
-const STORAGE_RESERVE_RATIO = .2;
-function rebootDevice() {}
-""", asynchronous=True)
-        self.assertEqual(out["failures"], [])
-        for gone in ("refineDeviceSummary", "legacyDeviceMount", "mountDeviceChild"):
-            self.assertNotIn(gone, APP_JS)
-
     def test_connections_load_access_once(self):
         areas, device = source("77-device-areas.js"), source("75-device.js")
-        # One fetch of /api/access per mount; the technical details still list the endpoint as a link.
         self.assertEqual(areas.count('api.json("/api/access"'), 1)
         self.assertNotIn('"/api/access"', device)
-        self.assertEqual(areas.count("mountConfiguration(signal)"), 1)
-        self.assertIn('"data-group":"internet"', areas)
+        self.assertNotIn("mountConfiguration(", areas)
         self.assertIn('"data-group":"access"', areas)
-        # No second form variant: the configuration form comes from mountConfiguration only.
+        # #118 E2: the data streams read /api/access only when opened, with the work signal of the page; the codes need no QR module.
+        section = multi_line_function("function fillAccessSection(")
+        self.assertIn("onToggle:open=>{if(open)fillStreamDetails(slot,page);}", section)
+        self.assertNotIn("ensureQr(", section)
+        self.assertNotIn("fillStreamDetails(", multi_line_function("async function mountDevice("))
         self.assertNotIn("configuration-layout", areas)
-        for prefix in ("async function setTcpAuthentication(", "async function rotateStreamKey("):
-            line = app_line(prefix)
-            self.assertNotIn("renderRoute(", line, prefix)
-            self.assertTrue(line[line.index("{") + 1:].startswith("const target=sectionTarget('[data-group=\"access\"]');"),
-                            prefix)
+        write = app_line("async function deviceAccessWrite(")
+        self.assertNotIn("renderRoute(", write)
+        self.assertIn("{signal:page.signal}", write)
         self.assertEqual(APP_JS.count('"/api/label"'), 1)
-        self.assertIn('"/api/label"', app_line("async function fillLabelBlocks("))
-        self.assertNotIn("ensureQr(", app_line("async function fillLabelBlocks("))
-        connections = app_line("async function mountConnections(")
-        self.assertLess(connections.index("await mountConfiguration(signal);if(signal.aborted)return;"),
-                        connections.index("fillAccessGroup(access,signal)"))
-        self.assertNotIn("Promise.all", connections)
-
-    def test_access_secrets_do_not_need_the_qr_module(self):
-        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "const dataRow=", "function secretPanel(",
-                            "function blockNotice(", "async function fillLabelBlocks(", "async function fillQrCodes("), r"""
-const LABEL = {device_code: "CODE-1234", ble_pin: "654321", stream_token: "tok-abc", wifi_qr: "WIFI:T:WPA;S:RTK;P:x;;"};
-const slot = name => ({tag: "div", attrs: {class: name}, children: [], isConnected: true});
-const retry = node => walk(node).find(item => item.tag === "button") || {attrs: {handler: () => failures.push("no retry button")}};
-// 1. The secrets stand before the QR module is asked; a QR failure leaves them and retries only the graphic.
-let secret = slot("secret-slot"), qr = slot("qr-slot");
-currentSecret = secret;
-await fillLabelBlocks(secret, qr, new AbortController().signal);
-currentSecret = null;
-eq("label fetched once", labelCalls, ["/api/label"]);
-eq("secret panel", secret.children.map(node => node.attrs.class), ["tool-card secret-panel"]);
-eq("device code and pin", [textAll(secret).includes("CODE-1234"), textAll(secret).includes("654321")], [true, true]);
-eq("stream key masked", textAll(secret).includes("tok-abc"), false);
-eq("secrets before the QR module", secretsAtQr, [true]);
-eq("qr notice", notices(qr), ["qr-unavailable"]);
-eq("qr notice text", textAll(qr).includes(dict.en["ui.qr_unavailable"]), true);
-qrFails = false;
-await retry(qr).attrs.handler();
-eq("qr retried", qrCalls, 2);
-eq("label still once", labelCalls.length, 1);
-eq("qr codes drawn with the label", [qr.children.map(node => node.tag), qrLabels], [["qr-codes"], [LABEL]]);
-eq("secrets kept", textAll(secret).includes("CODE-1234"), true);
-// 2. No label: a local notice with a retry, no QR attempt, the QR slot stays empty.
-labelCalls = []; qrCalls = 0; qrFails = true; labelAnswer = null;
-secret = slot("secret-slot"); qr = slot("qr-slot");
-await fillLabelBlocks(secret, qr, new AbortController().signal);
-eq("label unavailable", notices(secret), ["label-unavailable"]);
-eq("label unavailable text", textAll(secret).includes(dict.en["ui.label_unavailable"]), true);
-eq("no secret panel", walk(secret).some(node => /secret-panel/.test(node.attrs.class || "")), false);
-eq("no qr attempt", qrCalls, 0);
-eq("qr slot empty", qr.children, []);
-labelAnswer = LABEL;
-await retry(secret).attrs.handler();
-eq("retry loads the label", labelCalls, ["/api/label", "/api/label"]);
-eq("retry shows the secrets", textAll(secret).includes("CODE-1234"), true);
-eq("then the QR module", qrCalls, 1);
-// 3. Navigation after the label answer: both slots stay as they were.
-labelCalls = []; qrCalls = 0;
-secret = slot("secret-slot"); qr = slot("qr-slot");
-const view = new AbortController();
-abortOnLabel = view;
-await fillLabelBlocks(secret, qr, view.signal);
-abortOnLabel = null;
-eq("aborted: slots unchanged", [secret.children, qr.children], [[], []]);
-eq("aborted: no qr attempt", qrCalls, 0);
-// 4. A detached slot (page rebuilt) is not filled.
-secret = slot("secret-slot"); qr = slot("qr-slot"); secret.isConnected = false;
-await fillLabelBlocks(secret, qr, new AbortController().signal);
-eq("detached: slots unchanged", [secret.children, qr.children], [[], []]);
-// 5. Navigation while the QR module loads: no notice, no graphic.
-secret = slot("secret-slot"); qr = slot("qr-slot");
-const late = new AbortController();
-abortOnQr = late;
-await fillLabelBlocks(secret, qr, late.signal);
-eq("aborted during qr: qr slot unchanged", qr.children, []);
-""", stubs=TREE_STUB + TEXT_STUB + r"""
-let labelCalls = [], labelAnswer = null, abortOnLabel = null, abortOnQr = null, qrCalls = 0, qrFails = true, qrLabels = [], secretsAtQr = [];
-let currentSecret = null;
-async function optionalJson(path, signal) { labelCalls.push(path); if (!signal) throw new Error("no signal"); if (abortOnLabel) abortOnLabel.abort(); return labelAnswer; }
-async function ensureQr() { qrCalls += 1; if (currentSecret) secretsAtQr.push(textAll(currentSecret).includes("CODE-1234")); if (abortOnQr) { abortOnQr.abort(); abortOnQr = null; throw new Error("QR code module could not be loaded."); } if (qrFails) throw new Error("QR code module could not be loaded."); }
-function qrCodes(label) { qrLabels.push(label); return h("qr-codes", {}); }
-function rotateStreamKey() {}
-labelAnswer = {device_code: "CODE-1234", ble_pin: "654321", stream_token: "tok-abc", wifi_qr: "WIFI:T:WPA;S:RTK;P:x;;"};
-""", asynchronous=True)
-        self.assertEqual(out["failures"], [])
+        # #118: the connections overview is a section of the device page; no bridge row mounts the old view any more.
+        self.assertNotIn("function mountConnections(", APP_JS)
+        self.assertNotIn("setInterval", areas)
 
     def test_qr_loader_can_retry(self):
         out = run_app_node(("let qrPromise=null;",), r"""
@@ -877,77 +852,12 @@ globalThis.document = {body: {dataset: {assetVersion: "v1"}},
         self.assertEqual(out["failures"], [])
 
 
-class TestDisplayPage(unittest.TestCase):
 
-    def test_display_page_is_browser_only(self):
-        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "const CONFIG_ROUTE=", "function themeLabel(", "function themeControl(", "async function mountDisplay("), r"""
-const run = async lang => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; api.calls = [];
-  await mountDisplay({view: "display"}, new AbortController().signal);
-};
-await run("en");
-const layout = main.children[0];
-eq("layout", layout.attrs.class, "settings-layout");
-const cards = layout.children.filter(node => node.attrs && node.attrs["data-card"]);
-eq("cards", cards.map(node => node.attrs["data-card"]), ["language", "display", "measure-link"]);
-eq("no device request", api.calls, []);
-eq("scope hint", textOf(layout.children[0]), "Settings on this page apply to this browser only.");
-const link = walk(cards[2]).find(node => node.tag === "a");
-eq("measure link", link && link.attrs.href, "/#measure/setup");
-eq("moved text", textOf(cards[2]).includes("Measurement method, measurement rules and field setup are under Measure"), true);
-const all = walk(main);
-eq("no session card", all.some(node => (node.attrs || {})["data-card"] === "session"), false);
-eq("no sign-out button here", all.some(node => node.tag === "button" && /Sign out/.test(node.attrs.text || "")), false);
-eq("no method or rules controls", all.some(node => /measurement-choice|field-setup/.test((node.attrs || {}).class || "")), false);
-eq("connection state", connection, ["Settings ready", "ok"]);
-const group = walk(cards[1]).find(node => (node.attrs || {}).role === "group");
-eq("theme group", group && [group.attrs.class, group.attrs["aria-label"]], ["segmented theme-choice", "Appearance"]);
-const choices = walk(group).filter(node => node.tag === "button");
-eq("theme buttons", choices.map(node => [node.attrs["data-theme-choice"], node.attrs.text, node.attrs["aria-pressed"]]),
-  [["auto", "Automatic", true], ["light", "Light", false], ["dark", "Dark", false], ["high-contrast", "High contrast", false]]);
-eq("no contrast switch", walk(cards[1]).some(node => /^High contrast o/.test(node.attrs.text || "")), false);
-eq("one listener, tied to the route signal", [listeners.length, listeners[0].type, listeners[0].options.signal instanceof AbortSignal], [1, "rtk-theme-change", true]);
-choices[2].attrs.onclick();
-eq("a click only sets the theme", [RtkI18n.getTheme(), api.calls, renderCalls], ["dark", [], 0]);
-RtkI18n.setTheme("auto");
-await run("de");
-eq("german theme buttons", walk(main).filter(node => node.tag === "button" && (node.attrs || {})["data-theme-choice"]).map(node => node.attrs.text),
-  [dict.de["ui.theme_auto"], dict.de["ui.theme_light"], dict.de["ui.theme_dark"], dict.de["ui.high_contrast"]]);
-const de = dict.de;
-eq("german hint", textOf(main.children[0].children[0]), de["ui.display_scope"]);
-eq("german moved text", textOf(main.children[0].children[3]).includes(de["ui.moved_to_measure"]), true);
-RtkI18n.setLanguage("en");
-""", stubs=TREE_STUB + TEXT_STUB + r"""
-const main = {children: []};
-const api = {calls: [], json: async path => { api.calls.push(path); throw new Error("the display page must not fetch"); }};
-let connection = null;
-const setConnection = (...args) => { connection = args; };
-const text = value => String(localText(value));
-const dataRow = () => h("div", {});
-const skeleton = () => h("skeleton", {});
-async function logout() {}
-let keepAwake = false;
-const syncWakeLock = async () => {};
-let renderCalls = 0;
-const renderRoute = () => { renderCalls += 1; };
-const listeners = [];
-// A scope-local document: the global one stays absent for i18n.js.
-const document = {addEventListener: (type, handler, options) => listeners.push({type, handler, options})};
-Object.defineProperty(globalThis, "navigator", {value: {}, configurable: true});
-""", asynchronous=True)
-        self.assertEqual(out["failures"], [])
-        mount = app_line("async function mountDisplay(")
-        for needle in ('"data-card":"language"', '"data-card":"display"', '"data-card":"measure-link"'):
-            self.assertIn(needle, mount)
-        for gone in ('"/api/tracking"', '"/status"', "measurement-choice", "field-setup"):
-            self.assertNotIn(gone, mount)
-        self.assertNotIn('"data-card":"session"', APP_JS)
-        self.assertNotIn("function mountSettings(", APP_JS)
+class TestDisplayPage(unittest.TestCase):
 
     def test_header_sign_out_follows_the_language(self):
         out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "function runButtonAction(",
-                            "function headerSignOut("), r"""
+                            "function headerSignOut(", "let signOutRun=", "function shellSignOut(", "async function shellSignOutRun("), r"""
 const read = () => ({text: label.textContent, aria: button.attrs["aria-label"], title: button.title});
 RtkI18n.setLanguage("en");
 headerSignOut();
@@ -980,8 +890,10 @@ const button = {attrs: {}, title: "", onclick: null, disabled: false, isConnecte
   classList: {add() {}, remove() {}},
   setAttribute(name, value) { this.attrs[name] = value; }, removeAttribute(name) { delete this.attrs[name]; },
   querySelector: selector => selector === ".header-action-label" ? label : null};
-const $ = id => id === "sign-out" ? button : null;
-let logouts = 0, failure = null;
+const navs = {}, main = {}, document = {querySelector: () => ({})};
+const $ = id => id === "sign-out" ? button : (navs[id] ||= {setAttribute() {}});
+const showFeedback = () => {}, dismissFeedback = () => {};
+let logouts = 0, failure = null, leavingDocument = false;
 const errors = [];
 const showError = error => errors.push(error.message);
 async function logout() { logouts += 1; if (failure) throw failure; }
@@ -1030,223 +942,164 @@ globalThis.location = {replace: url => replaced.push(url)};
 class TestDiagnosticsAndMaintenance(unittest.TestCase):
 
     def test_restart_and_backup_live_under_maintenance(self):
-        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "async function mountMaintenance("), r"""
-const run = async lang => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; api.calls = [];
-  const controller = new AbortController();
-  await mountMaintenance({view: "maintenance"}, controller.signal);
-  return main.children[0];
-};
-const layout = await run("en");
-eq("layout", layout.attrs.class, "maintenance-layout");
-const cards = layout.children.filter(node => node.attrs && node.attrs["data-card"]);
-eq("cards", cards.map(node => node.attrs["data-card"]), ["config-backup", "restart"]);
-if (cards.length !== 2) return;
-eq("no request", api.calls, []);
-eq("connection state", connection, ["Maintenance ready", "ok"]);
-const backup = cards[0];
-eq("restore notice slot: the card carries .config-backup", /(^| )config-backup( |$)/.test(backup.attrs.class), true);
-eq("title", textOf(walk(backup).find(node => node.tag === "h2")), "Device configuration");
-const english = textAll(backup);
-eq("scope names the measurement rules", english.includes("measurement rules"), true);
-eq("secrets sentence", english.includes("The file contains Wi-Fi and NTRIP passwords in plain text. Keep it like a key."), true);
-eq("survey hint", english.includes("Survey data (projects and points) are not part of it; back them up under Projects → Data management."), true);
-eq("survey link", walk(backup).filter(node => node.tag === "a").map(node => node.attrs.href), ["/#projects", "/api/config/backup"]);
-const download = walk(backup).find(node => node.tag === "a" && node.attrs.href === "/api/config/backup");
-eq("download", [download.attrs.class, download.attrs.textRaw], ["btn secondary", "Download device configuration"]);
-const buttons = walk(backup).filter(node => node.tag === "button");
-eq("restore button", buttons.map(node => [node.attrs.text, node.attrs.handler === restoreConfiguration]), [["Restore device configuration", true]]);
-const restart = cards[1];
-eq("restart title", textOf(walk(restart).find(node => node.tag === "h2")), "Restart");
-eq("restart scope", textAll(restart).includes("The web app and the data streams pause until the device is back. Survey data and configuration are kept."), true);
-eq("restart button", walk(restart).filter(node => node.tag === "button").map(node => [node.attrs.text, node.attrs.kind, node.attrs.handler === rebootDevice]),
-  [["Restart device", "danger", true]]);
-await run("de");
-const de = dict.de, german = textAll(main);
-for (const key of ["ui.maintenance_backup_title", "ui.maintenance_secrets", "ui.maintenance_survey_hint", "ui.maintenance_restart_title",
-  "ui.maintenance_restart_scope", "ui.guided_backup_help", "ui.guided_backup_kicker", "ui.guided_backup_download",
-  "ui.guided_backup_restore"])
-  eq("german " + key, german.includes(de[key]), true);
-eq("german scope names the rules", de["ui.guided_backup_help"].includes("Messregeln"), true);
-RtkI18n.setLanguage("en");
-""", stubs=TREE_STUB + TEXT_STUB + r"""
-const main = {children: []};
-const api = {calls: [], json: async path => { api.calls.push(path); throw new Error("the maintenance page must not fetch"); }};
-let connection = null;
-const setConnection = (...args) => { connection = args; };
-function restoreConfiguration() {}
-function rebootDevice() {}
-async function mountConfiguration() { main.children = [h("form", {class: "configuration-layout"})]; }
+        # #118: maintenance is a section of the device page; its body is the maintenance layout and carries the owner signal.
+        out = run_app_node(AREA_PREFIXES + ("const V2_DE=", "function localText(", "const MAINTENANCE_SCOPE=", "const maintenanceText=", "function rawExport(", "function rawExportShow(", "function fillMaintenanceSection("), r"""
+const owner=new AbortController().signal;
+const run=async lang=>{RtkI18n.setLanguage(lang);api.calls=[];const section={body:settingsNode('div',{class:'device-section-body'})};fillMaintenanceSection(section,owner);main.children=[section.body];return section.body;};
+const layout=await run('en');
+eq('layout',[layout.attrs.class,layout.ownerSignal===owner],['device-section-body maintenance-layout',true]);
+const cards=layout.children.filter(node=>node.attrs&&node.attrs['data-card']);
+eq('cards',cards.map(node=>node.attrs['data-card']),['config-backup','restart']);
+eq('no automatic requests',api.calls,[]);
+const backup=cards[0],restart=cards[1];
+eq('restore notice slot',/(^| )config-backup( |$)/.test(backup.attrs.class),true);
+eq('title',textAll(walk(backup).find(node=>node.tag==='h2')),dict.en['ui.maintenance_backup_title']);
+eq('actual backup sections',walk(backup).filter(node=>node.attrs['data-backup-section']).map(node=>node.attrs['data-backup-section']),['connections','credentials','measurement','field_setup','stakeout']);
+for(const key of ['maint.private','maint.excluded'])eq('truthful '+key,textAll(backup).includes(dict.en[key]),true);
+eq('rules and method scope',textAll(backup).includes(dict.en['ui.rules_title'])&&textAll(backup).includes(dict.en['ui.method_title']),true);
+eq('projects remain separate',walk(backup).filter(node=>node.tag==='a').map(node=>node.attrs.href),['/#projects']);
+eq('no link to a section of the same page',walk(restart).filter(node=>node.tag==='a').length,0);
+const actions=walk(backup).filter(node=>node.tag==='button');
+eq('backup and restore actions',actions.map(node=>[node.attrs.textRaw,node.attrs.handler===maintenanceBackup,node.attrs.handler===restoreConfiguration]),[[dict.en['maint.backup'],true,false],[dict.en['ui.guided_backup_restore'],false,true]]);
+eq('restart title',textAll(walk(restart).find(node=>node.tag==='h2')),dict.en['ui.maintenance_restart_title']);
+eq('accurate resume/cancel consequences',textAll(restart).includes(dict.en['maint.restart_scope']),true);
+eq('restart action',walk(restart).filter(node=>node.tag==='button').map(node=>[node.attrs.textRaw,node.attrs.kind,node.attrs.handler===rebootDevice]),[[dict.en['ui.device_restart'],'danger',true]]);
+await run('de');const german=textAll(main);
+for(const key of ['ui.maintenance_backup_title','maint.private','maint.excluded','ui.rules_title','ui.method_title','ui.route_field_setup','maint.stakeout','ui.maintenance_restart_title','maint.restart_scope','maint.backup','ui.guided_backup_restore'])eq('german '+key,german.includes(dict.de[key]),true);
+RtkI18n.setLanguage('en');
+""", stubs=TREE_STUB + TEXT_STUB + SETTINGS_KIT_STUB + r"""
+const main={children:[]},api={calls:[],json:async path=>{api.calls.push(path);throw Error('maintenance must not fetch automatically');}};
+function maintenanceBackup(){}function restoreConfiguration(){}function rebootDevice(){}
+const store={state:{live:null}},deviceWatch=(signal,paint)=>paint();
 """, asynchronous=True)
         self.assertEqual(out["failures"], [])
-        # Static: the three actions have exactly one place each, and the form has none of them any more.
-        self.assertEqual(APP_JS.count('iconButton("Restart device",rebootDevice'), 1)
-        self.assertEqual(APP_JS.count('href:"/api/config/backup"'), 1)
-        self.assertEqual(APP_JS.count("restoreConfiguration,"), 1)
-        maintenance = app_line("async function mountMaintenance(")
-        for needle in ('iconButton("Restart device",rebootDevice', 'href:"/api/config/backup"', "restoreConfiguration,"):
-            self.assertIn(needle, maintenance)
-        form = source("80-configuration.js")
-        form = form[form.index("async function mountConfiguration("):]
-        for gone in ('"/api/config/backup"', "restoreConfiguration", "config-backup", "restoreButton"):
-            self.assertNotIn(gone, form)
-        # The console no longer restarts; the overview never did (E9).
-        self.assertNotIn("rebootDevice", app_line("async function mountModule("))
+        maintenance=app_line("function fillMaintenanceSection(")
+        self.assertNotIn("setConnection(",maintenance)
+        self.assertEqual(maintenance.count("onActivate:maintenanceBackup"),1)
+        self.assertEqual(maintenance.count("onActivate:restoreConfiguration"),1)
+        self.assertEqual(maintenance.count("onActivate:rebootDevice"),1)
+        form=source("80-configuration.js")
+        form=form[form.index("async function mountConfiguration("):]
+        for gone in ('"/api/config/backup"',"restoreConfiguration","config-backup","restoreButton","rebootDevice"):
+            self.assertNotIn(gone,form)
+        self.assertNotIn("rebootDevice",multi_line_function("function diagConsole("))
 
-    def test_maintenance_view_mounts_the_maintenance_page(self):
+    def test_device_view_mounts_every_device_section(self):
+        # #118: one mount for the device page; a section has no view of its own.
         router = source("90-live-router.js")
-        self.assertIn("maintenance:(route,signal)=>mountMaintenance(route,signal)", router)
-        self.assertNotIn("maintenance:(route,signal)=>mountConfiguration", router)
+        self.assertIn("device:(route,signal)=>mountDevice(route,signal)", router)
+        for gone in ("display:", "maintenance:", '"device-info":', "mountMaintenance", "mountDisplay", "mountDeviceInfo"):
+            self.assertNotIn(gone, router)
+        mount = multi_line_function("async function mountDevice(")
+        for fill in ("fillStatusSection(sections.status,", "fillConnectionsSection(sections.connections,", "fillAccessSection(sections.access,", "fillDisplaySection(sections.display,", "fillMaintenanceSection(sections.maintenance,"):
+            self.assertEqual(mount.count(fill), 1, fill)
 
-    def test_diagnostics_lead_to_expert_pages(self):
-        out = run_app_node(AREA_PREFIXES + ("const V2_DE=", "function localText(", "function capacityText(", "const dataRow=",
-                                            "const pageIntro=", "async function mountDiagnostics("), r"""
-const status = """ + DEVICE_STATUS + r""";
-api.answer = () => status;
-const run = async lang => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; api.calls = [];
-  await mountDiagnostics(new AbortController().signal);
-};
-await run("en");
-eq("one status request", api.calls, ["/status"]);
-const navs = walk(main).filter(node => node.tag === "nav");
-eq("one expert menu", navs.map(node => node.attrs.class), ["device-links diagnostic-links"]);
-const nav = navs[0];
-eq("menu follows the figures row", main.children[main.children.findIndex(node => /diagnostics-summary/.test(node.attrs.class || "")) + 1], nav);
-const links = walk(nav).filter(node => node.tag === "a");
-eq("three links in order", links.map(link => link.attrs.href),
-  ["/#device/diagnostics/rtcm", "/#device/diagnostics/log", "/#device/diagnostics/console"]);
-const small = link => textRaw(walk(link).find(node => node.tag === "small"));
-const bold = link => textRaw(walk(link).find(node => node.tag === "b"));
-eq("titles", links.map(bold), ["RTCM message details", "Log", "Receiver console"]);
-eq("short lines", links.map(small), ["MSM5", "4 entries", "For experts: commands to the receiver"]);
-const hrefs = walk(main).filter(node => node.tag === "a").map(node => node.attrs.href);
-eq("support package stays", hrefs.includes("/api/diagnostics?download=1"), true);
-eq("no label or access link", hrefs.filter(href => /device\/label|device\/connections\/access/.test(href)), []);
-eq("no label text", textAll(main).includes("label & QR"), false);
-eq("field diagnostics still mounts", mounted, 1);
-await run("de");
-const de = dict.de, germanLinks = walk(main).filter(node => node.tag === "nav").flatMap(node => walk(node).filter(item => item.tag === "a"));
-eq("german titles", germanLinks.map(bold), [de["ui.route_rtcm"], de["ui.route_log"], de["ui.route_console"]]);
-eq("german expert line", small(germanLinks[2]), de["ui.expert_only"]);
-eq("english expert line", dict.en["ui.expert_only"], "For experts: commands to the receiver");
-RtkI18n.setLanguage("en");
-""", stubs=TREE_STUB + TEXT_STUB + r"""
-const main = {children: []};
-const textRaw = node => node && (node.attrs.text || node.attrs.textRaw);
-const api = {calls: [], answer: null, json: async path => { api.calls.push(path); return api.answer(); }};
-const skeleton = () => h("skeleton", {});
-const fmt = (value, digits = 2) => Number(value).toFixed(digits);
-const quantity = (count, one, many) => count + " " + (count === 1 ? one : many);
-const duration = seconds => seconds + " s";
-const setConnection = () => {};
-const notice = (message, kind) => h("div", {class: "notice " + kind, text: message});
-const renderRoute = () => {};
-let mounted = 0;
-async function mountFieldDiagnostics() { mounted += 1; }
+    def test_diagnostics_page_mounts_tabs(self):
+        out = run_app_node(AREA_PREFIXES + ("const V2_DE=", "function localText(", "function capacityText(", "const dataRow=", "function diagTab(", "function diagMetrics(", "function diagFacts(", "function stakeoutInstance(", "async function mountDiagnostics(", "const deviceState=", "function ntripErrorText("), r"""
+const status=Object.assign(""" + DEVICE_STATUS + r""",{});Object.assign(status.board,{ram_free_bytes:2097152,ram_alloc_bytes:1048576});api.answer=()=>status;
+Date.now=()=>1700000000000;
+const run=async(lang,focus)=>{RtkI18n.setLanguage(lang);main.children=[];api.calls=[];mounted.length=0;await mountDiagnostics({view:'diagnostics',params:focus?{focus}:{}},new AbortController().signal);return main.children[0];};
+const layout=await run('en');
+eq('one status request',api.calls,['/status']);
+eq('recorder joined before the read, offered the status',[joined,offered],[1,1]);
+eq('tab model',tabsModel.items.map(item=>item.id),['log','rtcm','field']);
+eq('tab from the route',tabsModel.value,'log');
+eq('tab commit waits for the shell',typeof tabsModel.beforeChange,'function');
+const summary=layout.children[0];
+eq('summary first, then the tabs',[/diagnostics-summary/.test(summary.attrs.class),layout.children[1].attrs.class],[true,'kit-tabs']);
+const articles=summary.children.filter(node=>node.tag==='article');
+eq('four figures',articles.map(node=>node.attrs.class),['metric device-metric','metric device-metric','metric device-metric','metric device-metric']);
+eq('figure values',articles.slice(1).map(node=>node.children.map(child=>child.attrs.text)),[['GNSS','RTK_FIXED','17 satellites'],[dict.en['diag.link_age'],dict.en['device.streaming'],'2.0 s'],['Memory','2.0 MB','of 3.0 MB']]);
+const snapshot=summary.children.find(node=>/diag-snapshot/.test((node.attrs||{}).class||''));
+eq('snapshot time of the read',snapshot&&snapshot.attrs.textRaw,dict.en['diag.snapshot_at'].replace('{time}',RtkI18n.formatTime(new Date(1700000000000))));
+const footer=walk(layout).find(node=>node.tag==='footer');
+eq('one support row',walk(footer).filter(node=>(node.attrs||{}).textRaw===dict.en['diag.support_title']).length,1);
+eq('support provenance',textAll(footer).includes(dict.en['diag.support']),true);
+eq('no menu, no refresh',[walk(layout).filter(node=>node.tag==='nav').length,textAll(layout).includes(localText('Refresh'))],[0,false]);
+eq('the selected pane mounts',mounted.map(item=>item[0]),['log']);
+eq('pane contract',mounted[0][1],['page','readAt','recorder','repaint','status','transfers']);
+await run('en','console');eq('console focus opens the field tab',[tabsModel.value,mounted.map(item=>item[0]),mounted[0][2]],['field',['field'],true]);
+await run('de');
+eq('translated support row',textAll(main).includes(dict.de['diag.support_title'])&&textAll(main).includes(dict.de['diag.support']),true);
+eq('translated snapshot',walk(main).some(node=>(node.attrs||{}).textRaw===dict.de['diag.snapshot_at'].replace('{time}',RtkI18n.formatTime(new Date(1700000000000)))),true);
+// rc31 finding 4: the link state uses the device page's wording (deviceState), "—" when the device names none.
+const linkState=()=>walk(main).filter(node=>node.tag==='article').map(node=>node.children.map(child=>child.attrs.text)).find(row=>row[0]===RtkI18n.t('diag.link_age'))[1];
+eq('translated link state',linkState(),dict.de['device.streaming']);
+eq('one wording on both pages',linkState(),deviceState('streaming'));
+// rc31 fix round 1 (R-276 3): only the seven firmware states reach the shared formatter; anything else shows "—".
+for(const lang of ['en','de']){
+for(const state of ['disabled','waiting_wifi','connecting','streaming','backoff','auth_error','mount_error']){status.stats.ntrip_state=state;await run(lang);const shown=linkState();RtkI18n.setLanguage(lang);eq('known link state '+lang+' '+state,[shown,shown===state],[deviceState(state),false]);}
+for(const state of ['unrecognized_state','undefined','null','']){status.stats.ntrip_state=state;await run(lang);eq('unrecognized link state '+lang+' '+JSON.stringify(state),linkState(),'—');}
+}
+delete status.stats.ntrip_state;await run('en');eq('unknown link state',linkState(),'—');
+RtkI18n.setLanguage('en');
+""", stubs=TREE_STUB + TEXT_STUB + SETTINGS_KIT_STUB + r"""
+globalThis.addEventListener=()=>{};globalThis.removeEventListener=()=>{};
+const main={children:[]},api={calls:[],answer:null,json:async path=>{api.calls.push(path);if(joined!==1+offered)throw Error('join before the first request');return api.answer();}};
+const skeleton=()=>h('skeleton',{}),fmt=(value,digits=2)=>Number(value).toFixed(digits),quantity=(count,one,many)=>count+' '+(count===1?one:many),duration=seconds=>seconds+' s';
+const setConnection=()=>{},notice=(message,kind)=>h('div',{class:'notice '+kind,text:message});
+const shell={replaceRoute:()=>({})};let tabsModel=null,joined=0,offered=0;
+ui.tabs=model=>{tabsModel=model;const node=settingsNode('div',{class:'kit-tabs'});node.update=patch=>Object.assign(model,patch);return node;};
+ui.disclosure=model=>settingsNode('details',{},[].concat(model.content||[]));
+const diagRecorderSession={join:()=>{joined++;return{status:{},known:'current',view:fn=>fn(),offer:()=>{offered++;},lock:{}};}};
+const diagTransfer=(kind,signal,title)=>({node:h('div',{class:'diag-transfer'}),start(){},busy:()=>false,view(){}});
+const mounted=[],pane=id=>async(host,signal,ctx,flags)=>{mounted.push([id,Object.keys(ctx).sort(),flags.console,Object.isFrozen(flags)]);};
+const diagLogPane=pane('log'),diagRtcmPane=pane('rtcm'),diagFieldPane=pane('field');
 """, asynchronous=True)
         self.assertEqual(out["failures"], [])
 
-    def test_console_points_to_maintenance_for_the_restart(self):
-        mount = app_line("async function mountModule(")
-        self.assertIn('href:"/#device/maintenance"', mount)
-        self.assertIn('tr("ui.console_restart_link","Restart the device: Maintenance")', mount)
-        self.assertIn('href:"/#device/diagnostics",text:"Open support package"', mount)
-        self.assertNotIn("destructive-zone", mount)
+    def test_console_has_no_cross_links(self):
+        console = multi_line_function("function diagConsole(")
+        for gone in ("href:", "rebootDevice", "Receiver", "Firmware", "Task restarts", "listRow"):
+            self.assertNotIn(gone, console)
 
 
-LIBRARY_STUBS = TREE_STUB + TEXT_STUB + r"""
-const main = {children: []};
-const skeleton = () => h("skeleton", {});
-const quantity = (count, one, many) => count + " " + (count === 1 ? one : many);
-const fmt = (value, digits = 2) => Number(value).toFixed(digits);
-const dataRow = (label, value) => h("div", {class: "data-row", "data-label": label, text: value});
-const setConnection = (...args) => { connection = args; };
-let connection = null;
-const store = {state: {}, set(patch) { Object.assign(this.state, patch); }};
-const PROJECT_READ_TIMEOUT = 20000;
-const api = {calls: [], answer: null, json: async (path, options) => { api.calls.push([path, options && options.signal === signalSeen]); return api.answer(); }};
-let signalSeen = null;
-const projectCard = project => h("button", {class: "project-card", textRaw: project.name});
-const frameNotice = () => [];
-function createProject() {}
-function restoreSurvey() {}
-function compactSurvey() {}
-function mountProjectDetail() { throw new Error("not a detail route"); }
-function archiveLibrary(tracking) { return (tracking.archives || []).length ? h("section", {class: "archive-library"}) : []; }
-"""
 # The library and the archive mount through the route cache (#29b); these tests start each mount without an entry.
-LIBRARY_CACHE_PREFIXES = ("const ROUTE_CACHE_LIMIT=", "const CACHED_VIEWS=", "const routeCache=", "function cacheGet(",
-                          "function cachePut(", "async function swrMount(", "function trackingSignature(",
-                          "function trackingFresh(")
-LIBRARY_TRACKING = r"""{projects: [{id: "p1", name: "One"}, {id: "p2", name: "Two"}], active_project_id: "p1", storage_bytes: 2048,
-  archives: [{id: "a1"}, {id: "a2"}]}"""
 
 
 class TestProjectLibrary(unittest.TestCase):
 
     def test_library_has_one_export_place(self):
-        library = app_line("function renderLibrary(")
+        library = multi_line_function("function renderProjectLibrary(")
         self.assertIn("render:renderLibrary", app_line("async function mountProjects("))
         self.assertNotIn("ACTIVE PROJECT EXPORT", library)
         self.assertNotIn("export-card", library)
         self.assertNotIn("format=geojson", library)
         # The complete survey backup has one place; the project view keeps its own per-project backup link.
         self.assertEqual(APP_JS.count('"/api/tracking/export?format=backup"'), 1)
-        self.assertIn('"/api/tracking/export?format=backup"', library)
+        # Plan #116 E1: the backup lives in the bridge until #118 shows it under Device › Maintenance.
+        self.assertIn('"/api/tracking/export?format=backup"', app_line("function libraryBackupBridge("))
+        self.assertIn("libraryBackupBridge(", library)
         self.assertNotIn("archiveLibrary", source("15-store-api.js"))
         self.assertIn("archive:(route,signal)=>mountArchive(route,signal)", source("90-live-router.js"))
 
-    def test_library_links_to_archive_and_labels_the_data_backup(self):
-        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "function capacityText(") +
-                           LIBRARY_CACHE_PREFIXES + ("function renderLibrary(", "async function mountProjects("), r"""
+    def test_library_mount_has_one_owned_read_and_keeps_catalog_state(self):
+        # Native tabs, translated backup controls and layout are covered by acceptance/60-projects.js.
+        out = run_app_node(("const tr=", "const V2_DE=", "function localText(") +
+                           LIBRARY_CACHE_PREFIXES + ("function pageLife(", "let libraryFailed=", "function libraryLoad(",
+                                                     "function libraryFresh(", "function renderLibrary(",
+                                                     "async function mountProjects("), r"""
 const tracking = """ + LIBRARY_TRACKING + r""";
-const run = async (lang, withArchives) => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; api.calls = []; routeCache.clear();
-  api.answer = () => Object.assign({}, tracking, {archives: withArchives ? tracking.archives : []});
-  const controller = new AbortController();
-  signalSeen = controller.signal;
-  await mountProjects({view: "projects", path: "projects"}, controller.signal);
-};
-const cls = node => node.attrs && node.attrs.class;
-await run("en", true);
-eq("one tracking request with the signal", api.calls, [["/api/tracking", true]]);
-eq("children", main.children.map(cls), ["screen-toolbar", "project-list", "archive-entry", "tool-card data-management"]);
-const entry = main.children.find(node => cls(node) === "archive-entry");
-eq("entry", entry && [entry.tag, entry.attrs.href, entry.attrs.text], ["a", "/#archive", "Archived projects (2)"]);
-const details = main.children.find(node => /data-management/.test(cls(node) || "")) || h("missing", {});
-eq("details", details.tag, "details");
-const summary = walk(details).find(node => node.tag === "summary");
-eq("summary", summary && summary.attrs.text, "Survey data backup & data management");
-eq("scope sentence", textAll(details).includes(String(dict.en["ui.data_management_scope"])), true);
-eq("scope names the device area", String(dict.en["ui.data_management_scope"]).includes("Device → Maintenance"), true);
-eq("links", walk(details).filter(node => node.tag === "a").map(node => [node.attrs.href, cls(node)]),
-  [["/#device/maintenance", "text-link"], ["/api/tracking/export?format=backup", "btn secondary"]]);
-eq("backup download text", (walk(details).find(node => node.tag === "a" && /format=backup/.test(node.attrs.href)) || {attrs: {}}).attrs.text, "Download survey data backup");
-eq("journal row", walk(details).filter(node => (node.attrs || {})["data-label"]).map(node => [node.attrs["data-label"], node.attrs.text]), [["Recording journal", "2.0 KB"]]);
-eq("buttons", walk(details).filter(node => node.tag === "button").map(node => [node.attrs.text, node.attrs.handler === restoreSurvey, node.attrs.handler === compactSurvey]),
-  [["Restore backup", true, false], ["Optimize storage", false, true]]);
-eq("no export card", main.children.filter(node => /export/.test(cls(node) || "")).length, 0);
-eq("no geojson or csv link", walk(main).filter(node => node.tag === "a" && /geojson|csv/.test(node.attrs.href || "")).length, 0);
-await run("de", true);
-const german = main.children.find(node => cls(node) === "archive-entry");
-eq("german entry", german && german.attrs.text, String(dict.de["ui.archive_entry"]).replace("{count}", "2"));
-eq("german summary", textAll(main).includes(dict.de["ui.data_management_title"]), true);
-eq("german scope", textAll(main).includes(dict.de["ui.data_management_scope"]), true);
-eq("german download", textAll(main).includes(dict.de["ui.survey_backup_download"]), true);
-await run("en", false);
-eq("no archives: no entry", main.children.map(cls), ["screen-toolbar", "project-list", "tool-card data-management"]);
-RtkI18n.setLanguage("en");
+const controller = new AbortController();signalSeen=controller.signal;
+// #116 E4 fix round 4 (R-244): the read goes on the page's life (the route's signal and pagehide), not on the bare signal.
+globalThis.addEventListener=()=>{};
+const json=api.json;let readSignal=null;api.json=(path,options)=>{readSignal=options.signal;return json(path,options);};
+api.answer=()=>tracking;
+await mountProjects({view:"projects",path:"projects"},controller.signal);
+eq("one bounded tracking read",api.calls.map(call=>call[0]),["/api/tracking"]);
+eq("one current renderer",libraryRenders.map(item=>item.archive),[false]);
+eq("actual catalog preserved",libraryRenders[0].tracking,tracking);
+eq("tracking kept",store.state.tracking,tracking);
+eq("reading never selects another project",store.state.tracking.active_project_id,"p1");
+eq("catalog never refreshes receiver data",store.state.live,undefined);
+routeCache.clear();const page = new AbortController();api.answer=()=>new Promise(()=>{});mountProjects({view:"projects",path:"projects"},page.signal);await Promise.resolve();
+eq("the read lives while its page lives",readSignal.aborted,false);page.abort();eq("and ends with it",readSignal.aborted,true);
 """, stubs=LIBRARY_STUBS, asynchronous=True)
         self.assertEqual(out["failures"], [])
 
     def test_library_texts_are_defined_in_both_languages(self):
         out = run_app_node((), r"""
 const expected = {
-  "ui.archive_entry": ["Archived projects ({count})"],
   "ui.archive_empty": ["No archived projects."],
   "ui.data_management_title": ["Survey data backup & data management"],
   "ui.data_management_scope": ["Backs up and restores all projects with their points. The device configuration (Wi-Fi, NTRIP, measurement settings) is backed up separately under Device → Maintenance."],
@@ -1259,36 +1112,24 @@ for (const [key, [en]] of Object.entries(expected)) {
 """)
         self.assertEqual(out["failures"], [])
 
-    def test_archive_view_lists_archives_with_a_way_back(self):
+    def test_archive_mount_is_direct_and_ignores_aborted_revalidation(self):
         out = run_app_node(("const tr=", "const V2_DE=", "function localText(") + LIBRARY_CACHE_PREFIXES +
                            ("function renderArchive(", "async function mountArchive("), r"""
 const tracking = """ + LIBRARY_TRACKING + r""";
-const run = async (lang, withArchives, abortOnAnswer) => {
-  RtkI18n.setLanguage(lang);
-  main.children = []; api.calls = []; delete store.state.tracking; routeCache.clear();
-  const controller = new AbortController();
-  signalSeen = controller.signal;
-  api.answer = () => { if (abortOnAnswer) controller.abort(); return Object.assign({}, tracking, {archives: withArchives ? tracking.archives : []}); };
-  await mountArchive({view: "archive", path: "archive"}, controller.signal);
-};
-const cls = node => node.attrs && node.attrs.class;
-await run("en", true, false);
-eq("one tracking request with the signal", api.calls, [["/api/tracking", true]]);
-eq("back link and library", main.children.map(node => cls(node)), ["text-link", "archive-library"]);
-if (main.children.length !== 2) return;
-eq("back link", [main.children[0].tag, main.children[0].attrs.href, main.children[0].attrs.text], ["a", "/#projects", "Back to projects"]);
-eq("tracking kept", store.state.tracking && store.state.tracking.archives.length, 2);
-eq("connection", connection, ["Projects updated", "ok"]);
-await run("en", false, false);
-eq("empty: back link and notice", main.children.map(node => cls(node)), ["text-link", "empty-state"]);
-eq("empty text", textAll(main.children[1]).trim(), "No archived projects.");
-await run("de", false, false);
-eq("german empty text", textAll(main.children[1]).trim(), dict.de["ui.archive_empty"]);
-eq("german back link", main.children[0].attrs.text, "Back to projects");
-await run("en", true, true);
-eq("aborted: skeleton only", main.children.map(node => node.tag), ["skeleton"]);
-eq("aborted: tracking not kept", store.state.tracking, undefined);
-RtkI18n.setLanguage("en");
+let controller=new AbortController();signalSeen=controller.signal;api.answer=()=>tracking;
+await mountArchive({view:"archive",path:"archive"},controller.signal);
+eq("one direct owned read",api.calls,[["/api/tracking",true]]);
+eq("one archive renderer",libraryRenders.map(item=>item.archive),[true]);
+eq("actual archive metadata retained",libraryRenders[0].tracking.archives,tracking.archives);
+eq("current catalog state",store.state.tracking,tracking);
+eq("fresh connection",connection,["Projects updated","ok"]);
+routeCache.clear();libraryRenders.length=0;api.calls=[];delete store.state.tracking;
+controller=new AbortController();signalSeen=controller.signal;
+api.answer=()=>{controller.abort();return tracking;};
+await mountArchive({view:"archive",path:"archive"},controller.signal);
+eq("aborted read never renders",libraryRenders.length,0);
+eq("aborted read never updates store",store.state.tracking,undefined);
+eq("aborted route keeps its skeleton",main.children.map(node=>node.tag),["skeleton"]);
 """, stubs=LIBRARY_STUBS, asynchronous=True)
         self.assertEqual(out["failures"], [])
 
@@ -1308,118 +1149,67 @@ const observeCapacity = () => {};
         self.assertEqual(out["failures"], [])
 
     def test_survey_maintenance_actions_end_quietly_after_navigation(self):
-        out = run_app_node(("async function compactSurvey(",), r"""
+        # The real storage owner and runner (plan #116 E0): nothing is sent after the page ended, only "ok" follows a
+        # sent run (after the runner's "running"), and every run leaves the owner idle.
+        out = run_app_node(STORAGE_OWNER + ("const storageEnded=", "async function maintenanceAction(",
+                                            "function pickSurveyFile(", "async function compactSurvey("), r"""
+await storageOperationReconcile();
+eq("the owner is idle after its first observation", storageOperation().state, "idle");
 async function act(run, navigate) {
-  renders = 0; activeController = new AbortController();
+  renders = 0; trackingWrites = 0; feedbackKinds.length = 0; activeController = new AbortController();
   const done = run();
+  if (navigate === "after-send") for (let turn = 0; turn < 20 && !trackingWrites; turn++) await Promise.resolve();
   if (navigate) activeController.abort();
   await done;
+  eq("the run ends idle", storageOperation().state, "idle");
   return renders;
 }
 eq("compact stays on its view", await act(() => compactSurvey(), false), 1);
-eq("compact after navigation: no render", await act(() => compactSurvey(), true), 0);
-eq("compact after navigation: still reported", feedbackKinds.slice(-1), ["ok"]);
+eq("compact before confirmation: no render", await act(() => compactSurvey(), true), 0);
+eq("compact before confirmation: no command or old notice", [trackingWrites,feedbackKinds], [0,[]]);
+eq("compact sent before navigation: no render", await act(() => compactSurvey(), "after-send"), 0);
+eq("compact sent before navigation: durable outcome still reported", [trackingWrites,feedbackKinds], [1,["running","ok"]]);
 async function restore(navigate) {
   renders = 0; activeController = new AbortController();
-  restoreSurvey();
+  const done = restoreSurvey();
   const input = lastInput;
   input.files = [{text: async () => "{}"}];
-  const finished = input.listeners.change();
+  input.listeners.change();
   if (navigate) activeController.abort();
-  await finished;
+  await done;
+  eq("the restore ends idle", storageOperation().state, "idle");
   return renders;
 }
 eq("restore stays on its view", await restore(false), 1);
 eq("restore after navigation: no render", await restore(true), 0);
 """, stubs=r"""
-let renders = 0, activeController = null, modalAnswer = true, lastInput = null;
+let renders = 0, trackingWrites = 0, activeController = null, modalAnswer = true, lastInput = null;
 const feedbackKinds = [];
-const h = (tag, attrs) => { const node = {tag, attrs: attrs || {}, files: [], listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; }, click() {}}; lastInput = node; return node; };
-const tr = (key, english) => english;
+const h = (tag, attrs) => { const node = {tag, attrs: attrs || {}, files: [], listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; }, click() {}, remove() {}}; lastInput = node; return node; };
+const tr = (key, english) => english == null ? key : english;
 const renderRoute = () => { renders += 1; };
 const modal = async () => modalAnswer;
 const isNdjsonBackup = () => true;
-const api = {write: async () => ({json: async () => ({projects: []})})};
+const api = {write: async () => ({json: async () => ({projects: []})}), json: async () => { throw Object.assign(new Error("Line not found."), {status: 404}); }};
+const store = {state: {live: {}}}, document = {hidden: false, body: {append() {}}, addEventListener() {}}, addEventListener = () => {};
+const restartHoldActive = () => false, PROJECT_READ_TIMEOUT = 20000;
 const applyTrackingMutation = result => result;
-const trackingAction = async () => ({});
+const trackingAction = async () => { trackingWrites++; return {}; };
 const reportLegacySkipped = () => {};
 const showError = error => { throw error; };
 const rejectionInfo = error => ({text: String(error)});
 const restoreSummaryText = () => "restored";
 const FEEDBACK_NOTICE_MS = 1, FEEDBACK_SUCCESS_MS = 1;
 const showFeedback = entry => { feedbackKinds.push(entry.kind); };
+const dismissFeedback = () => {};
 const forgetTrackingCache = () => {};
-""" + multi_line_function("async function restoreSurvey(") + r"""
-async function maintenanceAction(running, run, success) { const result = await run(); showFeedback(Object.assign({key: "maintenance"}, success(result))); return result; }
-""", asynchronous=True)
+""" + multi_line_function("async function restoreSurvey("), asynchronous=True)
         self.assertEqual(out["failures"], [])
 
 
 
-EXPORT_PREFIXES = ("const tr=", "const V2_DE=", "function localText(", "function projectExportFormats(",
-                   "function geojsonExportActions(")
-EXPORT_STUBS = TREE_STUB
 # History stubs for the sheet binding: entries with state and URL; history.back() is queued like in a browser and lands
 # later through deliver(target), which fires popstate; a hash assignment is a fragment navigation with a synchronous popstate.
-HISTORY_PREFIXES = ("const LEAVE_QUESTION_PAUSE_MS=", "let leavingDocument=", "function leaveDocument(", "let closingSheetFromHistory=", "function pushSheetEntry(",
-                    "function bindSheetHistory(", "function onSheetPopstate(", "async function requestSheetClose(")
-HISTORY_STUBS = r"""
-const base = "http://local.test/";
-let entries = [], index = 0, backs = 0, pushes = 0, queued = 0;
-const timers = [];
-const setTimeout = (fn, ms) => { timers.push([fn, ms]); return timers.length; };
-const overlay = {dialogs: [], querySelectorAll() { return this.dialogs.filter(dialog => dialog.open); },
-  querySelector() { return this.querySelectorAll()[0] || null; }};
-const copy = value => value == null ? null : JSON.parse(JSON.stringify(value));
-const history = {
-  get state() { return entries[index].state; },
-  pushState(state, title, url) { entries.splice(index + 1); entries.push({state: copy(state), url: url || entries[index].url}); index += 1; pushes += 1; },
-  replaceState(state, title, url) { entries[index] = {state: copy(state), url: url || entries[index].url}; },
-  back() { backs += 1; queued += 1; }};
-const location = {
-  get href() { return entries[index].url; },
-  get hash() { return "#" + entries[index].url.split("#")[1]; },
-  set hash(value) { entries.splice(index + 1); entries.push({state: null, url: base + "#" + String(value).replace(/^#/, "")}); index += 1; onSheetPopstate(); }};
-const reset = hash => { entries = [{state: null, url: base + "#" + hash}]; index = 0; backs = 0; pushes = 0; queued = 0; overlay.dialogs = []; timers.length = 0;
-  ignoredSheetPops = []; sheetNavigation = null; leavingDocument = false; leaveQuestion = null; leavePause = null; pendingSheetSteps.clear();
-  dirty = false; released = 0; answerQuestion = null; questions.length = 0; };
-// A queued history.back() lands: one entry down from the page's entry, or where the browser put it (target).
-const deliver = target => { if (!queued) { failures.push("popstate delivered without a queued history.back()"); return; } queued -= 1; index = target === undefined ? index - 1 : target; onSheetPopstate(); };
-// The user presses Back: one entry down, then popstate.
-const userBack = () => { index -= 1; onSheetPopstate(); };
-const sheet = guard => {
-  const dialog = {open: true, closes: 0, returnValue: "", handlers: [],
-    addEventListener(name, fn) { if (name === "close") this.handlers.push(fn); },
-    close(value) { if (!this.open) return; this.open = false; this.closes += 1; if (value !== undefined) this.returnValue = value;
-      const handlers = this.handlers; this.handlers = []; handlers.forEach(fn => fn()); }};
-  if (guard) dialog.closeGuard = guard;
-  overlay.dialogs.push(dialog); bindSheetHistory(dialog); return dialog;
-};
-const tick = () => new Promise(resolve => process.nextTick(resolve));
-const onSheet = () => Boolean(history.state && history.state.rtkSheet);
-// The unsaved configuration form and the app's question (modal) for leaving the document: dirty is false unless a test sets it.
-let dirty = false, released = 0, answerQuestion = null;
-const questions = [];
-const tr = (key, fallback) => fallback;
-const main = {querySelector: selector => selector === '.configuration-layout[data-dirty="true"]' && dirty ? {} : null};
-const releaseDirtyGuard = () => { dirty = false; released += 1; };
-const modal = options => { questions.push(options); return new Promise(resolve => { answerQuestion = resolve; }); };
-"""
-PROJECT_ACTION_STUBS = r"""
-let activeController = null, renders = 0, hashes = [], modalAnswer = {name: "New"}, release = null;
-const messages = [];
-const MEASURE_ROUTE = "measure";
-const location = {set hash(value) { hashes.push(value); }};
-const renderRoute = () => { renders += 1; };
-const modal = async () => modalAnswer;
-const trackingAction = () => new Promise(resolve => { release = resolve; });
-const showSuccess = text => messages.push(["ok", text]);
-const showError = error => messages.push(["critical", String(error)]);
-const setConnection = () => {};
-const capacityText = (text, values) => text.replace(/\{(\w+)\}/g, (_, key) => values[key]);
-const capacityNumber = value => value;
-const localText = value => value;
-"""
 
 
 class TestProjectView(unittest.TestCase):
@@ -1429,7 +1219,8 @@ class TestProjectView(unittest.TestCase):
 RtkI18n.setLanguage("de");
 const formats = projectExportFormats({id: "a/b", name: "Field"});
 eq("formats", formats.map(item => item.format), ["geojson", "csv", "archive"]);
-eq("geojson has no href", "href" in (formats[0] || {href: "missing row"}), false);
+eq("geojson href", formats[0].href, "/api/tracking/export?project_id=a%2Fb&format=geojson");
+eq("mime and extension", formats.map(item => [item.type, item.extension]), [["application/geo+json", "geojson"], ["text/csv", "csv"], ["application/x-ndjson", "ndjson"]]);
 eq("csv href", (formats[1] || {}).href, "/api/tracking/export?project_id=a%2Fb&format=csv");
 eq("archive href", (formats[2] || {}).href, "/api/tracking/export?project_id=a%2Fb&format=backup");
 const parts = key => String(dict.de[key]).split(" – ");
@@ -1455,8 +1246,8 @@ eq("de download translated", dict.de["ui.export_download"] !== dict.en["ui.expor
         self.assertIn('tr("ui.export_download"', component)
 
     def test_export_has_one_geojson_place(self):
-        self.assertEqual(APP_JS.count("format=geojson"), 1)
-        self.assertIn("format=geojson", test_ui.app_function_source("function exportGeojsonControl("))
+        self.assertEqual(APP_JS.count("function exportGeojsonControl("), 1)
+        self.assertIn("api.request(spec.href", test_ui.app_function_source("function exportGeojsonControl("))
         # The log page keeps its own text share; the project view has no share closure any more.
         self.assertNotIn("const share=async", source("70-project-detail.js"))
 
@@ -1565,14 +1356,19 @@ eq("h: a late own popstate still does not close the next sheet", late.open, true
         self.assertEqual(out["failures"], [])
 
     def test_sheet_closing_runs_through_one_path(self):
-        export = app_line("function openProjectExport(")
-        for needle in ("closeGuard", "requestSheetClose(dialog)", "preventDefault()",
-                       "EXPORT_SHEET_GUARDS.get(sheetController.signal)", "geojsonExportActions(project,sheetController.signal)"):
+        export = multi_line_function("async function openProjectSheet(")
+        for needle in ("closeGuard", "requestSheetClose(node)", "preventDefault()",
+                       "EXPORT_SHEET_GUARDS.get(sheetSignal)", "exportGeojsonControl(project,{signal:sheetSignal"):
             self.assertIn(needle, export, needle)
+        self.assertEqual(APP_JS.count("async function openProjectSheet("), 1)
+        self.assertIn('return openProjectSheet(project,tracking,"project",signal,document.activeElement)',
+                      app_line("function openProjectMenu("))
+        self.assertIn('return openProjectSheet(project,store.state.tracking,"export",signal,opener)',
+                      app_line("function openProjectExport("))
         navigation = source("20-navigation.js")
         self.assertIn('addEventListener("popstate",onSheetPopstate)', navigation)
         self.assertNotIn('overlay.querySelector("dialog[open]")', navigation)
-        self.assertIn("bindSheetHistory(node)", navigation)
+        self.assertIn('bindSheetHistory(node,node.dataset.historyReuse==="true")', navigation)
 
     def test_document_navigation_is_not_lost_to_a_sheet_history_step(self):
         # A sign-in redirect issued while a closing sheet's own history.back() is in flight was aborted when that
@@ -1804,7 +1600,7 @@ eq("title translated", [typeof title === "string" && title.trim() !== "", title 
 """)
         self.assertEqual(out["failures"], [])
         line = app_line("function leaveDocument(")
-        for needle in ('tr("ui.sign_in_unsaved",', 'tr("ui.sign_in_again",', "releaseDirtyGuard()"):
+        for needle in ('tr("ui.sign_in_unsaved"', 'tr("ui.sign_in_again"', "releaseDirtyGuard()"):
             self.assertIn(needle, line, needle)
 
     def test_sheet_action_navigates_after_the_sheet_history(self):
@@ -1837,41 +1633,109 @@ let currentHash = "";
 globalThis.location = {get hash() { return currentHash; }, set hash(value) { currentHash = "#" + String(value).replace(/^#/, ""); }};
 """, asynchronous=True)
         self.assertEqual(out["failures"], [])
-        self.assertIn("{dialog.close();return navigateAfterSheet(dialog,HELP_ROUTES[step.action.routeKey]);}",
-                      app_line("function whyStepNode("))
 
     def test_project_panel_order(self):
         detail = multi_line_function("async function mountProjectDetail(")
-        # WP4 (user request 30.10.): the stakeout entry sits right below the map, before the lists: map, project-tools, lists.
-        order = ['"data-slot":"project-tools"', '"PROJECT WORKSPACE"', "frameSlot,\n", "project-activation", '"Survey lines"',
-                 "project-actions", "project-danger"]
-        positions = [detail.find(needle) for needle in order]
+        panel = detail[detail.index("const panel="):detail.index("const legend=")]
+        order = ["projectHeader(project,tracking,signal,projectCounts)", "frameSlot", "tabs,linePanel,pointPanel,stakeoutPanel,controls"]
+        positions = [panel.find(needle) for needle in order]
         self.assertNotIn(-1, positions, dict(zip(order, positions)))
         self.assertEqual(positions, sorted(positions))
-        for gone in ("export-links", "text-actions", "Share GeoJSON"):
-            self.assertNotIn(gone, detail)
-        # #39 pin: the frame controls stay as they are.
-        self.assertIn('h("div",{class:"frame-notice-slot"},frameAssignmentControls(project))', detail)
-        for needle in ('href:"/#measure"', '"ui.go_measure"', '"ui.project_open_not_active"', "openProjectExport(project,signal)",
-                       '"ui.project_actions"', '"ui.project_export"', '"ui.project_danger_title"', '"ui.project_delete"',
-                       "activateProject(project,signal)"):
-            self.assertIn(needle, detail, needle)
+        self.assertIn('class:"map-workspace project-workspace"},canvas,panel', detail)
+        self.assertIn('frameBlockMount(project,signal)', detail)
+        self.assertNotIn("projectActionBar(", detail)
+        header = test_ui.app_function_source("function projectHeader(")
+        for needle in ('href:"/#measure"', '"ui.go_measure"', '"project.inactive"'):
+            self.assertIn(needle, header, needle)
+        # #117 unit 2: the one primary action and the header export are the page's chrome.
+        chrome = test_ui.app_function_source("function projectChrome(")
+        self.assertIn("activateProject(project,signal)", chrome)
+        self.assertIn("projectExportAction(project,tracking,signal,", chrome)
+        self.assertIn('openProjectSheet(project,tracking,"export",signal)', test_ui.app_function_source("function projectExportAction("))
+        self.assertNotIn("projectStakeout(", test_ui.APP_JS)
+        self.assertIn("projectChrome(project,tracking,signal)", detail)
+        fallback = test_ui.app_function_source("function renderProjectWithoutMap(")
+        self.assertIn("projectChrome(project,tracking,signal)", fallback)
+        self.assertIn("projectHeader(project,tracking,signal)", fallback)
+
+    def test_project_view_without_map(self):
+        # #91 E5 (Ruling 8): a map read that really fails (timeout, 503) renders the view without the map, once, with that
+        # error; nothing is cached and no map poll starts. Leaving the view (abort) stays the router's cancel path.
+        out = run_app_node((), r"""
+const project = {id: "p1", name: "One", line_count: 1, point_count: 2};
+const tracking = {projects: [project], active_project_id: null, active_line: null};
+async function mount(error, abortFirst) {
+  calls.length = 0; fallbacks.length = 0; reads.length = 0;
+  const controller = new AbortController();
+  mapAnswer = () => { if (abortFirst) controller.abort(); return Promise.reject(error); };
+  let outcome = "resolved";
+  try { await mountProjectDetail(tracking, controller.signal, null); } catch (thrown) { outcome = thrown; }
+  return {outcome, signal: controller.signal};
+}
+const timeout = Object.assign(new Error("timeout"), {name: "TimeoutError"});
+let result = await mount(timeout, false);
+eq("(i) the mount ends", result.outcome, "resolved");
+eq("(i) one map read with the project deadline", reads, [["/api/tracking/map?limit=500&project_id=p1", 20000, true]]);
+eq("(i) the view without the map, once", fallbacks.length, 1);
+eq("(i) with the project, its tracking state, the view's signal and the error",
+  fallbacks.map(args => [args[0] === project, args[1] === tracking, args[2] === result.signal, args[3] === timeout]), [[true, true, true, true]]);
+eq("(i) chrome, then the loading status inside the metadata view, no cache, no poll, no success", calls,
+  ["chrome:One", "status:loading", ["metadata"], "fallback"]);
+const busy = Object.assign(new Error("Storage maintenance in progress. Please wait."), {status: 503, code: "storage_busy"});
+result = await mount(busy, false);
+eq("(ii) a 503 too", [result.outcome, fallbacks.length, fallbacks.length && fallbacks[0][3] === busy], ["resolved", 1, true]);
+eq("(ii) no cache, no poll, no success", calls,
+  ["chrome:One", "status:loading", ["metadata"], "fallback"]);
+const abort = Object.assign(new Error("Request cancelled"), {name: "AbortError"});
+result = await mount(abort, true);
+eq("(iii) leaving the view rejects with the AbortError", result.outcome === abort, true);
+eq("(iii) no view without the map", [fallbacks.length, calls],
+  [0, ["chrome:One", "status:loading", ["metadata"]]]);
+// Either sign of leaving is enough: an AbortError on a live signal, or any error after the view was left.
+result = await mount(abort, false);
+eq("(iii) an AbortError alone", [result.outcome === abort, fallbacks.length], [true, 0]);
+result = await mount(timeout, true);
+eq("(iii) a left view alone", [result.outcome === timeout, fallbacks.length], [true, 0]);
+""", stubs=r"""
+const calls = [], fallbacks = [], reads = [];
+let mapAnswer = null;
+const PROJECT_READ_TIMEOUT = 20000;
+const main = {};
+const currentRoute = () => ({path: "projects/p1", params: {id: "p1"}});
+const $ = id => ({set textContent(value) { calls.push(id === "view-title" ? "title:" + value : id); }});
+const store = {state: {live: null}};
+const tr = (key, fallback) => fallback;
+const projectMapStatus = kind => { calls.push("status:" + kind); return {status: kind}; };
+const h = (tag, attrs, ...children) => ({tag, attrs, children});
+const quantity = (count, single, plural) => count + " " + (count === 1 ? single : plural);
+const iconButton = label => ({button: label});
+const notice = label => ({notice: label});
+const projectChrome = (project, state, signal) => { calls.push("chrome:" + project.name); };
+const projectHeader = () => ({header: true});
+const frameBlockMount = () => ({node: [], sync() {}, begin: () => 1, take: () => false});
+const frameMissingHandlerSet = () => {}, frameRunEndProject = () => {}, localText = text => text;
+const replace = (target, ...children) => {
+  calls.push(children.map(child => child && child.attrs &&
+    child.attrs["data-project-map-loading"] !== undefined ? "metadata" : child));
+};
+const api = {json(path, options) { reads.push([path, options.timeout, options.signal instanceof AbortSignal]); return mapAnswer(); }};
+const cachePut = () => { calls.push("cachePut"); };
+const setConnection = label => { calls.push("connection:" + label); };
+const setTimeout = () => { calls.push("timer"); };
+const renderProjectWithoutMap = (...args) => { fallbacks.push(args); calls.push("fallback"); };
+""" + multi_line_function("async function mountProjectDetail("), asynchronous=True)
+        self.assertEqual(out["failures"], [])
 
     def test_project_view_texts_are_defined_in_both_languages(self):
         out = run_app_node((), r"""
 const expected = {
-  "ui.project_actions": ["Project actions"],
-  "ui.project_export": ["Export …"],
-  "ui.export_title": ["Export project"],
   "ui.export_share_hint": ["Share hands the file to another app; Download saves it through the browser."],
   "ui.export_geojson": ["GeoJSON – lines and object points"],
   "ui.export_csv": ["Point CSV – object points"],
   "ui.export_archive": ["Project archive – can be restored"],
   "ui.export_share": ["Share file"],
   "ui.export_download": ["Download file"],
-  "ui.project_open_not_active": ["Opening a project does not change the project you measure into."],
   "ui.go_measure": ["Go to Measure"],
-  "ui.project_danger_title": ["Delete"],
   "ui.project_delete": ["Delete project"]};
 for (const [key, [en]] of Object.entries(expected)) {
   eq(key + " en", dict.en[key], en);
@@ -1882,19 +1746,27 @@ for (const [key, [en]] of Object.entries(expected)) {
         self.assertEqual(out["failures"], [])
 
     def test_project_actions_end_quietly_after_navigation(self):
-        out = run_app_node(("async function activateProject(", "async function renameProject(", "async function deleteProject("), r"""
+        # Archiving runs through the storage owner of plan #116 E0 (real declarations); the expectations stay.
+        out = run_app_node(STORAGE_OWNER + ("const storageObserved=", "async function maintenanceAction(",
+                                            "let projectChoiceRun=", "function projectChoice(",
+                                            "async function selectProject(", "async function activateProject(",
+                                            "function returnToProjects(", "function pageLife(",
+                                            "async function reconcileTrackingWrite(", "async function renameProject(",
+                                            "async function deleteProject("), r"""
+await storageOperationReconcile();
 const project = {id: "p2", name: "Two", feature_count: 3};
 async function act(run, navigate) {
   renders = 0; hashes = []; messages.length = 0; release = null; activeController = new AbortController();
   const signal = activeController.signal, done = run(signal);
-  for (let i = 0; i < 5 && !release; i += 1) await new Promise(resolve => process.nextTick(resolve));
+  for (let i = 0; i < 20 && !release; i += 1) await new Promise(resolve => process.nextTick(resolve));
   if (navigate) activeController.abort();
   if (release) release({});
   await done;
   return [renders, hashes, messages.map(item => item[0])];
 }
 eq("activate stays and shows the active state", await act(signal => activateProject(project, signal), false), [1, [], ["ok"]]);
-eq("activate after navigation: reported only", await act(signal => activateProject(project, signal), true), [0, [], ["ok"]]);
+// Plan #116 E3a (R-181 finding 28): the answer of a choice whose page ended is neither adopted nor reported.
+eq("activate after navigation: not reported", await act(signal => activateProject(project, signal), true), [0, [], []]);
 eq("rename returns to the library", await act(() => renameProject(project), false), [0, ["projects"], []]);
 eq("rename after navigation: stays where the user went", await act(() => renameProject(project), true), [0, [], []]);
 modalAnswer = {confirm: "Two"};
@@ -1903,10 +1775,497 @@ eq("delete after navigation: reported only", await act(() => deleteProject(proje
 modalAnswer = true;
 eq("archive returns to the library", await act(() => archiveProject(project), false), [0, ["projects"], ["ok"]]);
 eq("archive after navigation: reported only", await act(() => archiveProject(project), true), [0, [], ["ok"]]);
-eq("archive from Measure returns to Measure", await act(() => archiveProject(project, true, true), false), [0, ["measure"], ["ok"]]);
-""", stubs=PROJECT_ACTION_STUBS + "\nconst forgetTrackingCache = () => {};\n" + multi_line_function("async function archiveProject("),
+eq("archive from Measure returns to Measure", await act(() => archiveProject(project, true, async () => project), false), [0, ["measure"], ["ok"]]);
+// #91 E2: from the library (same hash, no hashchange) the actions render the library again instead of setting the hash.
+routePath = "projects";
+modalAnswer = {name: "New"};
+eq("rename from the library renders it again", await act(() => renameProject(project), false), [1, [], []]);
+eq("rename from the library after navigation", await act(() => renameProject(project), true), [0, [], []]);
+modalAnswer = {confirm: "Two"};
+eq("delete from the library renders it again", await act(() => deleteProject(project), false), [1, [], ["ok"]]);
+eq("delete from the library after navigation", await act(() => deleteProject(project), true), [0, [], ["ok"]]);
+modalAnswer = true;
+eq("archive from the library renders it again", await act(() => archiveProject(project), false), [1, [], ["ok"]]);
+eq("archive from the library after navigation", await act(() => archiveProject(project), true), [0, [], ["ok"]]);
+eq("archive from Measure still returns to Measure", await act(() => archiveProject(project, true, async () => project), false), [0, ["measure"], ["ok"]]);
+""", stubs=PROJECT_ACTION_STUBS + r"""
+const tr = (key, english) => english, trText = tr;
+const api = {json: async () => { throw Object.assign(new Error("Line not found."), {status: 404}); },
+  post: () => new Promise(resolve => { release = resolve; })};
+let reactivationRun = null;
+const applyTrackingMutation = result => result;
+const store = {state: {live: {}}}, document = {hidden: false, addEventListener() {}}, addEventListener = () => {};
+const restartHoldActive = () => false, PROJECT_READ_TIMEOUT = 20000, FEEDBACK_NOTICE_MS = 1;
+// Plan #116 E2 Task 2.3: archiving reports its success in the dock (the running notice is not an outcome).
+const showFeedback = spec => { if (spec.kind !== "running") messages.push([spec.kind, spec.text]); }, rejectionInfo = error => ({text: String(error)});
+const dismissFeedback = () => {}, FEEDBACK_SUCCESS_MS = 1;
+""" + "\nconst leavingDocument = false;\nconst forgetTrackingCache = () => {};\n" + multi_line_function("async function archiveProject("),
                            asynchronous=True)
         self.assertEqual(out["failures"], [])
+
+    def test_project_action_lock(self):
+        out = run_app_node(("function projectActionLock(",), r"""
+const line = {id: "l1"};
+eq("active line in the active project", projectActionLock({id: "p1"}, {active_project_id: "p1", active_line: line}), true);
+eq("another project", projectActionLock({id: "p2"}, {active_project_id: "p1", active_line: line}), false);
+eq("no active line", projectActionLock({id: "p1"}, {active_project_id: "p1", active_line: null}), false);
+""")
+        self.assertEqual(out["failures"], [])
+
+
+# #91 E1-E3: the project card's action sheet. h() builds plain nodes; a dialog's close handlers run synchronously and
+# overlay.append gives each dialog a sheetHistory the test settles itself (settleSheet), like bindSheetHistory's own back.
+
+
+class TestProjectMenu(unittest.TestCase):
+
+    def test_row_menu_takes_the_focus_back_after_a_cancelled_action(self):
+        # Plan #116 E1 (H3): the row's kit "…" opens the sheet; a cancelled rename writes nothing and the focus goes back to
+        # that "…". The kit menu button is never busy; a second click while the sheet is open opens no second dialog (the
+        # owner loop of openProjectSheet keeps one sheet).
+        out = run_app_node(PROJECT_MENU_PREFIXES + ("function libraryText(", "const libraryCount=", "function projectRowSub(", "function projectCard("), r"""
+globalThis.trText = (key, fallback, values) => tr(key, fallback, values);
+const project = {id: "p2", name: "Two", feature_count: 3, line_count: 0, point_count: 3}, tracking = {active_project_id: "p1", active_line: null};
+routePath = "projects";
+activeController = new AbortController();
+const row = projectCard(project, tracking), button = row.menuButton;
+button.attrs.name = "project menu";
+document.activeElement = button;
+nodes.length = 0; focused.length = 0;
+button.click();
+focused.length = 0; // Ignore the initial Close-button focus while opening the native sheet.
+const dialogs = () => nodes.filter(item => item.tag === "dialog").length;
+eq("one sheet", dialogs(), 1);
+button.click();
+eq("a second click opens no second sheet", dialogs(), 1);
+modalAnswer = null;
+nodes.find(item => item.dataset.projectAction === "rename").click();
+settleSheet();
+await tick();
+await new Promise(resolve => setTimeout(resolve, 5));
+eq("cancelled: nothing written", [modalCalls, release], [1, null]);
+eq("the focus is back on the row menu", [button.disabled, focused.slice(-1)], [false, ["project menu"]]);
+""", stubs=PROJECT_MENU_STUBS + r"""
+const text = value => ({tag: "#text", textContent: value, children: []}), routeHash = (name, params) => name + "/" + params.id;
+const frameNoticeInfo = () => null, deviceDateText = () => "—"; // quantity is the real declaration (PROJECT_MENU_PREFIXES)
+""", asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+    def test_project_menu_runs_the_action_after_the_sheet_history(self):
+        out = run_app_node(PROJECT_MENU_PREFIXES, r"""
+const project = {id: "p2", name: "Two", feature_count: 3}, tracking = {active_project_id: "p1", active_line: null};
+routePath = "projects";
+activeController = new AbortController();
+// The sheet: classes, title, one button per action, delete in its own danger section, no lock hint.
+let menu = openMenu(project, tracking);
+eq("dialog", [menu.dialog.tag, menu.dialog.attrs.class, menu.dialog.attrs["aria-labelledby"], menu.dialog.open],
+  ["dialog", "action-sheet kit-sheet project-sheet export-sheet project-menu-sheet", "kit-dialog-test", true]);
+eq("title", menu.nodes.filter(item => item.attrs.id === "kit-dialog-test").map(item => item.attrs.textRaw), [dict.en["export.title"].replace("{name}", "Two")]);
+// Plan #116 E2 Task 2.1: one sheet, both panels visible, no section switch; "…" puts the focus on the first action of More.
+eq("actions", ["rename", "archive", "export", "delete"].map(key => Boolean(menu.action(key))), [true, true, false, true]);
+eq("both panels visible", ["export", "project"].map(key => { const panel = menu.nodes.find(item => item.dataset.projectPanel === key); return Boolean(panel) && !panel.hidden; }), [true, true]);
+eq("no section switch", menu.nodes.some(item => item.dataset.projectSection !== undefined), false);
+eq("focus on rename", document.activeElement === menu.action("rename"), true);
+const danger = menu.nodes.find(item => item.tag === "section" && item.attrs.class === "project-menu-danger");
+eq("delete in the danger section", Boolean(danger && danger.children.includes(menu.action("delete"))), true);
+eq("all enabled", ["rename", "archive", "delete"].map(key => menu.action(key).disabled), [false, false, false]);
+eq("no lock hint", menu.nodes.some(item => item.attrs["data-hint"] === "project-locked"), false);
+// Rename runs only once the sheet's own history step settled; the menu's promise ends after the rename.
+holdModal = true;
+menu.action("rename").click();
+await tick();
+eq("closed, nothing run before the history step", [menu.dialog.open, modalCalls, menu.state.ended], [false, 0, false]);
+settleSheet();
+await tick();
+eq("rename asks after the history step", [modalCalls, menu.state.ended], [1, false]);
+const answer = holdModal; holdModal = null;
+answer({name: "New"});
+await tick();
+eq("rename writes", release !== null, true);
+eq("still running during the write", menu.state.ended, false);
+release({});
+await tick();
+eq("ended after the rename", [menu.state.ended, menu.state.failed, renders, hashes], [true, null, 1, []]);
+// Close without an action: the promise ends without a call; the focus goes back to the opener.
+modalCalls = 0; release = null; renders = 0;
+menu = openMenu(project, tracking);
+const close = menu.nodes.find(item => item.tag === "button" && item.attrs.text === "Close");
+close.click();
+await tick();
+eq("closed without an action", [menu.dialog.open, menu.state.ended, modalCalls, requests.length], [false, false, 0, 0]);
+settleSheet();
+await tick();
+eq("focus back to the opener", focused, ["menu"]);
+eq("still nothing called", [modalCalls, requests.length, release === null, renders], [0, 0, true, 0]);
+// Export and every format stay in this sheet, with the same history entry.
+menu = openMenu(project, tracking);
+const sameDialog = menu.dialog, sameHistory = menu.dialog.sheetHistory;
+for (const format of ["csv", "archive", "geojson"]) {
+  menu.nodes.find(item => item.dataset.exportFormat === format).click();
+  eq(format + " selected in the same sheet", [nodes.filter(item => item.tag === "dialog").length, sameDialog.open,
+    sameDialog.sheetHistory === sameHistory, menu.state.ended], [1, true, true, false]);
+  eq(format + " belongs to the transfer owner", menu.nodes.find(item => item.attrs.class === "export-flow").dataset.export, format);
+}
+eq("export panel visible", Boolean(menu.nodes.find(item => item.dataset.projectPanel === "export").hidden), false);
+menu.dialog.close(); settleSheet(); await tick();
+// A route change closes the open menu without an action.
+menu = openMenu(project, tracking);
+activeController.abort();
+await tick();
+eq("closed by the route change", [menu.dialog.open, menu.state.ended, modalCalls], [false, false, 0]);
+settleSheet(); await tick();
+eq("route close settles without action", [menu.state.ended, modalCalls], [true, 0]);
+activeController = new AbortController();
+// A locked project (active line in it): archive and delete show their disabled reasons; rename and export stay.
+menu = openMenu({id: "p1", name: "One"}, {active_project_id: "p1", active_line: {id: "l1"}});
+eq("locked", ["rename", "archive", "delete"].map(key => menu.action(key).disabled), [false, true, true]);
+eq("export stays", menu.nodes.find(item => item.dataset.exportAction === "start").disabled, false);
+eq("reasons", [menu.action("archive").kitModel().reason, menu.action("delete").kitModel().reason],
+  ["Archive and delete are available once the active line is finished.", "Archive and delete are available once the active line is finished."]);
+eq("visible disabled reasons", ["archive", "delete"].map(key => menu.action(key).children
+  .filter(item => item.attrs.class === "kit-reason").map(item => [item.hidden, item.textContent])),
+  [[[false, "Archive and delete are available once the active line is finished."]], [[false, "Archive and delete are available once the active line is finished."]]]);
+menu.action("delete").click();
+eq("a disabled action does nothing", menu.dialog.open, true);
+menu.dialog.close();
+""", stubs=PROJECT_MENU_STUBS, asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+    def test_project_mutation_respects_the_unhanded_file_close_guard(self):
+        out = run_app_node(PROJECT_MENU_PREFIXES, r"""
+const project = {id: "p2", name: "Two", feature_count: 3}, tracking = {};
+activeController = new AbortController();
+const menu = openMenu(project, tracking);
+menu.nodes.find(item => item.dataset.exportAction === "start").click();
+await tick();
+eq("one transfer with encoded format URL", requests.map(item => item.path), ["/api/tracking/export?project_id=p2&format=geojson"]);
+eq("mutations and format changes locked during transfer", [menu.action("rename").disabled,
+  menu.nodes.find(item => item.dataset.exportFormat === "csv").disabled], [true, true]);
+requests[0].respond('{"type":"FeatureCollection","features":[]}');
+await tick();
+eq("file ready", menu.nodes.find(item => item.attrs.class === "export-flow").dataset.phase, "ready");
+menu.action("rename").click();
+await tick();
+eq("ready file blocks mutation pending discard answer", [questions.map(item => item.kind), menu.dialog.open, modalCalls, release], [["ready"], true, 0, null]);
+questions[0].dialog.close("stay");
+await tick();
+eq("keep file leaves project untouched", [menu.dialog.open, modalCalls, release], [true, 0, null]);
+menu.action("rename").click();
+await tick();
+questions[1].dialog.close("confirm");
+await tick();
+eq("discard closes before action or history settlement", [menu.dialog.open, modalCalls, menu.state.ended], [false, 0, false]);
+modalAnswer = null;
+settleSheet(); await tick();
+eq("cancelled rename remains non destructive", [modalCalls, release, menu.state.ended], [1, null, true]);
+""", stubs=PROJECT_MENU_STUBS, asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+    def test_project_menu_ignores_an_action_after_navigation(self):
+        # Ruling 6: a route change or another hash between the click and the settled history step starts nothing.
+        out = run_app_node(PROJECT_MENU_PREFIXES, r"""
+const project = {id: "p2", name: "Two", feature_count: 3}, tracking = {active_project_id: "p1", active_line: null};
+routePath = "projects";
+for (const key of ["rename", "delete", "archive"]) {
+  for (const how of ["abort", "hash"]) {
+    activeController = new AbortController(); location.current = "#projects"; modalCalls = 0; release = null; requests.length = 0; hashes = [];
+    const menu = openMenu(project, tracking);
+    menu.action(key).click();
+    await tick();
+    if (how === "abort") activeController.abort(); else location.hash = "device";
+    settleSheet();
+    await tick();
+    eq(key + " after " + how, [menu.state.ended, menu.state.failed, modalCalls, release === null, requests.length],
+      [true, null, 0, true, 0]);
+  }
+}
+// leavingDocument: the document is going away, no action either.
+activeController = new AbortController(); location.current = "#projects"; modalCalls = 0;
+const menu = openMenu(project, tracking);
+leavingDocument = true;
+menu.action("rename").click();
+settleSheet();
+await tick();
+eq("rename while leaving the document", [menu.state.ended, modalCalls], [true, 0]);
+""", stubs=PROJECT_MENU_STUBS, asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+
+# #91 fix wave: a project name goes into the menu label, the archive-delete dialog and its message as typed; RtkI18n.t
+# escapes substituted values for HTML, but these texts are set as text and attributes.
+
+
+class TestProjectNamesInTexts(unittest.TestCase):
+
+    def test_names_with_markup_characters_stay_as_typed(self):
+        # The archive deletion runs through the storage owner of plan #116 E0 (real declarations).
+        out = run_app_node(("const tr=", "const trText=", "function libraryText(", "const libraryCount=", "function projectRowSub(", "function projectCard(") + STORAGE_OWNER
+                           + ("const storageObserved=", "function pageLife(", "async function maintenanceAction(", "async function deleteArchive("), r"""
+await storageOperationReconcile();
+const names = ["Tom's field & track", "A <b> \"quoted\" $& $' {name} &amp;"];
+const fill = (template, name) => template.split("{name}").join(name);
+for (const lang of ["en", "de"]) {
+  RtkI18n.setLanguage(lang);
+  for (const name of names) {
+    const label = lang + " " + name;
+    eq(label + ": menu label", projectCard({id: "p1", name}, {}).menuButton.attrs["aria-label"], fill(dict[lang]["ui.project_menu"], name));
+    modalAnswer = {confirm: name}; messages.length = 0; posts.length = 0;
+    await deleteArchive({id: "ar1", project_id: "p1", name, point_count: 2, line_count: 1});
+    eq(label + ": dialog text", modalOptions.description, fill(dict[lang]["projects.archive_delete_text"], name).replace("{points}", "2 points").replace("{lines}", "1 line"));
+    eq(label + ": the typed name confirms", modalOptions.fields[0].validate(name), true);
+    eq(label + ": one delete", posts, [["delete_archive", {archive_id: "ar1"}]]);
+    // Plan #116 E4 Task 4.2: the dock runs "Deleting archive …" and the run's own answer replaces it.
+    eq(label + ": message", messages, [["running", fill(dict[lang]["projects.archive_deleting"], name)], ["ok", fill(dict[lang]["ui.archive_deleted"], name)]]);
+  }
+}
+RtkI18n.setLanguage("en");
+eq("other placeholders stay", trText("ui.archive_deleted", "x", {}), "Archive “{name}” deleted");
+""", stubs=PROJECT_NAME_TEXT_STUBS + r"""
+const api = {json: async () => { throw Object.assign(new Error("Line not found."), {status: 404}); }};
+const store = {state: {live: {}}}, document = {hidden: false, addEventListener() {}}, addEventListener = () => {};
+const restartHoldActive = () => false, PROJECT_READ_TIMEOUT = 20000, FEEDBACK_NOTICE_MS = 1, FEEDBACK_SUCCESS_MS = 1;
+const showFeedback = value => { if (value.key === "maintenance") messages.push([value.kind, value.text]); }, rejectionInfo = error => ({text: String(error)});
+""", asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+
+
+class TestInPlaceRoutes(unittest.TestCase):
+    """#110 Task 6: shell.replaceRoute and shell.onFocus switch tabs, sections and focus with +0 history entries."""
+
+    STUBS = r"""
+let entries, replaced, pushed, polls, chrome, renders, clicks, errors;
+const reset = hash => { entries = [{state: null, hash}]; replaced = 0; pushed = 0; polls = 0; chrome = []; renders = 0; clicks = []; errors = []; store.state.route = resolveRoute(hash); };
+const history = {get state() { return entries.at(-1).state; }, set state(value) { entries.at(-1).state = value; },
+  replaceState(state, title, url) { replaced += 1; entries[entries.length - 1] = {state, hash: url.split("#")[1]}; },
+  pushState() { pushed += 1; }, get length() { return entries.length; }};
+const location = {pathname: "/", search: "", get hash() { return "#" + entries.at(-1).hash; }};
+const store = {state: {route: null}, set(patch) { Object.assign(this.state, patch); }};
+const startPolling = () => { polls += 1; };
+const renderRoute = () => { renders += 1; };
+const showError = error => errors.push(String(error.message || error));
+const shell = {adopt: (route, signal) => { chrome.push(route.path); return true; }};
+const overlay = {querySelector: () => null};
+const openWhyNot = () => {};
+const h = (tag, attrs) => ({attrs, click() { clicks.push(attrs.href); }, remove() {}});
+const document = {body: {append() {}}};
+const currentRoute = () => resolveRoute(location.hash);
+"""
+
+    def test_replace_route_keeps_history_and_refuses_over_a_sheet(self):
+        # Finding 3 (R-47): in place only on the same page and the same mount view (a focus/section/tab change of that
+        # entry); any other page or view, or a mount still pending, goes through the guarded router (a link click).
+        out = run_app_node(ROUTE_PREFIXES + ("function livePollIntervalMs(", "function shellWriteRoute(",
+                                             "function shellReplaceRoute(", "function shellNavigate("), r"""
+const owner = new AbortController().signal;
+reset("device/diagnostics");
+eq("same page and view", (shellReplaceRoute("device/diagnostics/field", owner, owner) || {}).path, "device/diagnostics/field");
+eq("replaced once", [replaced, pushed, polls, clicks, location.hash, store.state.route.path, chrome], [1, 0, 0, [], "#device/diagnostics/field", "device/diagnostics/field", ["device/diagnostics/field"]]);
+reset("device/connections/edit");
+eq("other page", shellReplaceRoute("device/access", owner, owner), null);
+eq("guarded link instead", [replaced, clicks, store.state.route.path], [0, ["/#device/access"], "device/connections/edit"]);
+reset("device");
+eq("a section of the device page", (shellReplaceRoute("device/maintenance", owner, owner) || {}).path, "device/maintenance");
+eq("section written in place", [replaced, pushed, clicks, location.hash], [1, 0, [], "#device/maintenance"]);
+reset("device");
+eq("old changes link is a focus of the device page", (shellReplaceRoute("device/changes", owner, owner) || {}).path, "device/changes");
+reset("projects/p1");
+eq("the stakeout tab is a focus of the page", (shellReplaceRoute("projects/p1/stakeout", owner, owner) || {}).path, "projects/p1/stakeout");
+eq("tab written in place", [replaced, pushed, clicks], [1, 0, []]);
+// #113 A2: the old import view is the focus import of the same page (its tab opens the import sheet on a fresh mount).
+reset("projects/p1");
+eq("the import bookmark is a focus of the page", (shellReplaceRoute("projects/p1/import", owner, owner) || {}).path, "projects/p1/import");
+eq("focus written in place", [replaced, pushed, clicks], [1, 0, []]);
+reset("projects/p1");
+eq("other project", shellReplaceRoute("projects/p2", owner, owner), null);
+eq("guarded link for the id", clicks, ["/#projects/p2"]);
+// A3 (R-50): a different rest (stakeout overview vs target guide, target list vs import) is another sub-screen of the
+// mount, never an in-place tab: it goes through the guarded router.
+reset("measure/stakeout");
+eq("other rest", shellReplaceRoute("measure/stakeout/t1", owner, owner), null);
+eq("guarded link for the rest", [replaced, clicks], [0, ["/#measure/stakeout/t1"]]);
+reset("device/diagnostics");
+busy = "true";
+eq("pending mount", shellReplaceRoute("device/diagnostics/field", owner, owner), null);
+eq("pending goes through the router", [replaced, clicks], [0, ["/#device/diagnostics/field"]]);
+busy = "false";
+reset("device/diagnostics");
+history.state = {rtkSheet: true};
+eq("sheet on top", shellReplaceRoute("device/diagnostics/log", owner, owner), null);
+reset("device/diagnostics");
+eq("foreign signal", shellReplaceRoute("device/diagnostics/field", new AbortController().signal, owner), null);
+const aborted = new AbortController(); aborted.abort();
+eq("aborted owner", shellReplaceRoute("device/diagnostics/field", aborted.signal, aborted.signal), null);
+eq("no owner", shellReplaceRoute("device/diagnostics/field", undefined, null), null);
+eq("nothing written or clicked", [replaced, pushed, polls, clicks], [0, 0, 0, []]);
+""", stubs=self.STUBS + "let busy = \"false\";\nconst main = {getAttribute: name => name === \"aria-busy\" ? busy : null};\n")
+        self.assertEqual(out["failures"], [])
+
+    def test_focus_handler_replaces_hash_without_remount(self):
+        out = run_app_node(ROUTE_PREFIXES + ("function livePollIntervalMs(", "function shellWriteRoute(",
+                                             "function shellNavigate("), r"""
+const VIEW_MOUNTS = {};
+const calls = [];
+const handler = {fn: route => calls.push([route.page, route.params.focus || null, route.path])};
+reset("measure");
+shellNavigate("measure/why", handler);
+eq("focus in place", [replaced, pushed, renders, clicks, location.hash, calls], [1, 0, 0, [], "#measure/why", [["measure", "why", "measure/why"]]]);
+shellNavigate("measure/why", handler);
+eq("identical path calls again", [replaced, pushed, calls.length], [1, 0, 2]);
+eq("history unchanged", history.length, 1);
+shellNavigate("projects", handler);
+eq("other page is a link click", [clicks, calls.length], [["/#projects"], 2]);
+reset("measure");
+shellNavigate("measure/why", null);
+eq("no handler is a link click", clicks, ["/#measure/why"]);
+reset("measure");
+history.state = {rtkSheet: true};
+shellNavigate("measure/why", handler);
+eq("sheet on top is a link click", [clicks, calls.length], [["/#measure/why"], 2]);
+reset("measure");
+shellNavigate("measure/why", {fn() { throw new Error("handler failed"); }});
+eq("a failing handler goes to showError", errors, ["handler failed"]);
+""", stubs=self.STUBS)
+        self.assertEqual(out["failures"], [])
+
+    def test_shell_registers_one_focus_handler_per_owner(self):
+        source_text = source("35-components.js")
+        self.assertIn("onFocus(fn,signal=owner){", source_text)
+        self.assertIn("replaceRoute(path,signal=owner){return shellReplaceRoute(path,signal,owner);}", source_text)
+        self.assertIn("navigate(path){return shellNavigate(path,focusHandler);}", source_text)
+
+
+class TestReplaceMount(unittest.TestCase):
+    """#112 A0: shellReplaceMount switches two pages of one mount in place (the later field modes), behind the same
+    fences as shellReplaceRoute, the dirty guard and the current owner after its await; it never navigates itself."""
+
+    PREFIXES = ROUTE_PREFIXES + ("function livePollIntervalMs(", "function shellWriteRoute(", "async function shellReplaceMount(")
+    STUBS = TestInPlaceRoutes.STUBS + r"""
+let busy = "false", guardCalls = 0, guard = async () => true;
+const main = {getAttribute: name => name === "aria-busy" ? busy : null, querySelector: () => null};
+const VIEW_MOUNTS = {};
+async function fieldSetupBeforeRoute() { guardCalls += 1; return guard(); }
+const held = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return {promise, release}; };
+const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+let current = new AbortController().signal;
+const owner = () => current;
+const writes = () => [replaced, pushed, polls, clicks.length, chrome.length];
+"""
+
+    def run_case(self, body):
+        out = run_app_node(self.PREFIXES, body, stubs=self.STUBS, asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+    def test_replace_mount_switches_pages_of_one_mount_in_place(self):
+        self.run_case(r"""
+const field = () => {}, other = () => {};
+VIEW_MOUNTS.measure = field; VIEW_MOUNTS["measure-stakeout"] = field; VIEW_MOUNTS.project = other;
+reset("measure"); guardCalls = 0;
+const route = await shellReplaceMount("measure/stakeout", current, owner);
+eq("same mount: the route", route && [route.page, route.path], ["measure-stakeout", "measure/stakeout"]);
+eq("one replaceState, no push, one poll restart, no link", [replaced, pushed, polls, clicks, guardCalls], [1, 0, 1, [], 1]);
+eq("hash, store and shell adoption follow", [location.hash, store.state.route.path, chrome], ["#measure/stakeout", "measure/stakeout", ["measure/stakeout"]]);
+eq("history length unchanged", history.length, 1);
+eq("and back", (await shellReplaceMount("measure", current, owner) || {}).path, "measure");
+eq("back is one more write", [replaced, pushed, polls, clicks.length, location.hash], [2, 0, 2, 0, "#measure"]);
+VIEW_MOUNTS["measure-stakeout"] = other;
+reset("measure"); guardCalls = 0;
+eq("different mounts", await shellReplaceMount("measure/stakeout", current, owner), null);
+eq("no write, no navigation, no guard", [writes(), guardCalls], [[0, 0, 0, 0, 0], 0]);
+delete VIEW_MOUNTS["measure-stakeout"]; delete VIEW_MOUNTS.measure;
+eq("two missing mounts are not one mount", await shellReplaceMount("measure/stakeout", current, owner), null);
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = "field";
+eq("a mount must be callable", await shellReplaceMount("measure/stakeout", current, owner), null);
+eq("neither reaches the guard", guardCalls, 0);
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = field;
+reset("projects/p1");
+eq("other id", await shellReplaceMount("projects/p2", current, owner), null);
+eq("nothing written or clicked", writes(), [0, 0, 0, 0, 0]);
+""")
+
+    def test_replace_mount_switches_targets_of_the_stakeout_mode_in_place(self):
+        # #113 B1.2 (Q13): only measure-stakeout has a rest; a target change of the mode writes the hash in place, the
+        # separate setup mount still refuses.
+        self.run_case(r"""
+const field = () => {};
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = field; VIEW_MOUNTS["field-setup"] = () => {};
+reset("measure/stakeout/t1"); guardCalls = 0;
+const route = await shellReplaceMount("measure/stakeout/t2", current, owner);
+eq("other target, same mount", route && [route.page, route.params.rest], ["measure-stakeout", ["t2"]]);
+eq("one replaceState, no push", [replaced, pushed, guardCalls, location.hash, history.length], [1, 0, 1, "#measure/stakeout/t2", 1]);
+reset("measure/stakeout/t1");
+eq("the setup has its own mount", await shellReplaceMount("measure/setup", current, owner), null);
+""")
+
+    def test_replace_mount_refuses_when_the_dirty_guard_says_no(self):
+        self.run_case(r"""
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = () => {};
+reset("measure"); guard = async () => false;
+eq("dirty guard refuses", await shellReplaceMount("measure/stakeout", current, owner), null);
+eq("asked once, nothing written, nothing navigated", [guardCalls, writes(), location.hash, store.state.route.path], [1, [0, 0, 0, 0, 0], "#measure", "measure"]);
+""")
+
+    def test_replace_mount_refuses_a_stale_owner(self):
+        self.run_case(r"""
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = () => {};
+reset("measure");
+eq("signal of an earlier route", await shellReplaceMount("measure/stakeout", new AbortController().signal, owner), null);
+const ended = new AbortController(); current = ended.signal; ended.abort();
+eq("aborted owner", await shellReplaceMount("measure/stakeout", current, owner), null);
+eq("no owner", await shellReplaceMount("measure/stakeout", undefined, () => undefined), null);
+eq("stale callers never reach the guard", [guardCalls, writes()], [0, [0, 0, 0, 0, 0]]);
+current = new AbortController().signal;
+const first = current, gate = held(); guard = () => gate.promise;
+const pending = shellReplaceMount("measure/stakeout", first, owner);
+await settle();
+current = new AbortController().signal;
+gate.release(true);
+eq("owner changed during the guard await", await pending, null);
+const route = new AbortController(); current = route.signal; const second = held(); guard = () => second.promise;
+const late = shellReplaceMount("measure/stakeout", current, owner);
+await settle(); route.abort(); second.release(true);
+eq("owner aborted during the guard await", await late, null);
+eq("nothing written after either await", [guardCalls, writes(), location.hash], [2, [0, 0, 0, 0, 0], "#measure"]);
+""")
+
+    def test_replace_mount_refuses_over_a_sheet_or_while_mounting(self):
+        self.run_case(r"""
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = () => {};
+reset("measure"); history.state = {rtkSheet: true};
+eq("sheet on top", await shellReplaceMount("measure/stakeout", current, owner), null);
+reset("measure"); busy = "true";
+eq("mount pending", await shellReplaceMount("measure/stakeout", current, owner), null);
+busy = "false";
+eq("neither asks the guard", guardCalls, 0);
+reset("measure"); let gate = held(); guard = () => gate.promise;
+let pending = shellReplaceMount("measure/stakeout", current, owner);
+await settle(); history.state = {rtkSheet: true}; gate.release(true);
+eq("sheet opened during the guard await", await pending, null);
+reset("measure"); gate = held(); guard = () => gate.promise;
+pending = shellReplaceMount("measure/stakeout", current, owner);
+await settle(); busy = "true"; gate.release(true);
+eq("mount started during the guard await", await pending, null);
+busy = "false";
+reset("measure"); gate = held(); guard = () => gate.promise;
+pending = shellReplaceMount("measure/stakeout", current, owner);
+await settle(); history.replaceState(null, "", "/#projects"); replaced = 0; gate.release(true);
+eq("route moved during the guard await", await pending, null);
+eq("no write and no navigation in any case", writes(), [0, 0, 0, 0, 0]);
+""")
+
+    def test_replace_mount_checks_before_write_once_after_the_guard(self):
+        self.run_case(r"""
+VIEW_MOUNTS.measure = VIEW_MOUNTS["measure-stakeout"] = () => {};
+const order = [];
+reset("measure"); guard = async () => { order.push("guard"); return true; };
+eq("before-write refuses", await shellReplaceMount("measure/stakeout", current, owner, () => { order.push("before"); return false; }), null);
+eq("called once, after the guard; nothing written", [order, writes()], [["guard", "before"], [0, 0, 0, 0, 0]]);
+order.length = 0;
+eq("only exactly true writes", await shellReplaceMount("measure/stakeout", current, owner, () => { order.push("before"); return 1; }), null);
+order.length = 0;
+const route = await shellReplaceMount("measure/stakeout", current, owner, () => { order.push("before:" + location.hash); return true; });
+eq("before-write runs right before the write", [route && route.path, order, writes()], ["measure/stakeout", ["guard", "before:#measure"], [1, 0, 1, 0, 1]]);
+""")
 
 
 if __name__ == "__main__":

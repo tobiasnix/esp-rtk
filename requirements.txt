@@ -1,2 +1,9 @@
 # Host-side upload, download, monitoring, and raw-REPL tools.
 pyserial>=3.5,<4
+
+# Optional: bleak enables BLE load in parallel_tracking_test.py; install it only
+# on hosts that run the BLE benchmark. It is not needed by the other tools.
+# External programs: git (export/history/hooks), gh (GitHub promotion), and
+# Node.js 22 (JavaScript syntax and host acceptance checks).
+# Full host-test extras: PyYAML>=6,<7 and littlefs-python>=0.19,<0.20.
+# Install those explicitly to run YAML and LittleFS power-cut tests without skips.

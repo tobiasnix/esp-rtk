@@ -286,6 +286,48 @@ line detail data. In the CSV export they are the columns `recorded_at`,
 `recorded_at_utc` and `clock_unsynced`, placed before `note`; there
 `clock_unsynced` is written as `true` or `false`.
 
+## Using the export in QGIS
+
+Open a project's export actions and download **GeoJSON** for survey lines and
+object points. The point CSV contains object points only; the NDJSON backup
+is for device recovery rather than for GIS import. Check names, notes and
+coordinates for confidential content before sharing either export.
+
+1. Add the GeoJSON as a vector layer. QGIS may expose its point and line
+   geometries as separate layers; inspect both geometry types.
+2. Check the attribute tables, including `name`, `object_type`, `line_id`
+   and the measurement-quality fields. Nested measurement objects may appear
+   as JSON attributes depending on the QGIS/GDAL version.
+3. Style lines by `name` and points by `object_type`. Filter related object
+   points with `"line_id" IS NOT NULL`. If separate files are needed, split
+   the line layer by a unique `name`.
+4. Inspect gaps, height jumps and poor-quality points before accepting the
+   survey. A displayed map alone does not validate its coordinate system.
+
+The [QGIS data-loading guide](https://docs.qgis.org/3.44/en/docs/user_manual/managing_data_source/opening_data.html)
+describes the geometry-selection dialog; the
+[GDAL GeoJSON driver documentation](https://gdal.org/en/stable/drivers/vector/geojson.html)
+explains mixed geometries and property handling.
+
+Exports write longitude and latitude as exact decimal text with eight
+fraction digits, longitude first. GeoJSON is nominally WGS84, but the values
+remain in the frame named by `reference_frame`; no transformation takes place.
+Check that label and its epoch before assigning a source CRS or transforming
+into the coordinate system required for your work.
+
+The third geometry ordinate remains the antenna's MSL height for compatibility,
+although RFC 7946 expects ellipsoidal height. Use explicit attributes for
+height work: `altitude_msl_m` is the antenna phase-centre height,
+`geoid_separation_m` is the receiver's geoid separation, and
+`altitude_ellipsoid_m` is their sum when both exist. `ground_height_msl_m`
+subtracts the antenna height recorded at measurement time; without that height
+it is `null`. Older points can lack those fields. A frame label and a derived
+ground height do not perform an official horizontal or vertical transformation.
+See [Survey coordinates and heights](#survey-coordinates-and-heights).
+
+Keep a separate device backup for full restoration; GeoJSON is an exchange
+format rather than a complete project archive.
+
 ## Related documents
 
 - [technical.md](technical.md) - full HTTP API, NTRIP behaviour, data model

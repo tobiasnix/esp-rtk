@@ -2,7 +2,11 @@ ESP32_GENERIC_S3-*.bin
 backup/
 __pycache__/
 *.pyc
-# Credentials live on the board, not in the repository.
+*.log
+*.log.*
+test-results/
+
+# Board runtime state, not source code. Checked against cfg_factory.runtime_paths.
 config.json
 config.json.tmp
 config.json.previous
@@ -10,39 +14,75 @@ config.json.unreadable
 config.pending.json
 config.pending.json.tmp
 config.pending.json.previous
+config.pending.json.unreadable
 config.last_good.json
 config.last_good.json.tmp
 config.last_good.json.previous
+config.last_good.json.unreadable
+config.ntrip-trial.json
+config.ntrip-trial.json.tmp
+config.ntrip-trial.json.previous
+config.ntrip-trial.json.unreadable
+config.apply.result.json
+config.apply.result.json.tmp
+config.apply.result.json.previous
+config.apply.result.json.unreadable
 identity.json
 identity.json.tmp
-*.log
-*.log.*
-# Board runtime state, not source code.
+identity.json.previous
 bootcount.json
+bootcount.json.tmp
+bootcount.json.previous
 planned.reset
-tracking.jsonl.tmp
-tracking.jsonl.previous
-tracking.jsonl
 tracking.index.json
 tracking.index.json.tmp
 tracking.index.json.previous
 tracking.checkpoint.json
 tracking.checkpoint.json.tmp
 tracking.checkpoint.json.previous
+tracking.checkpoint.json.v4
+tracking.checkpoint.json.v4.tmp
+tracking.journal-history.json
+tracking.journal-history.json.tmp
+tracking.points-v1.jsonl
+tracking.points-v1.jsonl.tmp
+tracking.points-v1.jsonl.previous
+tracking.points-v1.jsonl.segments.json
+tracking.points-v1.jsonl.segments.json.tmp
+tracking.points-v1.jsonl.segments.json.previous
+tracking.points-v1.jsonl.g*-*.pjs
+tracking.points-v1.jsonl.recovered.json
 tracking.segment-*.jsonl
 tracking.segment-*.corrupt
 tracking.segment-*.oversize
-survey-export-*
-*.ndjson.tmp
+tracking.archives/
+tracking.upload.ndjson
+tracking.restore.*
+tracking.reactivate.*
+tracking.reactivate-*.checkpoint.json
+tracking.reactivate-*.checkpoint.json.tmp
 ble-bonds.json
 ble-bonds.tmp
 ble-bonds.previous
-.v11-english-history-migrated
-
-# Optional on-device field log.
 field-diagnostics-*.jsonl
 field-diagnostics.state
 field-diagnostics.state.tmp
+field-diagnostics.state.previous
+stakeout.sets/
+stakeout.conflict-*/
+parallel-benchmark.json
+parallel-benchmark.json.tmp
+parallel-benchmark.json.previous
+parallel-benchmark-v15.*
+# End board runtime state.
+
+# Retained upgrade/export leftovers; no longer written by current firmware.
+survey-export-*
+*.ndjson.tmp
+.v11-english-history-migrated
+
+# Atomic host build output.
+app.js.tmp
 
 # Local device captures and diagnostic runs; kept out of the repository.
 artifacts/diagnostics/

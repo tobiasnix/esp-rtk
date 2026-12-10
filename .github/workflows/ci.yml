@@ -1,8 +1,19 @@
 name: CI
+run-name: CI ${{ inputs.visual_mode || 'final' }}
 
+# Automatic CI is temporarily paused at the user request (2026-11-03).
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      visual_mode:
+        description: "Private visual evidence mode (never approves references)"
+        type: choice
+        options: [final, provisional, foundation]
+        default: final
+      visual_update_reason:
+        description: "Reviewable reason to update visual structure references"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -11,6 +22,8 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ESP_RTK_NO_DEVICE: "1"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -21,8 +34,33 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - name: Install host-tool dependencies
-        run: python3 -m pip install -r requirements.txt
+      - name: Install host-tool and test dependencies
+        run: python3 -m pip install -r requirements-dev.txt
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/esp-rtk-micropython
+          key: micropython-unix-v1.28.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Build the MicroPython 1.28.0 Unix port
+        shell: bash
+        run: |
+          source_dir="$RUNNER_TEMP/esp-rtk-micropython"
+          executable="$source_dir/ports/unix/build-standard/micropython"
+          if [ ! -x "$executable" ]; then
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libffi-dev
+            git clone --depth 1 --branch v1.28.0 https://github.com/micropython/micropython.git "$source_dir"
+            make -C "$source_dir/mpy-cross" -j2
+            make -C "$source_dir/ports/unix" submodules
+            make -C "$source_dir/ports/unix" -j2
+          fi
+          printf 'ESP_RTK_MICROPYTHON=%s\n' "$executable" >> "$GITHUB_ENV"
+      # The parser proof of the app build (tests/test_fallback_parser.py) needs Acorn; it fails without it.
+      - name: Install the pinned JavaScript parser
+        run: |
+          npm install --prefix "$RUNNER_TEMP/esp-rtk-node" --no-save --no-package-lock acorn@8.8.1
+          echo "NODE_PATH=$RUNNER_TEMP/esp-rtk-node/node_modules" >> "$GITHUB_ENV"
+      - name: The selected Node resolves the pinned parser
+        run: node -e 'const a=require("acorn");if(a.version!=="8.8.1")throw new Error("acorn "+a.version);console.log("acorn",a.version,require.resolve("acorn"),"node",process.version)'
       - name: Committed build matches src/
         run: python3 push.py . --build-only --check
       - name: Unit tests, language gate, and repository checks
@@ -41,27 +79,42 @@ jobs:
             exit "$status"
           fi
           grep -E '^Ran |^OK$' unittest.log
+      - name: Import tests independently from scratch
+        run: python3 tests/check_suite_imports.py
+      - name: Lint tracked Python
+        run: git ls-files -z -- '*.py' | xargs -0 -r python3 -m ruff check --no-cache
       - name: Compile Python
-        run: python3 -m compileall -q .
+        run: git ls-files -z -- '*.py' | xargs -0 -r python3 -m py_compile
       - name: Check JavaScript syntax
         run: |
-          for file in *.js src/*.js tests/*.js; do
-            node --check "$file"
-          done
+          git ls-files -z -- '*.js' | xargs -0 -r -n 1 node --check
       - name: Check repository hygiene
         run: |
           test -f LICENSE
           test ! -e config.json
           test ! -e backup
           test ! -e docs/internal || test -f tools/export_public.py
-          git diff --check
+      - name: Check committed whitespace
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base=$(git merge-base "refs/remotes/origin/$BASE_REF" HEAD)
+          else
+            base=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --check "$base" HEAD
       - name: Scan committed secrets
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   browser:
-    # The suites take about an hour in one job; four balanced shards run in parallel.
+    env:
+      ESP_RTK_NO_DEVICE: "1"
+    # Four balanced functional shards; visual coverage has its own deadline.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -70,6 +123,11 @@ jobs:
         shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - uses: actions/checkout@v5
+      # The runner context is not available in job-level env; resolve the artifact directories in a step.
+      - name: Resolve artifact directories
+        run: |
+          echo "RTK_VISUAL_ARTIFACT_DIR=$RUNNER_TEMP/esp-rtk-visual-artifacts" >> "$GITHUB_ENV"
+          echo "RTK_KIT_ARTIFACT_DIR=$RUNNER_TEMP/esp-rtk-kit-artifacts" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -79,4 +137,59 @@ jobs:
       - name: Install host-tool dependencies
         run: python3 -m pip install -r requirements.txt
       - name: Browser acceptance (Playwright mock harness, shard ${{ matrix.shard }})
-        run: python3 tests/browser_acceptance.py --install --with-deps --shard ${{ matrix.shard }}
+        shell: bash
+        run: |
+          python3 tests/browser_acceptance.py --install --with-deps --shard ${{ matrix.shard }} --exclude-suite visual
+
+      - name: Upload kit gallery matrix and pending-reference evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-gallery-${{ strategy.job-index }}
+          path: ${{ env.RTK_KIT_ARTIFACT_DIR }}
+          if-no-files-found: ignore
+
+  visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac
+      options: --ipc=host
+    env:
+      ESP_RTK_NO_DEVICE: "1"
+      RTK_VISUAL_IMAGE: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac
+      RTK_VISUAL_MODE: ${{ inputs.visual_mode || 'final' }}
+      RTK_VISUAL_REASON_INPUT: ${{ inputs.visual_update_reason }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Resolve artifact directory
+        run: echo "RTK_VISUAL_ARTIFACT_DIR=$RUNNER_TEMP/esp-rtk-visual-artifacts" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22.23.4"
+      - name: Install host dependencies and exact Playwright package
+        run: |
+          python3 -m pip install -r requirements.txt
+          npm install --prefix /tmp/visual-playwright --no-save --no-package-lock playwright@1.62.1
+      - name: Visual coverage and audits (two variants per complete target)
+        shell: bash
+        env:
+          RTK_PLAYWRIGHT_DIR: /tmp/visual-playwright
+        run: |
+          args=(--suite visual --visual-profile ci --visual-mode "$RTK_VISUAL_MODE")
+          if [ -n "$RTK_VISUAL_REASON_INPUT" ]; then
+            args+=(--update-visual --visual-reason "$RTK_VISUAL_REASON_INPUT")
+          fi
+          python3 tests/browser_acceptance.py "${args[@]}"
+      - name: Retain private evidence on success or failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-${{ env.RTK_VISUAL_MODE }}
+          path: |
+            ${{ env.RTK_VISUAL_ARTIFACT_DIR }}
+            tests/visual
+          if-no-files-found: warn

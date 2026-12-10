@@ -1,0 +1,2 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.maintenance-layout{display:grid;gap:var(--s3);min-width:0}.maintenance-layout .kit-card{overflow-wrap:anywhere}.maintenance-layout .inline-actions{flex-wrap:wrap}

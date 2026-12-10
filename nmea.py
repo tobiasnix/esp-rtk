@@ -6,14 +6,16 @@ The tool pauses the application through Raw REPL and reads UART1. Prefer
 ``stream.py`` during normal operation; this direct path is intended for cases
 where networking or the application itself is unavailable.
 """
+import argparse
 import sys
 import time
 
 from rawrepl import RawRepl
 
 UART_ID, TX, RX, BAUD = 1, 18, 17, 115200
+INTERRUPT_SETTLE_S = 0.3  # Let Ctrl-C stop the UART loop before draining and resetting.
 
-MITLESER = (
+UART_READER = (
     "from machine import UART\n"
     "u = UART(%d, %d, tx=%d, rx=%d, timeout=100)\n"
     "buf = b''\n"
@@ -27,38 +29,26 @@ MITLESER = (
 
 
 def parse_args(argv):
-    raw = "--raw" in argv
-    filt = None
-    rest = []
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--filter" and i + 1 < len(argv):
-            # The value belongs to the option, not to the position arguments.
-            filt = [x.strip().upper() for x in argv[i + 1].split(",")]
-            i += 2
-            continue
-        if not a.startswith("--"):
-            rest.append(a)
-        i += 1
-    return raw, filt, (rest[0] if rest else None)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("port", help="serial port, or auto to request discovery")
+    parser.add_argument("--raw", action="store_true")
+    parser.add_argument("--filter", help="comma-separated sentence types")
+    args = parser.parse_args(argv)
+    filt = [x.strip().upper() for x in args.filter.split(",")] if args.filter else None
+    return args.raw, filt, args.port
 
 
-def main():
-    raw, filt, port = parse_args(sys.argv[1:])
+def _main(argv=None):
+    raw, filt, port = parse_args(sys.argv[1:] if argv is None else argv)
 
-    repl = RawRepl(port).connect_raw()
-
-    print("--- main.py paused, reading UART%d (TX %d / RX %d, %d Baud) ---"
-          % (UART_ID, TX, RX, BAUD), file=sys.stderr)
-    print("--- Ctrl-C stops and restarts the application ---", file=sys.stderr)
-
-    repl.send_nowait(MITLESER % (UART_ID, BAUD, TX, RX))
-    if repl.ser.read(2) != b"OK":
-        sys.exit("Raw REPL rejected the code.")
-
+    repl = RawRepl(port)
     buf = b""
     try:
+        repl.connect_raw()
+        print("--- main.py paused, reading UART%d (TX %d / RX %d, %d Baud) ---"
+              % (UART_ID, TX, RX, BAUD), file=sys.stderr)
+        print("--- Ctrl-C stops and restarts the application ---", file=sys.stderr)
+        repl.start(UART_READER % (UART_ID, BAUD, TX, RX))
         while True:
             data = repl.ser.read(512)
             if not data:
@@ -79,16 +69,28 @@ def main():
                 print(text, flush=True)
     except KeyboardInterrupt:
         print("\n--- stopping and resetting the board ---", file=sys.stderr)
-        try:
-            repl.ser.write(b"\x03\x03")      # laufende Schleife abbrechen
-            time.sleep(0.3)
-            repl.drain()
-            repl.reset_board()
-        except Exception:
-            pass
     finally:
-        repl.close()
+        try:
+            if repl.ser is not None:
+                try:
+                    repl.ser.write(b"\x03\x03")  # Interrupt the UART loop before resetting.
+                    time.sleep(INTERRUPT_SETTLE_S)
+                    repl.drain()
+                except Exception:
+                    pass
+                repl.reset_board()
+        finally:
+            repl.close()
+
+
+def main(argv=None):
+    try:
+        result = _main(argv)
+        return 0 if result is None else result
+    except (RuntimeError, OSError, ValueError) as exc:
+        print("nmea failed: %s" % exc, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

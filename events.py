@@ -3,9 +3,9 @@
 
 Wire contract of GET /api/events. The answer is HTTP/1.0 with Connection: close
 (HEADER), followed by PREAMBLE (the browser reconnect delay and a comment line).
-Every frame is "event: <name>\\ndata: <json>\\n\\n". The names are live (exactly the
-/api/ui/live snapshot), heartbeat ({"t": uptime_sec}, only after HEARTBEAT_SEC
-without another write) and bye ({"reason": "session"|"evicted"|"disabled"}).
+Every frame is "event: <name>\\ndata: <json>\\n\\n". Live uses the bounded wire-v2
+projection of /api/ui/live; heartbeat ({"t": uptime_sec}) follows HEARTBEAT_SEC
+without a write. Bye reasons are session, evicted, disabled or budget.
 
 Nothing here may wait for a client without a deadline: StreamWriter.write() only
 buffers and drain() sends, and wait_closed() drops unsent bytes. drain() therefore
@@ -36,8 +36,8 @@ TICK_MS = 200              # hub cadence
 LIVE_INTERVAL_MS = 1000    # a live frame at least this often
 LIVE_MIN_INTERVAL_MS = 400  # a changed fix does not send faster than this
 SESSION_CHECK_MS = 1000    # the portal session is rechecked at least this often
-# The largest live frame at the worst case of the snapshot contract (measured 3748 B
-# plus about 150 B of planned additions), including the frame lines.
+# Hard UTF-8 frame cap, including event/data lines; oversized legal legacy
+# state switches transport via bye/budget instead of truncating identities.
 LIVE_FRAME_BUDGET_BYTES = 4608
 
 HEADER = (b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
@@ -51,6 +51,117 @@ def frame(name, payload):
     if "\n" in name or "\r" in name or "\n" in payload or "\r" in payload:
         raise ValueError("line break in event")
     return ("event: " + name + "\ndata: " + payload + "\n\n").encode()
+
+
+# Stable wire codes. Zero is no reason; unknown future codes use 255.
+REJECTION_REASONS = ("no_position", "rtk_fixed_required", "required_fix_not_met",
+                     "too_few_satellites", "hdop_too_high", "altitude_required",
+                     "corrections_too_old", "not_all_samples_rtk_fixed",
+                     "horizontal_spread_too_high", "gst_required",
+                     "not_all_samples_have_gst", "gst_horizontal_error_too_high",
+                     "gst_vertical_error_too_high")
+GATE_KEYS = ("required_fix", "min_satellites", "max_hdop", "max_correction_age_sec",
+             "max_horizontal_spread_m", "max_gst_horizontal_sigma_m",
+             "max_gst_vertical_sigma_m", "quality_window_samples")
+
+
+def reason_code(reason):
+    if not reason:
+        return 0
+    try:
+        return REJECTION_REASONS.index(reason) + 1
+    except ValueError:
+        return 255
+
+
+def json_bytes(value):
+    return len(ujson.dumps(value, separators=(",", ":")).encode())
+
+
+def preview(value, limit):
+    """A display-only JSON byte bound, with visible elision; never for identities."""
+    if value is None or json_bytes(value) <= limit:
+        return value
+    text = str(value)
+    # No full prefix list and no cut through a UTF-8 codepoint.
+    result = ""
+    for char in text:
+        if json_bytes(result + char + "…") > limit:
+            break
+        result += char
+    return result + "…"
+
+
+def live_wire(snapshot):
+    """Finish the bounded owner projection; never mutate a shared nested object."""
+    snapshot["schema_version"] = 2
+    for name, key, limit in (("active_project", "name", 40),
+                             ("active_line", "name", 40),
+                             ("undo_candidate", "label", 48), ("rtcm", "mount", 64)):
+        value = snapshot.get(name)
+        if value is not None:
+            value[key] = preview(value.get(key), limit)
+    project = snapshot.get("active_project")
+    if project:
+        for row in project["frames"]["preview"]:
+            row[0] = preview(row[0], 32)
+        assignment = project.get("frame_assignment")
+        if assignment:
+            project["frame_assignment"] = dict(zip(("f", "e", "t", "u", "n", "k"),
+                (preview(assignment.get("reference_frame"), 32),
+                 preview(assignment.get("reference_frame_epoch"), 16),
+                 assignment.get("assigned_at"), assignment.get("assigned_at_utc"),
+                 assignment.get("count"), assignment.get("token"))))
+    quality = dict(snapshot["current_quality"])
+    limits = quality.get("limits") or {}
+    quality["limits"] = [limits.get("fix_quality" if key == "required_fix" else key)
+                         for key in GATE_KEYS]
+    quality["reasons"] = [reason_code(value) for value in quality.get("reasons", ())]
+    snapshot["current_quality"] = quality
+    snapshot["gate_deviations"] = [[GATE_KEYS.index(row["key"]), row["default"]]
+                                    for row in snapshot["gate_deviations"]]
+    progress = snapshot["measurement_progress"]
+    progress["waiting_reasons"] = [reason_code(value)
+                                   for value in progress.get("waiting_reasons", ())]
+    fix = snapshot["current_fix"]
+    for key in ("raw", "type", "altitude_msl_m", "geoid_sep_m",
+                "altitude_ellipsoid_m", "geoid_sep_mm", "station_id"):
+        fix.pop(key, None)
+    if "previous_receiver_accuracy" not in fix:
+        fix.pop("utc", None)
+    else:
+        # The current/previous epoch pair makes the display provenance explicit.
+        # Its bounded new estimate replaces the obsolete gate-display duplicate.
+        fix.pop("held_receiver_accuracy", None)
+    for key in ("receiver_accuracy", "held_receiver_accuracy"):
+        receiver = fix.get(key)
+        if receiver is not None:
+            fix[key] = {"horizontal_sigma_m": receiver.get("horizontal_sigma_mean_m",
+                receiver.get("horizontal_sigma_m", receiver.get("semi_major_sigma_m"))),
+                "altitude_sigma_m": receiver.get("vertical_sigma_mean_m",
+                                                 receiver.get("altitude_sigma_m"))}
+    diagnostics = snapshot["field_diagnostics"]
+    diagnostics["error"] = preview(diagnostics.get("error"), 80)
+    snapshot["board"] = {key: snapshot["board"].get(key)
+                         for key in ("fs_total_bytes", "fs_free_bytes")}
+    snapshot["system"] = {key: snapshot["system"].get(key)
+                          for key in ("uptime_sec", "boot_id")}
+    snapshot.pop("persistence", None)
+    return snapshot
+
+
+def new_field_bytes(snapshot):
+    """Actual additive M3 bytes; baseline whitespace savings never offset additions."""
+    total = 0
+    for name, keys in (("undo_candidate", ("quality",)),
+                       ("measurement_progress", ("samples", "limit_sec", "last_reject_reason")),
+                       ("network", ("ntrip_trial", "ntrip_error_age_sec", "ntrip_attempt",
+                                    "ntrip_config_loads", "msm_age_sec"))):
+        owner = snapshot.get(name) or {}
+        added = {key: owner[key] for key in keys if key in owner}
+        if added:
+            total += json_bytes(added) - 1  # braces removed, one separating comma
+    return total
 
 
 def bye_frame(reason):
@@ -185,7 +296,15 @@ class EventHub:
                 return
         stats = app.stats
         try:
-            body = frame("live", ujson.dumps(live_source(now_ms)))
+            snapshot = live_source(now_ms)
+            body = frame("live", ujson.dumps(snapshot, separators=(",", ":")))
+            if len(body) > LIVE_FRAME_BUDGET_BYTES or new_field_bytes(snapshot) > 480:
+                while subs:
+                    sub = subs[0]
+                    sub.live = None
+                    self._end(sub, "budget")
+                self._count()
+                return
         except Exception as error:
             stats["sse_snapshot_errors"] += 1
             body = None

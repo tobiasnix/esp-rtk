@@ -66,6 +66,7 @@ except AttributeError:
     pass
 
 from ble import BLEManager
+import cfg
 from cfg import (CONFIG, FACTORY_RESET_HOLD_MS, FACTORY_RESET_PIN,
                  FACTORY_RESET_WINDOW_MS, SAFE_MODE_UPTIME_SEC,
                  SETUP_MODE_HOLD_MS,
@@ -74,6 +75,7 @@ from cfg import (CONFIG, FACTORY_RESET_HOLD_MS, FACTORY_RESET_PIN,
                  reset_cause_name, safe_mode_active, button_held,
                  factory_reset, set_task_reloader)
 from fanout import NmeaSenderTask, nmea_tcp_task
+from fsutil import STORAGE_STEP
 from field_diagnostics import recorder as field_recorder
 from esptel import EspTelemetryTask
 from discovery import discovery_task
@@ -86,11 +88,29 @@ import events
 import stakeout
 import stakeout_session
 from web import http_server_task, recording_active, ui_live_snapshot
-from parallel_benchmark import prepare as prepare_parallel_benchmark, producer as parallel_producer
+
+
+async def prepare_parallel_benchmark(production_tracker):
+    """Load the optional benchmark only when a control file may exist."""
+    import os
+    for path in ("parallel-benchmark.json", "parallel-benchmark.json.tmp",
+                 "parallel-benchmark.json.previous"):
+        try:
+            os.stat(path)
+        except OSError as error:
+            if error.args and error.args[0] == 2:
+                continue
+            # A stat failure cannot prove absence. Keep load_config's existing
+            # recovery and diagnostic behavior for unreadable candidates.
+        break
+    else:
+        return None, None
+    from parallel_benchmark import prepare_async
+    return await prepare_async(production_tracker)
 
 
 # ---------------------------------------------------------------------------
-# ZENTRALE TASKS
+# CENTRAL TASKS
 # ---------------------------------------------------------------------------
 
 async def watchdog_task():
@@ -137,14 +157,31 @@ async def watchdog_task():
 
 async def gc_task():
     log("INFO", "SYS", "GC task started.")
+    profile = app.stats.get("periodic_gc")
+    if profile is None:
+        profile = {"count": 0, "last_ms": None, "max_ms": 0,
+                   "free_before": None, "free_after": None,
+                   "at_uptime_sec": None}
+        app.stats["periodic_gc"] = profile
     while not shutdown_event.is_set():
         await asyncio.sleep(CONFIG["gc_interval_ms"] / 1000)
         app.beat("gc")
+        free_before = gc.mem_free()
+        started = time.ticks_ms()
         gc.collect()
-        log("DEBUG", "GC", "Free RAM: %d Bytes" % gc.mem_free())
+        elapsed = max(0, time.ticks_diff(time.ticks_ms(), started))
+        free_after = gc.mem_free()
+        profile["count"] += 1
+        profile["last_ms"] = elapsed
+        profile["max_ms"] = max(profile["max_ms"], elapsed)
+        profile["free_before"] = free_before
+        profile["free_after"] = free_after
+        profile["at_uptime_sec"] = app.uptime_seconds()
+        log("DEBUG", "GC", "Free RAM: %d Bytes" % free_after)
     log("INFO", "SYS", "GC task stopped.")
 
 LOOP_LAG_TICK_MS = 100
+LAG_STEP_MIN_MS = 1000
 
 async def loop_lag_task():
     """Measure event-loop lag: how far a 100 ms sleep overshoots its tick.
@@ -153,11 +190,17 @@ async def loop_lag_task():
     the field recorder's per-sample window). A stall is attributed to the sample in
     which the ticker first runs after it. No heartbeat, no log, no allocation per tick.
     """
+    step = STORAGE_STEP
     last = time.ticks_ms()
     while not shutdown_event.is_set():
         await asyncio.sleep_ms(LOOP_LAG_TICK_MS)
         now = time.ticks_ms()
-        app.note_loop_lag(time.ticks_diff(now, last) - LOOP_LAG_TICK_MS)
+        lag = time.ticks_diff(now, last) - LOOP_LAG_TICK_MS
+        app.note_loop_lag(lag)
+        if lag > LAG_STEP_MIN_MS:
+            # The storage leaf steps that ran since the previous tick (#41 D21).
+            app.note_lag_step(step, lag)
+        step[0] = None; step[1] = step[2] = step[3] = 0
         last = now
 
 # ---------------------------------------------------------------------------
@@ -170,7 +213,7 @@ async def shutdown_handler(ble_mgr, gnss):
 
     await asyncio.sleep_ms(500)
 
-    # 1. BLE deaktivieren
+    # 1. Disable BLE
     try:
         ble_mgr.ble.active(False)
         log("INFO", "SYS", "BLE disabled.")
@@ -216,42 +259,55 @@ async def check_access_button():
     return None
 
 
-async def check_factory_reset():
-    """Compatibility for existing tools and tests."""
-    return await check_access_button() == "reset"
-
-
 async def tracking_startup_task():
     """Recover cooperatively while access, GNSS and correction tasks run."""
+    # Before any file access: a retry ends a running raw store export (#138 D8, R-70).
+    tracker.load_attempts += 1
+    tracker.final_load_failure = 0
     started = time.ticks_ms()
     app.stats["tracking_startup"] = {"state": "loading"}
     try:
         # Project deletions a restart interrupted are settled before the
         # survey counts as loaded.
-        await tracker.initialize_async(stakeout.store.reconcile_deletions)
-        parallel_tracker, parallel_config = prepare_parallel_benchmark(tracker)
+        await tracker.initialize_async(stakeout.store.reconcile_deletions,
+                                       stakeout.store.root_names)
+        # Keep mutations unavailable across benchmark service windows, just as
+        # they were during the former synchronous startup tail.
+        tracker._loaded = False
+        parallel_tracker, parallel_config = await prepare_parallel_benchmark(tracker)
+        # The boot's first statvfs, before captures are accepted (#41 F4).
+        await tracker.warm_flash_sample_async()
+        tracker._loaded = True
     except Exception as error:
         # Keep access available, but do not expose a partly recovered survey.
         tracker._loaded = False
         # A specific code where the tracker knows the case (a restore that
-        # stops every start-up), so /status names it without the log.
+        # stops every start-up), so /status names it without the log; else the
+        # cause of the first failing load step (#134 D2). Nothing is persisted:
+        # the next boot retries.
         reason = tracker.startup_error or {"code": "survey_recovery_failed",
+                                           "cause": tracker.load_cause(error),
                                            "message": str(error)}
-        app.stats["tracking_startup"] = {"state": "error", "code": reason["code"],
-                                         "message": reason["message"]}
+        app.stats["tracking_startup"] = dict(reason, state="error")
         log("ERROR", "TRACK", "Survey recovery failed: %s" % error)
+        # Final from here on: the raw store export is offered (#138 D8, R-70).
+        tracker.final_load_failure = tracker.load_attempts
         while not shutdown_event.is_set():
             app.beat("tracking")
             await asyncio.sleep(1)
+        tracker.final_load_failure = 0
         return
     elapsed = time.ticks_diff(time.ticks_ms(), started)
-    app.stats["tracking_startup"] = {"state": "ready", "duration_ms": elapsed}
+    # yield_ms: the load's loop turns (#134 D1), in /status only like the cause.
+    app.stats["tracking_startup"] = {"state": "ready", "duration_ms": elapsed,
+                                     "yield_ms": tracker.load_yield_ms}
     # Interrupted restores and unreferenced point-store files repaired at boot.
     app.stats["storage_recovery"] = dict(tracker.storage_recovery)
     log("INFO", "TRACK", "Survey storage ready: %d points in %d ms." %
         (tracker.feature_count(), elapsed))
     tasks = [asyncio.create_task(tracker.run_worker())]
     if parallel_tracker is not None:
+        from parallel_benchmark import producer as parallel_producer
         _instances["parallel_tracker"] = parallel_tracker
         tasks.extend([
             asyncio.create_task(supervise("parallel_tracking", parallel_tracker.run_worker)),
@@ -262,12 +318,14 @@ async def tracking_startup_task():
 
 
 async def main():
-    ursache_code = machine.reset_cause()
-    ursache = reset_cause_name(ursache_code)
-    boots = bump_boot_count(ursache_code)
-    safe = safe_mode_active(boots)
+    reason_code = machine.reset_cause()
+    reason = reset_cause_name(reason_code)
+    boots = bump_boot_count(reason_code)
+    # Five boots in a row that ended in a storage restart (#138 2a, RTC slot) also
+    # mean safe mode, even when the boot counter could not be written.
+    safe = safe_mode_active(boots) or cfg.storage_reset_streak() >= cfg.SAFE_MODE_BOOTS
     app.stats["boot_count"] = boots
-    app.stats["reset_cause"] = ursache
+    app.stats["reset_cause"] = reason
     app.stats["safe_mode"] = safe
     app.stats["tracking_startup"] = {"state": "error" if safe else "loading"}
 
@@ -282,9 +340,27 @@ async def main():
     # reset and is not there yet when it is printed here, so the same is in the
     # persistent error log and under /status.
     summary = ("Start: cause %s, failed boots %d%s"
-               % (ursache, boots, ", SAFE MODE" if safe else ""))
+               % (reason, boots, ", SAFE MODE" if safe else ""))
     log("INFO", "SYS", summary)
     log_boot(summary + " | " + CONFIG["version"])
+
+    # The previous boot ended in a storage restart: a survey writer failed and the
+    # device reset itself without writing through that writer again (#138 2a).
+    record = cfg.storage_reset_previous()
+    if record is not None:
+        op, errno, streak = record
+        names = ("", "point_write", "point_flush", "point_close", "journal_write",
+                 "journal_flush", "journal_close", "rewrite_publication", "", "", "",
+                 "restore_commit", "reactivation_commit")
+        name = (names[op] if 0 < op < len(names) else "") or "op_%d" % op
+        app.stats["storage_reset"] = {"op": name, "errno": errno, "streak": streak}
+        log("ERROR", "FS", "Restarted after a storage error: %s, errno %d." % (name, errno))
+        app.log_error("STORAGE", "The device restarted because the flash was full. Free space "
+                      "(Diagnostics, delete recordings) and check the last point." if errno == 28
+                      else "The device restarted after a storage error (%s). Check the last "
+                      "point." % name)
+    # Production wiring of the write fence: the survey writers restart the device.
+    tracker.set_storage_trip(cfg.storage_trip)
 
     # Above all else: did someone print the BOOT button?
     button_action = await check_access_button()
@@ -311,6 +387,10 @@ async def main():
         _instances["field_diagnostics"] = field_recorder
     except (OSError, ValueError) as error:
         log("ERROR", "DIAG", "Field recorder initialization failed: %s" % error)
+    # Line pauses and resumes and the tracking sample block reach the field log
+    # (#126) without tracking importing the recorder.
+    tracker.on_event = field_recorder.event
+    _instances["tracking"] = tracker
 
     # net.py asks this before a Wi-Fi scan or NTP; registered for safe mode as well.
     app.set_recording_probe(recording_active)
@@ -333,22 +413,19 @@ async def main():
             asyncio.create_task(supervise("loop_lag", loop_lag_task)),  # diagnostics only, not in WATCHED_TASKS
             asyncio.create_task(supervise("network", network_manager.run)),
             asyncio.create_task(supervise("http", http_server_task)),
-            asyncio.create_task(supervise("sse", lambda: events.hub.run(ui_live_snapshot, app.fix_version))),  # not in WATCHED_TASKS
+            asyncio.create_task(supervise("sse", lambda: events.hub.run(lambda now: ui_live_snapshot(now, sse=True), app.fix_version))),  # not in WATCHED_TASKS
             asyncio.create_task(supervise("discovery", discovery_task)),
         ]
         await asyncio.gather(*tasks)
         return
 
     # Survey files are opened by the cooperative startup task after access starts.
-    nmea_queue = SimpleQueue(maxsize=CONFIG.get("nmea_queue_size", 256))
+    nmea_queue = SimpleQueue(maxsize=CONFIG["nmea_queue_size"])
 
-    # RELATED IS CRITICAL: WLAN first, then BLE.
-    #
-    # Beide Funkteile bedienen sich am ESP-IDF-Heap - gemessen rund 42 KB
-    # for Wi-Fi and 62 KB for BLE. From the same pot also the MicroPython-Heap, and the
-    # grows with the size of main.py. If BLE was created first, there was too little
-    # left for Wi-Fi and the start broke off with "OSError: WiFi Out of Memory". BLE
-    # behaves scarcity better than the Wi-Fi driver, so WLAN gets the first access.
+    # Initialization order is critical: WLAN first, then BLE.
+    # Radio startup was measured at about 42 KB for Wi-Fi and 62 KB for BLE.
+    # Starting BLE first has caused "OSError: WiFi Out of Memory" during Wi-Fi
+    # startup. Initialize Wi-Fi first to avoid that observed memory pressure.
     gc.collect()
     network_manager = NetworkManager()
     _instances["network"] = network_manager
@@ -370,9 +447,8 @@ async def main():
     ble_sender = NmeaSenderTask(ble_mgr, nmea_queue)
     telemetry = EspTelemetryTask(nmea_queue, ntrip)
 
-    # supervise() gets factories, not coroutines: an already consumed coroutine cannot
-    # be expected again.Until V9.3 the tasks ran naked in gather() - an exception in any
-    # one ended the entire program.
+    # supervise() gets factories so a restarted task receives a fresh coroutine.
+    # It contains task exceptions so one failure does not end the whole program.
     tasks = [
         asyncio.create_task(supervise("field_diagnostics", field_recorder.run)),
         asyncio.create_task(shutdown_handler(ble_mgr, gnss)),
@@ -383,7 +459,7 @@ async def main():
         asyncio.create_task(supervise("network", network_manager.run)),
         asyncio.create_task(supervise("ntrip", ntrip.run)),
         asyncio.create_task(supervise("http", http_server_task)),
-        asyncio.create_task(supervise("sse", lambda: events.hub.run(ui_live_snapshot, app.fix_version))),  # not in WATCHED_TASKS
+        asyncio.create_task(supervise("sse", lambda: events.hub.run(lambda now: ui_live_snapshot(now, sse=True), app.fix_version))),  # not in WATCHED_TASKS
         asyncio.create_task(supervise("discovery", discovery_task)),
         asyncio.create_task(supervise("gnss", gnss.run)),
         asyncio.create_task(supervise("ble", ble_sender.run)),

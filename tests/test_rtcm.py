@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Purpose: The README determines that the ReNEP network transmits MSM5 (1075/1085/1095/1125) while Quectel documents the LC29H MSM4 and MSM7 fix, and that this is the most likely reason why the fix stops on FLOAT. So far, the NTRIP client pushed the bytes unseen into the UART. With this numerator, the device itself tells which types are really arriving. Frame format: D3 | 6 bits reserved + 10 bits long | payload | 3 bytes CRC. The message number is the first 12 bits of the payload.
+"""Inspect the RTCM types arriving from the correction stream.
+
+``docs/known-limitations.md`` describes receiver/base signal compatibility;
+message counts establish what a mountpoint sends rather than guaranteeing a
+fixed solution. RTCM frames carry a D3 preamble, a 10-bit payload length and a
+three-byte CRC; the message number is the first 12 payload bits.
 """
+
+from fakes import rtcm_frame as frame, msm_epoch, SUNDAY_0001, SATURDAY_235959, SATURDAY_210030
 import time
 import unittest
 from unittest import mock
 
 from support import net, cfg, state
-from test_field_diagnostics import crc24, frame as payload_frame
+from fakes import crc24, payload_frame
 
 
 class TestNtripEndpoints(unittest.TestCase):
@@ -57,20 +64,13 @@ class TestNtripStatusLine(unittest.TestCase):
             b"Server: misleading 200 OK\r\n")[0])
 
 
-def frame(number, payload_length=20):
-    """Builds an RTCM3 frame with the specified message number."""
-    nutzlast = bytearray(payload_length)
-    nutzlast[0] = (number >> 4) & 0xFF
-    nutzlast[1] = (number & 0x0F) << 4
-    kopf = bytes([0xD3, (payload_length >> 8) & 0x03, payload_length & 0xFF])
-    return kopf + bytes(nutzlast) + b"\xAA\xBB\xCC"      # CRC24Q (not checked)
 
 
-class TestRahmenerkennung(unittest.TestCase):
+class TestFrameRecognition(unittest.TestCase):
     def setUp(self):
         self.z = net.RtcmCounter()
 
-    def test_einzelner_rahmen(self):
+    def test_single_frame(self):
         self.z.feed(frame(1005))
         self.assertEqual(self.z.counts, {1005: 1})
 
@@ -123,21 +123,12 @@ class TestRahmenerkennung(unittest.TestCase):
         for _ in range(200):
             self.z.feed(frame(1075))
         self.assertEqual(self.z.counts, {1075: 200})
-        self.assertLessEqual(len(self.z._buf), 8)
+        self.assertLessEqual(len(self.z._buf), 22)
 
 
-def msm_epoch(number, epoch):
-    """MSM frame whose 30-bit epoch field carries `epoch` (CRC is valid but unchecked)."""
-    bits = format(number, '012b') + format(54, '012b') + format(epoch, '030b')
-    bits += '0' * 19 + '0' * 64 + '0' * 32
-    bits += '0' * ((-len(bits)) % 8)
-    return payload_frame(int(bits, 2).to_bytes(len(bits) // 8, 'big'))
 
 
 # Plain 8-tuples like MicroPython's gmtime(); the code under test must index them.
-SUNDAY_0001 = (2026, 10, 18, 0, 1, 0, 6, 291)          # a Sunday, 00:01:00 UTC
-SATURDAY_235959 = (2026, 10, 17, 23, 59, 59, 5, 290)
-SATURDAY_210030 = (2026, 10, 17, 21, 0, 30, 5, 290)    # Moscow: Sunday 00:00:30
 
 
 class TestEpochAge(unittest.TestCase):
@@ -166,7 +157,7 @@ class TestEpochAge(unittest.TestCase):
         self.now += 4_000
         self.assertEqual(self.counter.summary()["epoch_age_sec"], 64.0)
         self.assertTrue(self.counter.summary()["stale"])
-        self.assertTrue(self.counter.epoch_stale())
+        self.assertTrue(self.counter.age_is_stale(self.counter.epoch_age_ms()))
         self.assertAlmostEqual(self.counter.summary()["arrival_age_sec"], 4.0)
         self.assertEqual(self.counter.summary()["arrival_age_sec"],
                          self.counter.summary()["last_msg_age_sec"])
@@ -175,15 +166,15 @@ class TestEpochAge(unittest.TestCase):
         self.counter.feed(msm_epoch(1075, 78_000))
         self.now -= 1_000            # ticks wrapped: ticks_diff(now, then) < 0
         self.assertIsNone(self.counter.epoch_age_ms())
-        self.assertFalse(self.counter.epoch_stale())
+        self.assertFalse(self.counter.age_is_stale(self.counter.epoch_age_ms()))
         self.assertIsNone(self.counter.summary()["epoch_age_sec"])
 
     def test_stale_threshold_follows_the_config(self):
         self.counter.feed(msm_epoch(1075, 18_000))
         cfg.CONFIG["ntrip_max_epoch_age_sec"] = 120
-        self.assertFalse(self.counter.epoch_stale())
+        self.assertFalse(self.counter.age_is_stale(self.counter.epoch_age_ms()))
         cfg.CONFIG["ntrip_max_epoch_age_sec"] = 59
-        self.assertTrue(self.counter.epoch_stale())
+        self.assertTrue(self.counter.age_is_stale(self.counter.epoch_age_ms()))
 
     def test_leap_second_offset_follows_the_config(self):
         cfg.CONFIG["gps_utc_offset_sec"] = 19
@@ -241,7 +232,7 @@ class TestEpochAge(unittest.TestCase):
         self.counter.feed(msm_epoch(1075, 18_000))
         with mock.patch.object(time, "gmtime", return_value=(2000, 1, 1, 0, 0, 5, 5, 1)):
             self.assertIsNone(self.counter.epoch_age_ms())
-            self.assertFalse(self.counter.epoch_stale())
+            self.assertFalse(self.counter.age_is_stale(self.counter.epoch_age_ms()))
         self.assertEqual(self.counter.epoch_age_ms(), 60_000)
 
     def test_short_and_non_msm_frames_are_counted_but_not_decoded(self):
@@ -284,10 +275,10 @@ class TestEpochAge(unittest.TestCase):
         self.assertEqual(self.counter.counts, {1075: 1, 1095: 1})
         self.assertEqual(self.counter.epoch_age_ms(), 0)
 
-    def test_parser_buffers_at_most_eight_bytes(self):
+    def test_parser_buffers_only_the_fixed_msm_header(self):
         for byte in msm_epoch(1075, 78_000):
             self.counter.feed(bytes([byte]))
-            self.assertLessEqual(len(self.counter._buf), 8)
+            self.assertLessEqual(len(self.counter._buf), 22)
 
     def test_reset_stream_drops_parser_and_epoch_but_keeps_statistics(self):
         frame_bytes = msm_epoch(1075, 18_000)
@@ -304,7 +295,7 @@ class TestEpochAge(unittest.TestCase):
         self.assertEqual(self.counter.counts, {1075: 2, 1095: 1})
 
 
-class TestZusammenfassung(unittest.TestCase):
+class TestSummary(unittest.TestCase):
     def test_empty_state(self):
         z = net.RtcmCounter()
         bericht = z.summary()
@@ -320,14 +311,14 @@ class TestZusammenfassung(unittest.TestCase):
         self.assertGreater(bericht["bytes_total"], 0)
         self.assertIsNotNone(bericht["last_msg_age_sec"])
 
-    def test_msm_einordnung(self):
+    def test_msm_classification(self):
         """The real question: which MSM does the caster deliver?"""
-        self.assertEqual(net.msm_familie(1074), "MSM4")
-        self.assertEqual(net.msm_familie(1075), "MSM5")
-        self.assertEqual(net.msm_familie(1077), "MSM7")
-        self.assertEqual(net.msm_familie(1085), "MSM5")
-        self.assertEqual(net.msm_familie(1127), "MSM7")
-        self.assertIsNone(net.msm_familie(1005))
+        self.assertEqual(net.msm_family(1074), "MSM4")
+        self.assertEqual(net.msm_family(1075), "MSM5")
+        self.assertEqual(net.msm_family(1077), "MSM7")
+        self.assertEqual(net.msm_family(1085), "MSM5")
+        self.assertEqual(net.msm_family(1127), "MSM7")
+        self.assertIsNone(net.msm_family(1005))
 
     def test_the_report_calls_the_msm_families(self):
         z = net.RtcmCounter()

@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.settings-layout>*{grid-column:1/-1}.settings-layout .kit-segmented{flex-wrap:nowrap}.settings-layout .kit-segmented button{flex:1 1 auto}
+.theme-choice button{flex-flow:column;font-size:var(--text-size-14)}
+.display-row{display:grid;grid-template-columns:minmax(6rem,auto) 1fr;gap:var(--s3);align-items:center}
+@media(max-width:480px){.display-row{grid-template-columns:1fr}}

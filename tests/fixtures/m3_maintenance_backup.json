@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "kind": "esp-rtk-config-backup",
+  "config": {
+    "wifi_ssid": "Synthetic field",
+    "wifi_pass": "SYNTHETIC_WIFI_SECRET",
+    "ntrip_enabled": true,
+    "ntrip_host": "caster.invalid",
+    "ntrip_port": 2101,
+    "ntrip_mount": "SYNTH",
+    "ntrip_user": "synthetic",
+    "ntrip_pass": "SYNTHETIC_CASTER_SECRET",
+    "ntrip_fallback_host": "",
+    "ntrip_fallback_port": 2101,
+    "ntrip_fallback_mount": "",
+    "ntrip_fallback_user": "",
+    "ntrip_fallback_pass": "",
+    "wifi_networks": []
+  },
+  "credentials": {
+    "ap_pass": "SYNTHETIC_AP_SECRET",
+    "device_code": "SYNTHETIC_DEVICE_CODE"
+  },
+  "measurement": {
+    "gate": {
+      "required_fix": "RTK_FIXED",
+      "min_satellites": 10,
+      "max_hdop": 1.5,
+      "max_correction_age_sec": 5.0,
+      "max_horizontal_spread_m": 0.05,
+      "max_gst_horizontal_sigma_m": 0.05,
+      "max_gst_vertical_sigma_m": 0.1,
+      "quality_window_samples": 5
+    },
+    "samples": 5
+  },
+  "field_setup": {
+    "antenna_height_m": 0.0,
+    "reference_frame": "",
+    "reference_frame_epoch": ""
+  },
+  "stakeout": {
+    "tolerance_m": 0.1,
+    "fine_radius_m": 5.0
+  }
+}

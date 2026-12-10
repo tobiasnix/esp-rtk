@@ -6,11 +6,12 @@ import uasyncio as asyncio
 from collections import deque
 
 from cfg import CONFIG, WATCHED_TASKS, backoff_delay, log
-from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle
-from state.link import NTRIP_STATES, LinkState, corrections_health
-from state.receiver import GST_GRACE_MS, ReceiverState
+# Re-export the established facade names explicitly for callers and test patches.
+from cfg_logging import HOT_PATH_LOG_INTERVAL_MS as HOT_PATH_LOG_INTERVAL_MS, LogThrottle as LogThrottle
+from state.link import NTRIP_STATES as NTRIP_STATES, LinkState, corrections_health as corrections_health
+from state.receiver import GST_GRACE_MS as GST_GRACE_MS, ReceiverState
 from state.storage import StorageState
-from state.system import SystemState, _instances, clock_is_valid
+from state.system import SystemState, _instances as _instances, clock_is_valid as clock_is_valid
 
 
 # ---------------------------------------------------------------------------
@@ -22,14 +23,14 @@ shutdown_event = asyncio.Event()
 def stale_heartbeat(timeout_sec):
     """Name of the task whose signs of life are the longest - otherwise none. The watchdog alone only notices whether the event loop is still running. A hanging NTRIP task or a dataless GNSS UART remain undetected.
     """
-    jetzt = time.ticks_ms()
+    now_ms = time.ticks_ms()
     threshold = timeout_sec * 1000
     worst, oldest = None, threshold
     for name in WATCHED_TASKS:
         stamp = app.heartbeat.get(name)
         if stamp is None:
             continue                    # Task does not (yet) run
-        age = time.ticks_diff(jetzt, stamp)
+        age = time.ticks_diff(now_ms, stamp)
         if age > oldest:
             worst, oldest = name, age
     return worst
@@ -54,7 +55,10 @@ def _restart_wait(name, crashes, restart_delay):
     return min(backoff_delay(crashes, restart_delay, cap), cap)
 
 async def supervise(name, factory, restart_delay=2):
-    """Until V9.3 each task ran naked in asyncio.gather(): a single exception in watchdog_task, gc_task, StatusLED, BleSenderTask or NetworkManager finished the entire program, and after that only the WDT ran until the reset. factory must generate the coroutine NEW - an already consumed one cannot wait a second time.
+    """Contain task exceptions so one failure does not stop the whole program.
+
+    factory must create a fresh coroutine for each restart; a consumed coroutine
+    cannot be awaited again.
 
     A crashed task is restarted after restart_delay seconds, doubling per consecutive crash up to SUPERVISE_MAX_DELAY_SEC; a run of at least SUPERVISE_STABLE_SEC resets the backoff. For WATCHED_TASKS the wait is capped at half the heartbeat timeout, and the supervisor never beats on behalf of the task. restart_delay=0 never waits. A task that returns normally is not restarted.
     """
@@ -89,8 +93,8 @@ class SimpleQueue:
     A bounded queue sits on a deque (popleft without the list memmove), an
     unbounded one stays a list: MicroPython has no deque without maxlen, and an
     artificial bound would change the contract. full() is checked before every
-    append, so the deque never drops an item silently. Waiting reuses two events
-    made once here instead of one per waiting call: every waiter wakes on set()
+    append, so the deque never drops an item silently. Waiting reuses one event
+    made once here instead of one per waiting call: every getter wakes on set()
     and checks its condition again, the items keep their FIFO order.
     """
     def __init__(self, maxsize=0):
@@ -98,24 +102,12 @@ class SimpleQueue:
         self._bounded = maxsize > 0
         self._queue = deque((), maxsize) if self._bounded else []
         self._readable = asyncio.Event()
-        self._writable = asyncio.Event()
 
     def qsize(self):
         return len(self._queue)
 
     def full(self):
         return self._bounded and len(self._queue) >= self._maxsize
-
-    async def put(self, item):
-        while self.full() and not shutdown_event.is_set():
-            self._writable.clear()
-            await self._writable.wait()
-
-        if shutdown_event.is_set():
-            return
-
-        self._queue.append(item)
-        self._readable.set()
 
     def put_nowait(self, item):
         """Put down an element without waiting; false means full queue."""
@@ -134,13 +126,11 @@ class SimpleQueue:
             return None
 
         item = self._queue.popleft() if self._bounded else self._queue.pop(0)
-        self._writable.set()
         return item
 
     def task_done(self):
         pass
 
-Queue = SimpleQueue
 
 # ---------------------------------------------------------------------------
 # APP STATE
@@ -148,8 +138,10 @@ Queue = SimpleQueue
 
 class AppState(ReceiverState, LinkState, SystemState, StorageState):
     def __init__(self):
+        # #102 intentionally removes the temporary aliases. Surviving keys and
+        # values are unchanged; MicroPython hash iteration order can change.
         self.stats = {
-            "wifi_reconnects": 0, "ntrip_bytes": 0, "gnss_msgs": 0, "crc_errors": 0,
+            "wifi_reconnects": 0, "ntrip_bytes": 0, "crc_errors": 0,
             "ntrip_retries": 0, "last_ntrip_error": "N/A", "http_errors": 0,
             "queue_overflows": 0, "uptime_sec": 0,
             # ble_drops is the sum of every lost BLE output: fan-out queue overflow
@@ -158,16 +150,17 @@ class AppState(ReceiverState, LinkState, SystemState, StorageState):
             "task_restarts": 0, "gga_parse_errors": 0, "ntrip_backoff_sec": 0,
             "gga_parse_us": 0, "gga_parse_us_max": 0,
             "gga_parse_us_avg": 0, "gga_parse_over_budget": 0,
-            # Parsed GGA sentences; gnss_msgs above is its alias until the alias removal after the state package (#20).
+            # Parsed GGA sentences.
             "gga_parsed": 0,
             "ntrip_gga_sent": 0, "nmea_tcp_drops": 0,
-            # wifi_ssid_aktiv: alias of wifi_ssid_active until the alias removal after the state package (#20).
-            "wifi_ssid_active": "", "wifi_ssid_aktiv": "",
+            "wifi_ssid_active": "",
             "ap_ip": CONFIG["ap_ip"], "sta_ip": "N/A", "net_mode": "INIT",
             "access_state": "CONNECTING", "ntrip_state": "disabled",
             "ntrip_substate": None, "ntrip_endpoint": None,
             # Effective NTRIP configuration the running client read; None until it started.
             "ntrip_config": None,
+            "ntrip_config_loads": 0,
+            "ntrip_error_uptime_sec": None, "ntrip_attempt": None,
             "gst_output_state": "waiting", "gst_output_error": None,
             "gst_enable_attempts": 0,
             # tcp_auth_failures: wrong or missing key only, a subset of every rejected
@@ -183,6 +176,8 @@ class AppState(ReceiverState, LinkState, SystemState, StorageState):
             "uart_last_read_duration_ms": 0,
             "uart_read_gap_ms": 0, "uart_read_gap_max_ms": 0,
             "loop_lag_ms": 0, "loop_lag_max_ms": 0,
+            # The storage steps of the last stall over one second (#41 D21).
+            "loop_lag_step": None, "loop_lag_steps_dropped": 0,
             "uart_rx_rate_bytes_sec": 0, "uart_rx_rate_max_bytes_sec": 0,
             "uart_rx_rate_window_ms": 0, "nmea_last_crc_error": None,
             "tracking_queue_overflows": 0, "tracking_queue_depth": 0,
@@ -190,6 +185,8 @@ class AppState(ReceiverState, LinkState, SystemState, StorageState):
             "tracking_max_append_ms": 0, "tracking_appends_over_1000ms": 0,
             "http_requests": 0,
             "http_rejected_requests": 0,
+            # Connections answered 503 at the connection limit (#41 D22).
+            "http_busy_503": 0,
             "last_wifi_error": None, "wifi_status_code": None,
             "route_rejected_points": 0, "route_invalid_fixes": 0,
             "boot_count": 0, "reset_cause": "?", "safe_mode": False,
@@ -208,5 +205,15 @@ class AppState(ReceiverState, LinkState, SystemState, StorageState):
         self._init_link()
         self._init_system()
         self._init_storage()
+
+    @property
+    def transport_stats(self):
+        """Opt-in typed view; normal boot/status/SSE never imports its module."""
+        view = getattr(self, "_transport_stats", None)
+        if view is None:
+            from state.transport import TransportStats
+            view = TransportStats(self)
+            self._transport_stats = view
+        return view
 
 app = AppState()

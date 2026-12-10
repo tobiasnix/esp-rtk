@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Stakeout progress (WP4): the field check of a stakeout point, the progress
 log, the fold with target generations, the point index and the decision rule."""
+from host_fakes import temporary_directory
 import asyncio
 import copy
 import json
 import os
 import shutil
-import tempfile
 import time
 import unittest
 from unittest import mock
@@ -14,7 +14,7 @@ from unittest import mock
 import support  # noqa: F401 - installs the MicroPython compatibility modules
 import stakeout
 import stakeout_progress
-from test_stakeout_session import device_bytes
+from stakeout_session_fixtures import device_bytes
 
 
 def stakeout_point(mode="verified", **fields):
@@ -146,7 +146,7 @@ def lines(*events):
 
 class _ProgressCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="stakeout-progress-")
+        self.tmp = temporary_directory(self, prefix="stakeout-progress-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = os.path.join(self.tmp, "stakeout")
         os.makedirs(os.path.join(self.root, PID))
@@ -321,6 +321,25 @@ class TestDerivedStatus(_ProgressCase):
         self.assertIs(fold.state(tid(1, 1), [first, second])[3], first)
         self.assertIs(fold.state(tid(1, 1), [newer, first])[3], newer)
 
+    def test_two_thousand_confirmed_deviations_stream_without_collecting_rows(self):
+        import web
+        sets = ["so-%08x" % number for number in range(1, 5)]
+        points = [spoint(tid(1, seq, set_id), 0)
+                  for set_id in sets for seq in range(1, 501)]
+        fold = self.load()
+        chunks = web._stakeout_rows('{"schema": 1}', fold.rows(sets, points))
+        count = total = largest = 0
+        for chunk in chunks:
+            count += 1
+            total += len(chunk)
+            largest = max(largest, len(chunk))
+            if 1 < count < 2002:
+                row = json.loads(chunk.lstrip(","))
+                self.assertEqual(row[5:], [0.013, 0.012, -0.004])
+        self.assertEqual(count, 2002)
+        self.assertLess(largest, 160)
+        self.assertGreater(total, 150000)
+
     def test_counts_and_rows(self):
         points = [spoint(tid(1, 1), 0), spoint(tid(1, 2), 0, "manual"), spoint(tid(1, 5), 0),
                   spoint(tid(2, 1, SET2), 0, "manual"), other_point()]
@@ -333,13 +352,13 @@ class TestDerivedStatus(_ProgressCase):
         self.assertEqual(fold.counts("so-00000000", points),
                          {"confirmed": 0, "verified": 0, "manual": 0, "skipped": 0})
         self.assertEqual(list(fold.rows([SET2, SET], points)), [
-            (tid(2, 1, SET2), "confirmed", 0, "manual", points[3]["id"]),
-            (tid(1, 1), "confirmed", 0, "verified", points[0]["id"]),
-            (tid(1, 2), "confirmed", 0, "manual", points[1]["id"]),
-            (tid(1, 3), "skipped", 0, None, None),
-            (tid(1, 4), "open", 1, None, None),
-            (tid(1, 5), "open", 1, None, None),
-            (tid(1, 6), "open", 1, None, None)])
+            (tid(2, 1, SET2), "confirmed", 0, "manual", points[3]["id"], points[3]["stakeout_dist_m"], points[3]["stakeout_dn_m"], points[3]["stakeout_de_m"]),
+            (tid(1, 1), "confirmed", 0, "verified", points[0]["id"], points[0]["stakeout_dist_m"], points[0]["stakeout_dn_m"], points[0]["stakeout_de_m"]),
+            (tid(1, 2), "confirmed", 0, "manual", points[1]["id"], points[1]["stakeout_dist_m"], points[1]["stakeout_dn_m"], points[1]["stakeout_de_m"]),
+            (tid(1, 3), "skipped", 0, None, None, None, None, None),
+            (tid(1, 4), "open", 1, None, None, None, None, None),
+            (tid(1, 5), "open", 1, None, None, None, None, None),
+            (tid(1, 6), "open", 1, None, None, None, None, None)])
         self.progress.append(fold, restored(1))
         self.assertEqual(list(fold.rows([SET], points)), [])
         self.assertEqual(fold.counts(SET, points)["confirmed"], 0)
@@ -387,7 +406,7 @@ class TestDerivedStatus(_ProgressCase):
         self.assertEqual(fold.state(tid(1, 2), points)[0], "confirmed")
         self.assertEqual(fold.counts(SET, points)["confirmed"], 1)
         self.assertEqual(list(fold.rows([SET], points)),
-                         [(tid(1, 2), "confirmed", 0, "verified", good["id"])])
+                         [(tid(1, 2), "confirmed", 0, "verified", good["id"], good["stakeout_dist_m"], good["stakeout_dn_m"], good["stakeout_de_m"])])
         self.assertEqual(fold.ignored_points, 4)
         self.assertEqual(len(self.warnings()), 1)
         fold.state(target, list(points))
@@ -459,11 +478,16 @@ class TestDecide(_ProgressCase):
                                                   True),
                          {"persisted": True, "repeated": True, "tid": tid(1, 1), "gen": 3,
                           "status": "confirmed", "mode": "verified", "point_id": point["id"],
-                          "dn_m": 0.012, "de_m": -0.004, "dist_m": 0.013, "tolerance_m": 0.1})
+                          "dn_m": 0.012, "de_m": -0.004, "dist_m": 0.013, "tolerance_m": 0.1,
+                          "actual": {"lon_e8": 800000000, "lat_e8": 5000000000, "alt_mm": 123400},
+                          "quality": {"fix_quality": None, "samples": 1,
+                                      "gst_h_sigma_max_m": None, "spread_max_m": None,
+                                      "correction_age_sec": None}})
         self.assertEqual(stakeout_progress.answer(tid(1, 1), "open", None, 4, None, False),
                          {"persisted": True, "repeated": False, "tid": tid(1, 1), "gen": 4,
                           "status": "open", "mode": None, "point_id": None, "dn_m": None,
-                          "de_m": None, "dist_m": None, "tolerance_m": None})
+                          "de_m": None, "dist_m": None, "tolerance_m": None,
+                          "actual": None, "quality": None})
 
     def test_event_builders(self):
         with mock.patch.object(stakeout, "now_seconds", return_value=812345678):
@@ -919,7 +943,7 @@ class TestCompaction(_CompactionCase):
         self.assertGreater(len(before), 32768)
         expected = summary(reference(events), points)
         self.assertIn(("skipped", 31, None, None),
-                      [row[1:] for row in expected[0]])
+                      [row[1:5] for row in expected[0]])
         fold = self.load(capacity=yes)
         after = self.read_file()
         self.assertLess(len(after), 4096)
@@ -1164,7 +1188,8 @@ class TestCompactionCrash(_CompactionCase):
              ("read", 1), ("read", 3), ("digest", 2), ("rename", 1))
 
     def test_every_crash_point_leaves_old_or_new(self):
-        events = many()
+        events = many() + [stakeout_progress.manual_event(tid(4, 1), 3,
+                                                            "0123456789abcdef")]
         old = self.prepared(events)
         self.load(capacity=yes)
         new = self.read_file()

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Securing the configuration interface. The configuration AP is the only way to set credentials -- and at the same time, the only place where a stranger could reconfigure the device.
 """
+from host_fakes import temporary_directory
 import json
 import os
-import tempfile
 import unittest
 
-from support import cfg, web
+from support import cfg
+import cfg_store
 
 
 class TestSettableKeys(unittest.TestCase):
@@ -95,7 +96,7 @@ class TestValidateSettings(unittest.TestCase):
     def test_port_no_number_rejected(self):
         self.rejected(ntrip_port="zweitausend")
 
-    def test_port_grenzwerte_erlaubt(self):
+    def test_port_boundaries_allowed(self):
         self.assertEqual(self.accepted(ntrip_port="1")["ntrip_port"], 1)
         self.assertEqual(self.accepted(ntrip_port="65535")["ntrip_port"], 65535)
 
@@ -161,7 +162,7 @@ class TestHtmlEscape(unittest.TestCase):
     def test_innocuous_text_remains(self):
         self.assertEqual(cfg.html_escape("SYNTH"), "SYNTH")
 
-    def test_nichtstring(self):
+    def test_non_string(self):
         self.assertEqual(cfg.html_escape(2101), "2101")
 
 
@@ -172,13 +173,6 @@ class TestSetupPageEscaping(unittest.TestCase):
     def tearDown(self):
         cfg.CONFIG.clear()
         cfg.CONFIG.update(self.saved)
-
-    def test_ssid_with_quotation_marks_does_not_break_the_form(self):
-        cfg.CONFIG["wifi_ssid"] = '"><script>alert(1)</script>'
-        html = web.render_setup()
-        self.assertNotIn("<script>alert(1)</script>", html)
-        self.assertIn("&lt;script&gt;", html)
-
 
 class TestApPassword(unittest.TestCase):
     def setUp(self):
@@ -192,18 +186,9 @@ class TestApPassword(unittest.TestCase):
         # "12345678" was permanently installed until V9.3 - every device the same.
         self.assertEqual(cfg.DEFAULT_CONFIG["ap_pass"], "")
 
-    def test_is_derived_from_the_mac(self):
-        pw = cfg.derive_ap_password(b"\xa1\xb2\xc3\xd4\xe5\xf6")
-        self.assertGreaterEqual(len(pw), 8)
-        self.assertIn("e5f6", pw.lower())
-
-    def test_is_different_per_device(self):
-        a = cfg.derive_ap_password(b"\xa1\xb2\xc3\xd4\xe5\xf6")
-        b = cfg.derive_ap_password(b"\xa1\xb2\xc3\xd4\xe5\xf8")
-        self.assertNotEqual(a, b)
 
     def test_cannot_be_set_via_operational_configuration(self):
-        pw = cfg.derive_ap_password(b"\xa1\xb2\xc3\xd4\xe5\xf6")
+        pw = "gnss-synthetic-password"
         values, error = cfg.validate_settings({"ap_pass": pw})
         self.assertIsNone(error)
         self.assertNotIn("ap_pass", values)
@@ -212,7 +197,7 @@ class TestApPassword(unittest.TestCase):
 class TestAtomicSave(unittest.TestCase):
     def setUp(self):
         self.saved = dict(cfg.CONFIG)
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-atomic-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-atomic-")
         self.cwd = os.getcwd()
         os.chdir(self.tmp)
 
@@ -231,17 +216,17 @@ class TestAtomicSave(unittest.TestCase):
         cfg.CONFIG["wifi_ssid"] = "Old"
         self.assertTrue(cfg.save_config())
 
-        echtes_dump = cfg.ujson.dump
+        echtes_dump = cfg_store.ujson.dump
 
         def dump_bricht_ab(obj, fh):
             fh.write('{"wifi_ssid": "hal')
             raise OSError(28, "No space left on device")
 
-        cfg.ujson.dump = dump_bricht_ab
+        cfg_store.ujson.dump = dump_bricht_ab
         try:
             self.assertFalse(cfg.save_config({"wifi_ssid": "New"}))
         finally:
-            cfg.ujson.dump = echtes_dump
+            cfg_store.ujson.dump = echtes_dump
 
         with open("config.json") as fh:
             saved = json.load(fh)          # Must be gullible JSON
@@ -298,6 +283,3 @@ class TestApSsidIdentity(unittest.TestCase):
         values, error = cfg.validate_settings({"ap_ssid": "a\r\nb"})
         self.assertEqual(values, {})
         self.assertIsNone(error)
-
-    def test_is_not_in_the_form(self):
-        self.assertNotIn('name="ap_ssid"', web.render_setup())

@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.field-setup-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-16);max-width:760px;margin-inline:auto;min-width:0}
+.field-setup-intro{grid-column:1/-1;margin:0}
+.setup-column{display:flex;flex-direction:column;gap:var(--space-16);min-width:0}
+.setup-column>:last-child{flex:1}
+.setup-card{display:grid;gap:var(--space-12);min-width:0;align-content:start}
+.setup-card .kit-section-label{margin:0}
+.setup-card .measurement-choice{gap:var(--space-8)}
+.setup-card .measurement-choice>button{display:flex;justify-content:flex-start;gap:var(--space-8);padding:var(--space-8);font-size:var(--text-size-16);width:100%;min-height:48px;flex:initial;text-align:start;hyphens:auto}
+.setup-card .measurement-choice>button>span:nth-child(2){flex:1}
+.setup-card .kit-field{min-width:0}
+.setup-card .kit-input{width:100%;min-height:48px;min-width:0}
+.setup-card .kit-input[aria-invalid="true"]{border:2px solid var(--critical-strong)}
+.setup-field-error{color:var(--critical-strong);margin:0;font-weight:600}
+.setup-card .muted{margin:0;overflow-wrap:anywhere}
+.setup-rules{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-8) var(--space-16);margin:0}
+.setup-rules dt{min-width:0;overflow-wrap:anywhere}
+.setup-rules dd{margin:0;text-align:end;font-weight:600}
+@media(min-width:900px){.field-setup-layout{grid-template-columns:repeat(2,minmax(0,1fr));max-width:none}.setup-rules{grid-template-columns:repeat(2,minmax(0,1fr) auto)}}
+.setup-card .inline-actions{margin:0;gap:var(--space-12)}
+.setup-card .kit-input:focus-visible,.setup-card a:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.setup-card .measurement-choice>button>.kit-mark{flex:0 0 24px}
+.setup-card .measurement-choice>[aria-checked="false"]>.kit-mark{display:none}
+.setup-status{display:flex;align-items:center;gap:var(--space-8);margin:0}
+.setup-field{position:relative}
+.setup-field .kit-field>span{min-height:var(--tap);padding-inline-end:52px}
+.setup-help>summary{position:absolute;inset-block-start:0;inset-inline-end:0;display:grid;place-items:center;width:var(--tap);height:var(--tap);color:var(--action);font-weight:600;cursor:pointer;list-style:none}
+.setup-help>summary::-webkit-details-marker{display:none}
+[data-slot="correction"] .kit-row-status{font-size:var(--text-size-14)}

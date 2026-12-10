@@ -38,6 +38,9 @@ class LinkState:
         self._receiver_link_reported = None
         self._receiver_silent_stamp = None
         self._uart_data_since_silent = False
+        # Reported silences since boot: the route startup guard tells a receiver
+        # reset from an event-loop stall by a change of this count (#129).
+        self.receiver_silences = 0
         self.wifi_connected_event = asyncio.Event()
 
     def set_access_state(self, state):
@@ -45,7 +48,7 @@ class LinkState:
         allowed = ("CONNECTING", "ONLINE", "SETUP", "RECOVERY",
                    "APPLYING", "ERROR")
         if state not in allowed:
-            raise ValueError("Unbekannter Access-State: %s" % state)
+            raise ValueError("Unknown access state: %s" % state)
         previous = self.stats.get("access_state")
         self.stats["access_state"] = state
         recorder = _instances.get("field_diagnostics")
@@ -57,7 +60,7 @@ class LinkState:
     def set_ntrip_state(self, state):
         """Explicit NTRIP status instead of derivation from error messages."""
         if state not in NTRIP_STATES:
-            raise ValueError("Unbekannter NTRIP-State: %s" % state)
+            raise ValueError("Unknown NTRIP state: %s" % state)
         previous = self.stats.get("ntrip_state")
         self.stats["ntrip_state"] = state
         recorder = _instances.get("field_diagnostics")
@@ -131,6 +134,7 @@ class LinkState:
             stamp = self._uart_data_ticks_ms
             self._receiver_silent_stamp = self._receiver_watch_ms if stamp is None else stamp
             self._uart_data_since_silent = False
+            self.receiver_silences += 1
             log("WARN", "GNSS", "Receiver UART silent for %d s; check the receiver cable and power."
                 % (silence // 1000))
         elif previous is None:

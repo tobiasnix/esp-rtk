@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """GeoJSON export from persisted point sequences, with bounded iterator work."""
+
+from fakes import FIX
 import asyncio
 import copy
 import datetime
@@ -9,21 +11,14 @@ import tempfile
 import unittest
 from unittest import mock
 
-import support  # noqa: F401; MicroPython modules on the host.
+import support  # noqa: F401 - MicroPython modules on the host.
 import cfg
 from pointstore import FlashPointStore, FlashSequence
 import tracking
 import tracking_reference
-from test_frame_assignment import legacy_backup
+from frame_assignment_fixtures import legacy_backup
 
 
-FIX = {"lat": 50.0, "lon": 8.0, "alt": 123.4, "qual": 4,
-       "lat_e8": 5000000000, "lon_e8": 800000000, "alt_mm": 123400,
-       "geoid_sep_mm": 45600,
-       "fix_status_text": "RTK_FIXED", "sats": 24, "hdop": 0.6,
-       "correction_age_sec": 0.5, "station_id": "0054",
-       "receiver_accuracy": {"source": "NMEA_GST", "semi_major_sigma_m": 0.02,
-                             "altitude_sigma_m": 0.04}}
 
 
 class TestTrackingGeoJSONStream(unittest.TestCase):

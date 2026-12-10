@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Transactional configuration persistence and schema migration."""
+"""Transactional configuration persistence and crash recovery."""
 import os
 import ujson
+from fsutil import _ENOENT, replace_json, recover_json
 
 
 def coerce(defaults, key, value):
@@ -29,84 +30,33 @@ def _valid_json(path):
         with open(path, "r") as fh:
             value = ujson.load(fh)
         return isinstance(value, dict)
-    except (OSError, ValueError, TypeError):
+    except OSError as error:
+        if not error.args or error.args[0] != _ENOENT:
+            raise
+        return False
+    except (ValueError, TypeError):
         return False
 
 
 def recover_atomic(target):
     """Recover a JSON file whose atomic replacement lost power mid-rename."""
-    temporary, previous = target + ".tmp", target + ".previous"
-    if _valid_json(target):
-        for stale in (temporary, previous):
-            try: os.remove(stale)
-            except OSError: pass
-        return True
-    for candidate in (temporary, previous):
-        if not _valid_json(candidate):
-            continue
-        try: os.remove(target)
-        except OSError: pass
-        os.rename(candidate, target)
-        for stale in (temporary, previous):
-            if stale != candidate:
-                try: os.remove(stale)
-                except OSError: pass
-        return True
-    return False
-
-
-def _exists(path):
-    try: os.stat(path); return True
-    except OSError: return False
+    return recover_json(target, _valid_json, fs=os)
 
 
 def atomic_dump(target, data, log):
-    tmp = target + ".tmp"
-    previous = target + ".previous"
-    unreadable = target + ".unreadable"
-    moved_current = moved_unreadable = False
-    try:
-        with open(tmp, "w") as fh:
+    def write(path):
+        with open(path, "w") as fh:
             ujson.dump(data, fh)
-            # flush is what made a write survive a power cut on this port (device validation V15.10.0, 4.2); os.sync() added nothing measurable.
+            # Explicit flush is the established configuration durability step.
             fh.flush()
-        if not _valid_json(tmp):
-            raise ValueError("temporary JSON verification failed")
-        try: os.remove(previous)
-        except OSError: pass
-        if _valid_json(target):
-            os.rename(target, previous)
-            moved_current = True
-        elif _exists(target):
-            # Never delete what could not be read: <target>.unreadable keeps the
-            # original for a manual rescue (an older copy is replaced). If that
-            # rename fails, the write fails and the file stays.
-            try: os.remove(unreadable)
-            except OSError: pass
-            os.rename(target, unreadable)
-            moved_unreadable = True
-        try:
-            os.rename(tmp, target)
-        except Exception:
-            if moved_current:
-                try: os.rename(previous, target)
-                except OSError: pass
-            elif moved_unreadable:
-                try: os.rename(unreadable, target)
-                except OSError: pass
-            raise
-        try: os.remove(previous)
-        except OSError: pass
+    try:
+        replace_json(target, write, _valid_json,
+                     unreadable=target + ".unreadable", fs=os)
         return True
     except Exception as exc:
         log("ERROR", "SYS", "Saving %s failed: %s" % (target, exc))
-        # A failed write never leaves a recoverable candidate: recovery would
-        # otherwise activate a change the caller reported as failed. If an
-        # unreadable target could not be put back, its original stays in
-        # <target>.unreadable and the next boot runs on the defaults, as it
-        # already did with the unreadable file.
-        try: os.remove(tmp)
-        except OSError: pass
+        # The helper removes definite failed proposals, but retains every
+        # surviving copy when publication cannot be settled safely.
         return False
 
 
@@ -114,8 +64,8 @@ def load(config, defaults, excluded, save, log, validated=None, warnings=None, p
     """validated maps a key to a validator(values) -> (clean, error) that replaces
     coerce: a stored value it rejects is dropped, never turned into a silent
     substitute. The reason goes to the log and into the warnings list.
-    pair_check(config, warnings) checks rules across keys after the migration and
-    before any save, so a migration save never writes an invalid combination.
+    pair_check(config, warnings) checks rules across the loaded keys.
+    Loading does not rewrite the saved configuration.
 
     Never raises: the cfg import must not fail on config.json. A failed recovery
     (for example EIO on a rename) reads a readable candidate in place; a file
@@ -163,17 +113,6 @@ def load(config, defaults, excluded, save, log, validated=None, warnings=None, p
                     config[key] = clean[key]
                 continue
             config[key] = coerce(defaults, key, loaded[key])
-        try: schema = int(loaded.get("config_schema_version", 1) or 1)
-        except (ValueError, TypeError, OverflowError): schema = 1
-        migrated = False
-        if schema < 2 and int(config.get("nmea_tcp_port", 0)) == 2947:
-            config.update(nmea_tcp_port=10110, nmea_tcp_legacy_port=2947,
-                          nmea_tcp_legacy_enabled=True); migrated = True
-        if schema < 3:
-            legacy = "ap_kanalwechsel_intervall_sec"
-            if legacy in loaded:
-                config["ap_channel_switch_interval_sec"] = coerce(defaults, "ap_channel_switch_interval_sec", loaded[legacy])
-            config["config_schema_version"] = 3; migrated = True
         if pair_check:
             try: pair_check(config, warnings)
             except Exception as exc:
@@ -182,7 +121,6 @@ def load(config, defaults, excluded, save, log, validated=None, warnings=None, p
             log("ERROR", "SYS", "Configuration read from %s in place; automatic saves wait "
                                 "for a deliberate configuration write." % candidate)
             return None
-        if migrated: save()
         log("INFO", "SYS", "Configuration loaded from %s." % path)
         return True
     except Exception as exc:
@@ -319,13 +257,15 @@ def finish(pending, last_good, log):
 
 
 def complete_rollback(config, defaults, excluded, keys, last_good, pending, atomic, log,
-                      full=False):
+                      full=False, overrides=None, on_restored=None):
     """Restore the change set from last-good into config.json; idempotent.
 
     Without a pending file there is nothing left to do. The protection files are
     removed only after the restored values were written and read back. full
     restores the whole last-good configuration (confirmed and complete), for a
-    config.json that could not be read, so RAM holds only defaults.
+    config.json that could not be read, so RAM holds only defaults. overrides
+    protects an independent caster rejection during full recovery; on_restored
+    reconciles its authority after readback/RAM update, before staging cleanup.
     """
     if not recover_staging(pending, last_good):
         return False
@@ -341,6 +281,8 @@ def complete_rollback(config, defaults, excluded, keys, last_good, pending, atom
     else:
         restore = changed_keys(keys, excluded, _read_dict(pending), previous)
         values = {key: previous[key] for key in restore}
+    if full and overrides:
+        values.update(overrides)
     if not atomic(config["config_file"], persisted(config, defaults, excluded, values)):
         return False
     written = _read_dict(config["config_file"])
@@ -349,18 +291,7 @@ def complete_rollback(config, defaults, excluded, keys, last_good, pending, atom
         return False
     for key, value in values.items():
         config[key] = coerce(defaults, key, value)
+    if on_restored:
+        on_restored()
     log("WARN", "SYS", "New network configuration rejected; previous configuration restored.")
     return finish(pending, last_good, log)
-
-
-def migrate_runtime_history(marker, paths, logger):
-    try: os.stat(marker); return False
-    except OSError: pass
-    for path in paths:
-        try: os.remove(path)
-        except OSError: pass
-    logger.clear_rtc(); logger.start_new()
-    try:
-        with open(marker, "w") as fh: fh.write("V11\n")
-    except OSError: return False
-    return True

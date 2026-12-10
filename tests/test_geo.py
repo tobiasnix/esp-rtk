@@ -7,12 +7,31 @@ import math
 import os
 import random
 import struct
+import subprocess
+import sys
 import textwrap
 import unittest
 from unittest import mock
 
 from support import cfg  # noqa: F401  (installs the MicroPython stubs)
 import geo
+
+
+class TestParserHostCompatibility(unittest.TestCase):
+    def test_parsers_work_without_the_micropython_module(self):
+        # A fresh host process exercises the fallback, independently of support's
+        # MicroPython fakes and of the modules imported by the rest of the suite.
+        source = """
+import sys
+sys.path.insert(0, %r)
+sys.modules['micropython'] = None
+import geo
+assert geo.parse_nmea_coord_e8('4807.407360', 'N') == 4812345600
+assert geo.parse_decimal_fixed('-1.2345', 3) == -1235
+assert geo.parse_nmea_coord_e8('4807.\\u0660\\u0663', 'N') is None
+""" % os.path.dirname(geo.__file__)
+        subprocess.run([sys.executable, "-I", "-B", "-c", source], check=True,
+                       capture_output=True, text=True)
 
 
 def float_arithmetic(function):

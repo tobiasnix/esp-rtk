@@ -31,3 +31,29 @@ License text:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 > FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 > IN THE SOFTWARE.
+
+## `fonts/` — RTK Sans and RTK Mono
+
+RTK Sans Regular/SemiBold are OFL 1.1 derivatives of Fira Sans release 4.3,
+internal version 4.301, from bBoxType/FiraSans commit
+`f54eeb3124c63fe9b5bcd36d09d1cd46788cd15e`. RTK Mono SemiBold is an OFL 1.1
+derivative of Fira Code release 6.2, internal version 6.002, from tonsky/FiraCode
+commit `eee6db993696aba61ff4eef03698e2987d79910c`.
+
+The derivatives retain the original copyright, designer and license records.
+Fira Sans reserves the name **Fira** in its internal copyright notice; the new
+primary family, style, full, unique and PostScript names use **RTK Sans** and
+**RTK Mono**. The filenames identify their upstream sources, and imply no
+upstream endorsement. Modifications are fixed Unicode subsets, removal of
+hinting and unused layout features, the primary name changes, and WOFF2 encoding.
+Sans retains kerning, text ligatures, marks and tabular digits. Mono removes
+programming ligatures and retains marks and tabular digits.
+
+Original, unmodified license notices are [Sans OFL](fonts/OFL-Sans.txt) and
+[Code OFL](fonts/OFL-Code.txt). Their differing upstream source and font copyright
+records are retained, including the Fira reserved-name notice in the Sans font.
+The [source manifest](fonts/source-manifest.json) records pinned URLs, versions,
+all source, release archive, license and output SHA256 hashes, exact codepoints
+and layout features. [Font build instructions](docs/fonts.md) describe the
+explicit offline build and its pinned host dependencies. Font software and
+notices are distributed under OFL 1.1, independently of the application license.

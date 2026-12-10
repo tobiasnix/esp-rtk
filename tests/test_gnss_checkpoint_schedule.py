@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Explore measured checkpoint service budgets without claiming device timing."""
+from support import RingUART
 import asyncio
 import math
 import unittest
@@ -48,27 +49,9 @@ class TestGnssCheckpointSchedule(unittest.IsolatedAsyncioTestCase):
         scan_progress, scan_elapsed, scan_turns = 0, 0, 0
         work_elapsed, waiting_elapsed = 0, 0
 
-        class UART:
+        class UART(RingUART):
             def __init__(self):
-                self.buf = bytearray(wire[:3000])
-                self.source_offset, self.dropped, self.highwater = 3000, 0, 3000
-
-            def advance(self, milliseconds):
-                now[0] += milliseconds
-                end = min(len(wire), 3000 + now[0] * 1820 // 1000)
-                arrived = wire[self.source_offset:end]
-                room = max(0, 16384 - len(self.buf))
-                self.buf.extend(arrived[:room])
-                self.dropped += max(0, len(arrived) - room)
-                self.source_offset = end
-                self.highwater = max(self.highwater, len(self.buf))
-
-            def any(self): return len(self.buf)
-
-            def read(self):
-                result = bytes(self.buf)
-                self.buf.clear()
-                return result
+                super().__init__(wire, now)
 
         class Queue:
             def put_nowait(self, value): received.append(value); return True

@@ -12,8 +12,9 @@ import subprocess
 import unittest
 
 from support import cfg, state, web
-import test_ui
-from test_config_identity import APPLY_ID, _IdentityCase
+import ui_fixtures as test_ui
+from config_identity_fixtures import APPLY_ID, _IdentityCase
+from navigation_fixtures import run_app_node
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NODE = test_ui.NODE
@@ -26,7 +27,7 @@ RESTART_EXPORTS = EXPORTS + (
     "restoreScope, CONFIG_FAILURE_CAUSES, failureCause, restartStepLabel, ntripStep, restartSteps, stepsSettled, "
     "bootChanged, judgeConfigResult, restoredNote, reportedSettingsNote, configFileNote, wifiConnectionNote, "
     "stepNotes, restartWarningText, restartOutcome, restartOutcomeView, readRestartMarker, writeRestartMarker, "
-    "clearRestartMarker")
+    "clearRestartMarker, configResultTime, ntripDockView, restartPanelRows")
 
 STAGING = {"revision": "a1b2c3d4-0", "keys": [], "restart_required": False}
 FACTORY = {"wifi_ssid": "", "wifi_pass_set": False, "wifi_networks": [], "ntrip_enabled": True,
@@ -91,6 +92,29 @@ def run_guided(script, exports=EXPORTS, language=None, data=None):
 
 
 class TestConfigFormLogic(unittest.TestCase):
+    def test_storage_refusal_keeps_staged_values_and_offers_apply_again(self):
+        out = run_app_node(("function configApplyRefused(",), r"""
+const form = {}, attempt = {revision: "fixture"};
+configApplyRefused(form, {state: "not_sent", reason: "Storage work is running."}, attempt);
+out.notice = notice;
+out.actions = buttons.map(button => [button.label, button.kind]);
+out.beforeRetry = retried.length;
+buttons[0].activate();
+out.retry = retried.length === 1 && retried[0] === attempt;
+""", stubs=r"""
+const tr = (key, fallback) => fallback ?? key;
+const configLaterText = () => "Changes are still waiting.";
+const notice = [], buttons = [], retried = [];
+const configNotice = (_form, kind, text) => notice.push([kind, text]);
+const configFollowup = (_form, actions) => buttons.push(...actions);
+const iconButton = (label, activate, kind) => ({label, activate, kind});
+const retryApply = attempt => retried.push(attempt);
+""")
+        self.assertEqual(out["notice"], [["warn", "Storage work is running. Changes are still waiting."]])
+        self.assertEqual(out["actions"], [["ui.guided_action_retry", "primary"]])
+        self.assertEqual(out["beforeRetry"], 0)
+        self.assertTrue(out["retry"])
+
     def test_form_policy_mirrors_the_firmware_policy(self):
         out = run_guided("out = {policy: g.CONFIG_FORM_POLICY, secret: g.CONFIG_SECRET_FIELDS,"
                          " marker: g.RESTART_MARKER_FIELDS, ports: g.CONFIG_PORT_FIELDS,"
@@ -103,6 +127,13 @@ class TestConfigFormLogic(unittest.TestCase):
         form = text[begin:text.index("\n}\n", begin) + 3]
         names = set(re.findall(r'\bfield\("(\w+)"', form))
         names |= set(re.findall(r'(?:textarea|select)",\{name:"(\w+)"', form))
+        # The Kit form generates both endpoint groups from the same key list (caster(prefix), #119).
+        prefixes = re.search(r'caster\("ntrip_"\).*caster\("ntrip_fallback_"\)', form, re.S)
+        caster_keys = re.search(r'\["host","port","mount","user","pass"\]\.map', form)
+        self.assertIsNotNone(prefixes)
+        self.assertIsNotNone(caster_keys)
+        names |= {prefix + key for prefix in ("ntrip_", "ntrip_fallback_")
+                  for key in ("host", "port", "mount", "user", "pass")}
         self.assertEqual(set(policy), names)
         self.assertTrue(set(out["secret"]) <= set(cfg.SECRET_KEYS))
         self.assertTrue(set(out["ports"]) <= set(policy))
@@ -312,7 +343,7 @@ const shape = error => ({name: error.name, status: error.status, code: error.cod
         self.assertEqual(json.loads(run.stdout), [
             {"name": "ForbiddenError", "status": 403, "code": "<undefined>"},
             {"name": "Error", "status": 400, "code": "invalid_configuration"}])
-        self.assertIn("status is part of the error contract shared with #21c", APP_JS)
+        self.assertIn("error.status=response.status;error.code=payload&&typeof payload.error", APP_JS)
 
 
 def node_json(expression):
@@ -357,11 +388,25 @@ class TestRestartLogic(unittest.TestCase):
         self.assertIn(match.group(1), self.dictionaries["en"])
         return self.dictionaries["en"][match.group(1)]
 
+    def test_config_result_time_needs_the_same_boot_and_two_finite_numbers(self):
+        out = self.run_restart(r"""
+          const time = (result, live, at) => { const value = g.configResultTime(result, live, at); return value instanceof Date ? value.getTime() : value; };
+          const R = (over = {}) => Object.assign({boot_id: "aaaa0001", uptime_sec: 380}, over), L = (over = {}) => ({system: Object.assign({boot_id: "aaaa0001", uptime_sec: 500}, over)});
+          const bad = [null, undefined, "380", NaN, Infinity];
+          out = {same: time(R(), L(), 1000000), other: time(R(), L({boot_id: "bbbb0002"}), 1000000), unknown: time(R({boot_id: null}), L(), 1000000),
+                 result: bad.map(value => time(R({uptime_sec: value}), L(), 1000000)), live: bad.map(value => time(R(), L({uptime_sec: value}), 1000000)),
+                 younger: time(R({uptime_sec: 501}), L(), 1000000), noLive: time(R(), null, 1000000), at: [0, NaN, undefined].map(at => time(R(), L(), at))};""")
+        self.assertEqual(out["same"], 880000)
+        self.assertEqual([out["other"], out["unknown"], out["younger"], out["noLive"]], [None] * 4)
+        self.assertEqual(out["result"], [None] * 5)
+        self.assertEqual(out["live"], [None] * 5)
+        self.assertEqual(out["at"], [None] * 3)
+
     def test_constants_of_the_restart_watch(self):
         out = self.run_restart("out = {route: g.CONFIG_ROUTE, field: g.FIELD_SETUP_ROUTE, key: g.RESTART_MARKER_KEY,"
                                " timing: g.RESTART_TIMING};")
         self.assertEqual((out["route"], out["field"], out["key"]),
-                         ("device/connections/internet", "measure/setup", "rtk-restart-watch"))
+                         ("device/connections/edit", "measure/setup", "rtk-restart-watch"))
         self.assertEqual(out["timing"], {
             "probeMs": 2000, "probeTimeoutMs": 3000, "requestTimeoutMs": 3000, "backNoticeMs": 1500,
             "backDeadlineMs": 90000, "notRestartedMs": 20000, "resultDeadlineMs": 90000,
@@ -383,13 +428,14 @@ class TestRestartLogic(unittest.TestCase):
         out = self.run_restart("out = {causes: g.CONFIG_FAILURE_CAUSES, unknown: g.failureCause('x_y'),"
                                " known: g.failureCause('setup_mode'), none: g.failureCause(null)};")
         self.assertEqual(set(out["causes"]), codes)
-        for code, (key, english) in out["causes"].items():
+        for code, key in out["causes"].items():
+            self.assertIsInstance(key, str, code)
             self.assertTrue(key.startswith("ui.guided_cause_"), key)
-            self.assertEqual(self.dictionaries["en"][key], english, key)
-            self.assertIn(key, self.dictionaries["de"])
-            self.assertNotEqual(self.dictionaries["de"][key], english, key)
+            for language in ("en", "de"):
+                self.assertTrue(self.dictionaries[language].get(key, "").strip(), (language, key))
+            self.assertNotEqual(self.dictionaries["de"][key], self.dictionaries["en"][key], key)
         self.assertEqual(out["unknown"], "<ui.guided_cause_unknown>|code=x_y")
-        self.assertEqual(out["known"], "<%s>" % out["causes"]["setup_mode"][0])
+        self.assertEqual(out["known"], "<%s>" % out["causes"]["setup_mode"])
         self.assertEqual(self.dictionaries["en"]["ui.guided_cause_unknown"], "unknown cause ({code})")
         self.assertTrue(out["none"].startswith("<ui.guided_cause_unknown>|code="))
 
@@ -402,6 +448,12 @@ class TestRestartLogic(unittest.TestCase):
         self.assertEqual(english["unknown"], "unknown cause (x_y)")
         self.assertEqual(german["known"], self.dictionaries["de"]["ui.guided_cause_authentication_failed"])
         self.assertEqual(english["known"], self.dictionaries["en"]["ui.guided_cause_authentication_failed"])
+        script = "out = Object.fromEntries(Object.keys(g.CONFIG_FAILURE_CAUSES).map(c => [c, g.failureCause(c)]));"
+        for language in ("de", "en"):
+            texts = run_guided(script, RESTART_EXPORTS, language=language)
+            self.assertEqual(len(texts), 8)
+            for code, shown in texts.items():
+                self.assertEqual(shown, self.dictionaries[language]["ui.guided_cause_" + code], (language, code))
 
     def test_steps_map_live_states(self):
         out = self.run_restart(r"""
@@ -840,7 +892,7 @@ class TestRestartLogic(unittest.TestCase):
                          "this request caused it.")
         self.assertEqual(out["restartObserved"]["notes"], out["done"]["notes"])
         self.assertEqual(self.english(out["open"]["text"]),
-                         "No final result yet. The steps above show the current state; reload this page later.")
+                         "No final result yet. Reload this page later to check the device.")
         for name in ("done", "restartObserved", "open"):
             self.assertEqual(actions(name), ["close"], name)
         self.assertEqual(out["historicBoot"]["text"],
@@ -869,8 +921,11 @@ class TestRestartLogic(unittest.TestCase):
             self.assertEqual(sorted(re.findall(r"\{\w+\}", german)), sorted(re.findall(r"\{\w+\}", template)), template)
         pairs = re.findall(r'\btr\("(ui\.guided_\w+)","((?:[^"\\]|\\.)*)"', source)
         causes = self.run_restart("out = g.CONFIG_FAILURE_CAUSES;")
-        pairs += [tuple(entry) for entry in causes.values()]
         self.assertGreaterEqual(len(pairs), 50)
+        for code, key in causes.items():
+            self.assertIsInstance(key, str, code)
+            for language in ("en", "de"):
+                self.assertTrue(self.dictionaries[language].get(key, "").strip(), (language, key))
         keys = [key for key in self.dictionaries["en"] if key.startswith("ui.guided_")]
         for key, english in pairs:
             self.assertEqual(self.dictionaries["en"].get(key), english.replace('\\"', '"'), key)
@@ -922,6 +977,61 @@ class TestRestartLogic(unittest.TestCase):
         self.assertEqual((out["v2"], out["v2gone"], out["junk"], out["junkGone"], out["empty"]), (None, [], None, [], None))
         self.assertEqual((out["brokenRead"], out["brokenWrite"], out["nullRead"], out["nullWrite"]), (None, False, None, False))
 
+
+# #119 V2: rows as state letters (P pending, A active, D done, F fail); defaults are a page at rest without a trial.
+DOCK = r"""
+const STATES = {P: "pending", A: "active", D: "done", F: "fail"};
+const view = (letters, over = {}) => g.ntripDockView(Object.assign({rows: [...letters].map(letter => ({state: STATES[letter]})),
+  trial: null, begun: false, closed: false, busy: false, retryHidden: true}, over));
+const trial = (state, extra = {}) => Object.assign({state}, extra);
+"""
+
+
+class TestNtripDockView(unittest.TestCase):
+    """#119 V2 Task 2.1: what the action bar shows for the caster steps; it reads rows and the live trial only."""
+
+    def dock(self, script):
+        return run_guided(DOCK + script, RESTART_EXPORTS)
+
+    def test_dock_view_shows_the_list_only_from_the_save_or_a_running_trial(self):
+        out = self.dock(r"""out = [view("PPPP").shown, view("APPP", {begun: true}).shown,
+          view("PPPP", {trial: trial("running", {remaining_sec: 30})}).shown, view("PPPP", {trial: trial("confirmed")}).shown];""")
+        self.assertEqual(out, [False, True, True, False])
+
+    def test_dock_view_keeps_an_observed_revert_until_closed(self):
+        out = self.dock(r"""const reverted = trial("reverted", {previous_label: "SYNTH"});
+          out = {open: view("DDDF", {trial: reverted}), closed: view("DDDF", {trial: reverted, closed: true})};""")
+        self.assertEqual((out["open"]["shown"], out["open"]["close"], out["open"]["edit"]), (True, True, False))
+        self.assertIs(out["closed"]["shown"], False)
+
+    def test_dock_view_names_the_fall_back_target_only_while_the_trial_runs(self):
+        out = self.dock(r"""out = [trial("running", {previous_label: "SYNTH"}), trial("running"), trial("confirmed", {previous_label: "SYNTH"}),
+          trial("reverted", {previous_label: "SYNTH"}), null].map(value => view("DDAA", {begun: true, trial: value}).endpoint);""")
+        self.assertEqual(out, ["SYNTH", "—", None, None, None])
+
+    def test_dock_view_covers_the_buttons_only_while_a_step_runs_and_the_form_is_locked(self):
+        out = self.dock(r"""out = [view("DDAA", {begun: true, busy: true}).covered, view("DDAA", {begun: true, busy: false}).covered,
+          view("DDDD", {begun: true, busy: true}).covered, view("DDAA", {busy: true})];""")
+        self.assertEqual(out[:3], [True, False, False])
+        self.assertEqual((out[3]["shown"], out[3]["covered"]), (False, False))
+
+    def test_dock_view_offers_edit_only_after_an_own_failure_and_close_only_at_rest(self):
+        out = self.dock(r"""const pick = value => [value.edit, value.close];
+          out = [pick(view("FPPP", {begun: true})), pick(view("FPPP", {begun: true, busy: true})), pick(view("DDDF", {begun: true})),
+            pick(view("DDAA", {begun: true, retryHidden: true})), pick(view("DDAA", {begun: true, retryHidden: false})),
+            pick(view("DDDD", {begun: true}))];""")
+        self.assertEqual(out, [[True, True], [False, False], [True, True], [False, False], [False, True], [False, True]])
+
+    def test_dock_view_shows_the_list_while_a_check_is_offered(self):
+        out = self.dock(r"""out = [null, trial("confirmed")].map(value => {const item = view("DDAA", {trial: value, retryHidden: false, busy: true});
+          return [item.shown, item.close];});""")
+        self.assertEqual(out, [[True, False], [True, False]])
+
+    def test_dock_view_tolerates_missing_live_data(self):
+        out = self.dock(r"""out = [null, undefined].flatMap(value => [false, true].map(begun => g.ntripDockView({rows: [], trial: value, begun,
+          closed: false, busy: false, retryHidden: true})));""")
+        self.assertEqual([item["shown"] for item in out], [False, True, False, True])
+        self.assertEqual([item["endpoint"] for item in out], [None] * 4)
 
 
 # A fake clock for watchRestart: sleep and answer latency advance it; a source is a list (its last item repeats)
@@ -1135,6 +1245,32 @@ class TestRestartWatch(unittest.TestCase):
             self.assertNotEqual(text, "<ui.guided_outcome_done>")
         self.assertEqual(out["views"][-1][2], "<ui.guided_outcome_done>")
 
+    def test_reachable_probe_does_not_establish_auth_boot_or_success(self):
+        out = self.run_watch(r"""
+          const run = await runWatch(MARK(), {probe: ["reachable"]});
+          out = {outcome: run.outcome, calls: run.calls,
+            current: run.renders.filter(r => r.phase === "restarting").slice(1)};""")
+        self.assertEqual(out["outcome"], {"state": "timeout"})
+        for forbidden in ("live", "result", "reload"):
+            self.assertNotIn(forbidden, out["calls"])
+        self.assertTrue(out["current"])
+        for view in out["current"]:
+            self.assertIsNone(view["outcome"])
+            self.assertIsNone(view["live"])
+            self.assertEqual(view["steps"][0]["state"], "ok")
+            self.assertTrue(all(row["state"] == "wait" for row in view["steps"][1:]))
+
+    def test_failed_settling_read_replaces_previous_observations(self):
+        out = self.run_watch(r"""
+          const run = await runWatch(MARK({phase:"settling", result:{state:"connected",ssid:"N"}}),
+            {live:[LIVE({boot:"bbbb0002",storage:"loading"}), new Error("lost")]});
+          const after = run.renders.filter(r => r.phase === "settling");
+          out={outcome:run.outcome, good:after.find(r=>r.live), lost:after.filter(r=>!r.live).slice(-1)[0]};""")
+        self.assertEqual(out["outcome"], {"state": "connected", "ssid": "N"})
+        self.assertEqual(out["good"]["steps"][0]["state"], "ok")
+        self.assertTrue(all(row["state"] == "wait" for row in out["lost"]["steps"]))
+        self.assertEqual(out["lost"]["outcome"], out["outcome"])
+
     def test_watch_stops_when_its_token_is_stale(self):
         out = self.run_watch(r"""
           let release;
@@ -1153,6 +1289,64 @@ class TestRestartWatch(unittest.TestCase):
             self.assertNotIn(name, after)
 
 
+class TestRestartPanelRows(unittest.TestCase):
+    """#119 V3 Task 3.1: the restart list ends with the sign-in until the session is back; steps from the real restartSteps."""
+
+    def run_rows(self, script):
+        return TestRestartWatch.run_watch(self, script)
+
+    def test_restart_rows_end_with_the_sign_in_before_the_session_is_back(self):
+        out = self.run_rows(r"""
+          out = {};
+          for (const phase of ["requested", "restarting", "resuming", "back"]) {
+            const view = g.restartPanelRows(g.restartSteps(null, phase === "back"), phase, false);
+            out[phase] = {before: view.before, steps: view.rows.map(row => row.step), detail: view.rows[1].detail, state: view.rows[1].state};
+          }""")
+        for phase in ("requested", "restarting", "resuming", "back"):
+            self.assertEqual(out[phase]["steps"], ["http", "signin"], phase)
+            self.assertIs(out[phase]["before"], True, phase)
+            self.assertEqual(out[phase]["state"], "wait", phase)
+            key = "restart.signin_detail" if phase == "back" else "restart.signin_ahead"
+            self.assertEqual(out[phase]["detail"], "<%s>" % key, phase)
+
+    def test_sign_in_row_is_active_only_when_the_device_reported_the_lost_session(self):
+        out = self.run_rows(r"""
+          const active = view => view.active ? view.active.step : null;
+          const quiet = g.restartPanelRows(g.restartSteps(null, false), "restarting", false);
+          const answering = g.restartPanelRows(g.restartSteps(null, true), "restarting", false);
+          const back = g.restartPanelRows(g.restartSteps(null, true), "back", false);
+          out = {quiet: active(quiet), answering: active(answering), answeringRows: answering.rows.map(row => [row.step, row.state]),
+                 back: active(back)};""")
+        self.assertEqual(out["quiet"], "http")
+        self.assertIsNone(out["answering"], "the device answers, the session still holds: nothing runs")
+        self.assertEqual(out["answeringRows"], [["http", "ok"], ["signin", "wait"]])
+        self.assertEqual(out["back"], "signin")
+
+    def test_rows_return_to_the_sign_in_when_the_boot_did_not_change(self):
+        out = self.run_rows(r"""
+          const run = await runWatch(MARK({phase: "back"}), {live: [LIVE()], probe: ["unreachable"]});
+          const shown = run.renders.map(render => [render.phase, g.restartPanelRows(render.steps, render.phase, Boolean(render.outcome)).rows.map(row => row.step)]);
+          out = {first: shown[0], again: shown.find(([phase]) => phase === "restarting")};""")
+        self.assertEqual(out["first"], ["verifying", ["http", "wifi", "ntrip", "storage"]])
+        self.assertEqual(out["again"], ["restarting", ["http", "signin"]], "W7a: a sign-in lies ahead again")
+
+    def test_rows_after_the_sign_in_are_the_four_device_steps(self):
+        out = self.run_rows(r"""
+          const steps = g.restartSteps(LIVE(), true);
+          out = {};
+          for (const phase of ["verifying", "settling", "final"]) {
+            const view = g.restartPanelRows(steps, phase, false);
+            out[phase] = {before: view.before, same: JSON.stringify(view.rows) === JSON.stringify(steps), copy: view.rows !== steps};
+          }
+          const resumed = g.restartPanelRows([], "final", true), outcome = g.restartPanelRows(steps, "restarting", true);
+          out.resumed = {before: resumed.before, rows: resumed.rows, active: resumed.active === undefined};
+          out.outcome = outcome.rows.map(row => row.step);""")
+        for phase in ("verifying", "settling", "final"):
+            self.assertEqual(out[phase], {"before": False, "same": True, "copy": True}, phase)
+        self.assertEqual(out["resumed"], {"before": False, "rows": [], "active": True})
+        self.assertEqual(out["outcome"], ["http", "wifi", "ntrip", "storage"], "an outcome ends the sign-in row")
+
+
 
 # The DOM side of the restart watch under Node: the real fragments src/78, 15, 90, 91 and 82 (app.js is built from them,
 # test_build pins that) run in one vm context with a small fake DOM, fake timers and a scripted fetch.
@@ -1162,9 +1356,10 @@ const fragment = name => fs.readFileSync("src/" + name, "utf8").replace(/^\/\/ S
 const core = fs.readFileSync("src/10-core.js", "utf8").split("\n")
   .filter(line => /^(const tr=|function localText\(|const text=|const raw=|function h\(|const replace=)/.test(line))
   .concat(fs.readFileSync("src/45-capacity.js", "utf8").split("\n").filter(line => line.startsWith("function capacityText(")));
+core.push(fragment("25-fix-gate.js").split("\n").find(line => line.startsWith("function agePreviousAccuracy(")));
 const later = () => new Promise(resolve => setImmediate(resolve));
 function makeHold(options = {}) {
-  const clock = {now: 1000000, seq: 0, timers: new Map()}, log = {fetch: [], heldAtFetch: [], replace: [], reload: [], modal: [], mounts: 0,
+  const clock = {now: 1000000, seq: 0, timers: new Map()}, log = {fetch: [], heldAtFetch: [], replace: [], reload: [], modal: [], mounts: 0, shellFinishes: 0,
     counts: {startPolling: 0, renderRoute: 0, releaseDirtyGuard: 0, signInRedirect: 0, watchRestart: 0}, order: []};
   class Node {}
   class Text extends Node { constructor(value) { super(); this.data = String(value); this.parentNode = null; } get textContent() { return this.data; } }
@@ -1187,6 +1382,8 @@ function makeHold(options = {}) {
     constructor(tag) { super(); Object.assign(this, {tagName: tag.toUpperCase(), children: [], attrs: {}, dataset: {}, listeners: {},
       parentNode: null, style: {}, hidden: false, disabled: false, className: "", id: "", offsetHeight: 0, value: "", type: ""}); }
     append(...items) { for (const item of items.flat()) { const node = item instanceof Node ? item : new Text(item); if (node.parentNode) node.remove(); node.parentNode = this; this.children.push(node); } }
+    after(item) { const parent=this.parentNode; item.parentNode=parent; parent.children.splice(parent.children.indexOf(this)+1,0,item); }
+    get classList() { return {add: name => { this.className += " " + name; }}; }
     prepend(...items) { const rest = this.children.splice(0); this.append(...items); for (const node of rest) this.children.push(node); }
     remove() { if (this.parentNode) { const list = this.parentNode.children; list.splice(list.indexOf(this), 1); this.parentNode = null; } }
     replaceChildren(...items) { for (const node of this.children) node.parentNode = null; this.children = []; this.append(...items); }
@@ -1225,27 +1422,41 @@ function makeHold(options = {}) {
   };
   const location = {hash: options.hash || "#device/configuration", replace: url => { log.replace.push(url); log.order.push("replace"); },
     reload: () => { log.reload.push(main.querySelectorAll(".configuration-layout").map(form => form.dataset.dirty)); log.order.push("reload"); }};
-  // The router sees the hash as it is; a device path is the configuration view, everything else Measure.
+  // The router sees the hash as it is; a device path is the connections editor (configuration), everything else Measure.
   const route = () => { const path = (location.hash || "#measure").slice(1) || "measure", root = path.split("/")[0];
-    return {path, root, view: root === "device" ? "connections" : root === "projects" ? "projects" : "measure", params: {}}; };
+    return {path, root, view: root === "device" ? "connections-edit" : root === "projects" ? "projects" : "measure", params: {}}; };
   const stubs = {console, AbortController, DOMException, Response, crypto: globalThis.crypto, setImmediate,
+    performance: {now: () => clock.now},
     setTimeout: timer(false), setInterval: timer(true), clearTimeout: clear, clearInterval: clear, sessionStorage, location, fetch,
     navigator: {onLine: true}, scrollTo() {}, Node, main, overlay,
-    document: {hidden: false, createElement: tag => new El(tag), createTextNode: value => new Text(value), documentElement: {style: {setProperty() {}, removeProperty() {}}}},
+    document: {hidden: false, createElement: tag => new El(tag), createTextNode: value => new Text(value), documentElement: {style: {setProperty() {}, removeProperty() {}, getPropertyValue() {return "";}}}},
     currentRoute: route, canonicalizeRoute: route, viewFallback: () => null,
+    shell: {finishRoute(_route, signal) { if (signal && !signal.aborted) log.shellFinishes += 1; }},
     setHeader() {}, livePollIntervalMs: () => 2000, updateGlobalStatus() {}, updateStatus() {}, refreshStatusDetails: async () => {},
     mountStatus() {}, mountProjects: async () => { log.mounts += 1; }, mountDevice: async () => { log.mounts += 1; },
-    mountConnections: async () => { log.mounts += 1; }, setConnection() {},
+    mountConfiguration: async () => { log.mounts += 1; },
+    mountDeviceInfo: async () => { log.mounts += 1; }, mountDeviceChanges: async () => { log.mounts += 1; }, setConnection() {},
     observeCapacity() {}, archiveLibrary() {}, skeleton: () => new El("div"),
     notice: message => { const el = new El("div"); el.className = "notice"; el.textContent = message; return el; },
     iconButton: (label, handler) => { const el = new El("button"); el.className = "btn"; el.textContent = label; el.addEventListener("click", handler); return el; },
     modal: async args => { log.modal.push(args); return options.modalAnswer === undefined ? {} : options.modalAnswer; },
-    applyStagedChanges: async () => null};
+    // Presentation adapter only; actual Kit DOM, owners and accessibility run in acceptance/80-ntrip.js.
+    ui: {stepList() { const list=new El("ol"); list.update=({steps})=>list.replaceChildren(...steps.map(step=>{const row=new El("li");row.dataset.state=step.state;row.textContent=step.title+" "+step.detail;return row;}));return list; },
+      // Like a native button: a disabled one keeps its reason and does nothing when clicked (#119 V3).
+      button(_kind, options) { const button=new El("button"); let current=options;const show=()=>{button.textContent=current.label;button.disabled=Boolean(current.disabled);button.reason=current.reason||"";};show();button.update=next=>{current={...current,...next};show();};button.addEventListener("click",()=>{if(!current.signal?.aborted&&!current.disabled)current.onActivate?.();});return button; }},
+    configNotice() {}, applyStagedChanges: async () => null,
+    // The storage owner (src/60-projects.js): its check notes whether the hold was on; options.blocked returns the reason.
+    storageOperationBlocked: () => { log.checks.push(context.restartHoldActive()); return options.blocked?.() ?? null; },
+    storageOperationReconcile: () => { log.reconcile += 1; return Promise.resolve(); }};
+  log.checks = []; log.reconcile = 0;
   const context = vm.createContext(stubs);
   vm.runInContext("Date.now = () => __clock.now;", Object.assign(context, {__clock: clock}));
   vm.runInContext(core.join("\n"), context);
   vm.runInContext("let activeController=null,pollTimer=0,pollBusy=false,connectionState=null,measurementRequestActive=false,statusRefs=null,statusDetailsUpdatedAt=0,pendingConfigEdit=null;", context);
   for (const name of ["78-guided-apply.js", "15-store-api.js", "90-live-router.js", "91-live-stream.js", "82-restart-panel.js"]) vm.runInContext(fragment(name), context, {filename: name});
+  const ntripSource=fragment("80-configuration.js");
+  vm.runInContext(ntripSource.split("\n").find(line=>line.startsWith("const ntripText="))+"\n"+ntripSource.slice(ntripSource.indexOf("function ntripSteps("),ntripSource.indexOf("function attachNtripProgress(")),context);
+
   // Count calls of the shared functions; the fragments call them through the global object.
   vm.runInContext(`for (const name of ["startPolling", "renderRoute", "releaseDirtyGuard", "signInRedirect", "watchRestart"]) {
     const real = globalThis[name]; globalThis[name] = function (...args) { __log.counts[name] += 1; if (name === "releaseDirtyGuard" || name === "signInRedirect") __log.order.push(name); return real.apply(this, args); }; }`,
@@ -1310,7 +1521,7 @@ class TestRestartHold(unittest.TestCase):
         # Without the hold the branch is unchanged: it aborts before it throws, so the catch reports an AbortError.
         self.assertEqual(out["after"]["name"], "AbortError")
         self.assertEqual(out["redirects"], 1)
-        self.assertEqual(out["replace"], ["/?return=" + "%2Fui-v2%23device%2Fconfiguration"])
+        self.assertEqual(out["replace"], ["/?return=" + "%2F%23device%2Fconfiguration"])
 
     def test_hold_blocks_polling_and_route_requests(self):
         out = self.run_hold(r"""
@@ -1319,7 +1530,7 @@ class TestRestartHold(unittest.TestCase):
           const timersBefore = t.clock.timers.size;
           await t.run("pollLive()"); t.run("startPolling()"); await t.run("renderRoute()");
           const held = {fetch: t.log.fetch.length, timers: t.clock.timers.size - timersBefore, mounts: t.log.mounts,
-                        placeholder: t.main.querySelectorAll(".restart-hold").length, blocked: t.run("restartWatchState.renderBlocked")};
+                        placeholder: t.main.querySelectorAll(".restart-hold").length, blocked: t.run("restartWatchState.renderBlocked"), finishes: t.log.shellFinishes};
           const free = [];
           for (const phase of [null, "verifying", "settling", "final"]) {
             const u = makeHold({answer: () => ({body: LIVE_A})});
@@ -1327,12 +1538,12 @@ class TestRestartHold(unittest.TestCase):
             const before = u.clock.timers.size;
             await u.run("pollLive()"); u.run("startPolling()"); await u.run("renderRoute()");
             free.push({fetch: u.log.fetch.length > 0, interval: u.clock.timers.size > before, mounts: u.log.mounts,
-                       placeholder: u.main.querySelectorAll(".restart-hold").length});
+                       placeholder: u.main.querySelectorAll(".restart-hold").length, finishes: u.log.shellFinishes});
           }
           out = {held, free};""")
-        self.assertEqual(out["held"], {"fetch": 0, "timers": 0, "mounts": 0, "placeholder": 1, "blocked": True})
-        for state in out["free"]:
-            self.assertEqual(state, {"fetch": True, "interval": True, "mounts": 1, "placeholder": 0})
+        self.assertEqual(out["held"], {"fetch": 0, "timers": 0, "mounts": 0, "placeholder": 1, "blocked": True, "finishes": 0})
+        for watch_state in out["free"]:
+            self.assertEqual(watch_state, {"fetch": True, "interval": True, "mounts": 1, "placeholder": 0, "finishes": 1})
 
     def test_begin_hold_aborts_running_requests(self):
         out = self.run_hold(r"""
@@ -1391,6 +1602,52 @@ class TestRestartHold(unittest.TestCase):
           }""")
         for case in out:
             self.assertEqual(case, {"state": "not_sent", "sent": 0, "stored": None, "held": False, "state2": None})
+
+    # R-181 b (R-299): requestRestart asks the storage owner after its last await and before marker, hold and send.
+    def test_storage_work_refuses_before_marker_hold_and_send(self):
+        out = self.run_hold(r"""
+          out = {};
+          for (const watching of [false, true]) {
+            const t = makeHold({answer: devicePaths(), blocked: () => "storage busy"});
+            let sent = 0, controller = null;
+            if (watching) {
+              controller = new AbortController();
+              t.context.__watch = {token: {}, phase: "settling", hold: false, renderBlocked: false, controller, promise: null};
+              t.run("restartWatchState = __watch");
+              t.memory["rtk-restart-watch"] = "previous";
+            }
+            const answer = await t.run("requestRestart")("apply", () => { sent += 1; return {applying: true}; }, {});
+            out[watching ? "watching" : "plain"] = {answer, sent, stored: t.memory["rtk-restart-watch"] || null, held: t.run("restartHoldActive()"),
+              checks: t.log.checks, watch: watching ? [t.run("restartWatchState") === t.context.__watch, Boolean(t.context.__watch.token), controller.signal.aborted] : null};
+          }""")
+        refused = {"state": "not_sent", "failure": None, "payload": None, "marker": None, "reason": "storage busy"}
+        self.assertEqual(out["plain"], {"answer": refused, "sent": 0, "stored": None, "held": False, "checks": [False], "watch": None})
+        self.assertEqual(out["watching"], {"answer": refused, "sent": 0, "stored": "previous", "held": False, "checks": [False],
+                                           "watch": [True, True, False]})
+
+    def test_storage_work_begun_during_the_live_read_refuses(self):
+        out = self.run_hold(r"""
+          let busy = false, sent = 0;
+          const t = makeHold({answer: devicePaths(null, {"/api/ui/live": () => { busy = true; return {body: LIVE_A}; }}), blocked: () => busy ? "storage busy" : null});
+          const answer = await t.run("requestRestart")("reboot", () => { sent += 1; return {}; }, {});
+          out = {state: answer.state, reason: answer.reason, sent, stored: t.memory["rtk-restart-watch"] || null, held: t.run("restartHoldActive()")};""")
+        self.assertEqual(out, {"state": "not_sent", "reason": "storage busy", "sent": 0, "stored": None, "held": False})
+
+    def test_idle_storage_sends_after_one_check_without_the_hold(self):
+        out = self.run_hold(r"""
+          const t = makeHold({answer: devicePaths()});
+          const seen = [];
+          const answer = await t.run("requestRestart")("reboot", id => { seen.push(t.run("restartHoldActive()")); return {restarting: true}; }, {});
+          out = {state: answer.state, seen, checks: t.log.checks, reconcile: t.log.reconcile};""")
+        self.assertEqual(out, {"state": "accepted", "seen": [True], "checks": [False], "reconcile": 1})
+
+    def test_owner_warm_up_runs_beside_the_live_read(self):
+        out = self.run_hold(r"""
+          const t = makeHold({answer: devicePaths(null, {"/api/ui/live": () => new Promise(() => {})})});
+          t.run("requestRestart")("apply", () => ({}), {});
+          for (let i = 0; i < 5; i++) await t.later();
+          out = {reconcile: t.log.reconcile, live: t.log.fetch.filter(path => path === "/api/ui/live").length, checks: t.log.checks.length};""")
+        self.assertEqual(out, {"reconcile": 1, "live": 1, "checks": 0})
 
     def test_end_hold_rerenders_only_a_blocked_route(self):
         out = self.run_hold(r"""
@@ -1452,17 +1709,17 @@ class TestRestartHold(unittest.TestCase):
             t.memory["rtk-restart-watch"] = JSON.stringify(MARK({kind, phase: "final", outcome, started_ms: t.clock.now}));
             t.run("resumeRestartWatch()");
             await t.advance(5000);
-            const node = t.overlay.querySelector("section.restart-watch"), list = node.querySelector(".restart-steps");
+            const node = t.overlay.querySelector("section.restart-watch"), list = node.querySelector(".restart-progress");
             out[outcome.state] = {outcome: node.dataset.outcome, items: list.querySelectorAll("li").length, hidden: list.hidden,
                                   text: node.textContent, result: node.querySelector(".restart-result").textContent};
           }""")
-        for state in ("connected", "done", "timeout"):
-            case = out[state]
-            self.assertEqual(case["outcome"], state)
-            self.assertTrue(case["result"], state)
-            self.assertEqual((case["items"], case["hidden"]), (0, True), state + ": no step list without step data")
+        for watch_state in ("connected", "done", "timeout"):
+            case = out[watch_state]
+            self.assertEqual(case["outcome"], watch_state)
+            self.assertTrue(case["result"], watch_state)
+            self.assertEqual((case["items"], case["hidden"]), (0, True), watch_state + ": no step list without step data")
             for stale in ("Not reachable yet", "Waiting for the device"):
-                self.assertNotIn(stale, case["text"], state)
+                self.assertNotIn(stale, case["text"], watch_state)
 
     def test_finish_ends_a_settling_watch(self):
         out = self.run_hold(r"""
@@ -1520,6 +1777,45 @@ class TestRestartHold(unittest.TestCase):
         self.assertEqual(out["ended"], {"aborted": True, "state": None})
         self.assertEqual(out["panels"], 0)
 
+    def test_aborted_apply_preflight_never_starts_a_write_or_hold(self):
+        out = self.run_hold(r"""
+          let release,sent=0;
+          const pending=new Promise(resolve=>release=resolve),owner=new AbortController();
+          const t=makeHold({answer:path=>path==="/api/ui/live"?pending:{body:{hostname:"synthetic.local"}}});
+          const request=t.run("requestRestart")("apply",async()=>{sent++;return {applying:true};},{signal:owner.signal});
+          await t.later();owner.abort();release({body:LIVE_A});const answer=await request;
+          out={state:answer.state,sent,held:t.run("restartHoldActive()"),marker:t.memory["rtk-restart-watch"]||null};""")
+        self.assertEqual(out, {"state":"not_sent","sent":0,"held":False,"marker":None})
+
+    def test_probe_status_is_only_http_provenance_except_401(self):
+        out = self.run_hold(r"""
+          out={};
+          for(const [label,answer] of Object.entries({forbidden:{status:403},server:{status:503},
+            invalid:{status:200,body:"{"},unauth:{status:200,body:{authenticated:false}},
+            valid:{status:200,body:{authenticated:true}},signedout:{status:401}})) {
+            const t=makeHold({answer:()=>answer});
+            out[label]=await t.run("probeSession")(1000);
+          }""")
+        self.assertEqual(out, {"forbidden":"reachable", "server":"reachable", "invalid":"reachable",
+            "unauth":"reachable", "valid":"authenticated", "signedout":"signed_out"})
+
+    def test_reachable_errors_keep_hold_until_actual_timeout(self):
+        out = self.run_hold(r"""
+          out={};
+          for(const answer of [{status:403},{status:503},{status:200,body:"{"}]) {
+            const t=makeHold({answer:()=>answer});t.run("beginRestartHold()");
+            t.run("startRestartWatch")("apply",MARK({started_ms:t.clock.now}));
+            await t.advance(10000);
+            const pending={held:t.run("restartHoldActive()"),phase:t.run("restartWatchState.phase"),reloads:t.log.reload.length,
+              live:t.log.fetch.filter(p=>p==="/api/ui/live").length};
+            await t.advance(120000);
+            out[answer.status+(answer.body||"")]={pending,held:t.run("restartHoldActive()"),phase:t.run("restartWatchState.phase")};
+          }""")
+        for case in out.values():
+            self.assertEqual(case["pending"], {"held":True,"phase":"restarting","reloads":0,"live":0})
+            self.assertFalse(case["held"])
+            self.assertEqual(case["phase"], "final")
+
     def test_send_answers_are_decoded_json(self):
         out = self.run_hold(r"""
           const cases = {
@@ -1554,6 +1850,141 @@ class TestRestartHold(unittest.TestCase):
         for name in ("apply_ok", "reboot_ok"):
             self.assertEqual(out[name]["state"], "accepted", name)
             self.assertEqual(out[name]["marker"], accepted(), name)
+
+    def test_a_write_refused_by_the_boundary_is_never_accepted_or_watched(self):
+        out = self.run_hold(r"""
+          const t = makeHold({answer: devicePaths()});
+          let watched = 0;
+          // A caller like applyAfterSave starts the watch only for accepted or uncertain answers.
+          const caller = async () => { const answer = await t.run("requestRestart")("apply", () => Promise.reject(Object.assign(new DOMException("aborted", "AbortError"), {notEmitted: true})), {});
+            if (answer.state === "accepted" || answer.state === "uncertain") { watched += 1; t.run("startRestartWatch")("apply", answer.marker); } return answer; };
+          const answer = await caller();
+          const after = {stored: t.memory["rtk-restart-watch"] || null, held: t.run("restartHoldActive()"), state: t.run("restartWatchState")};
+          const fetches = t.log.fetch.length;
+          t.run("resumeRestartWatch()");
+          await t.advance(2000);
+          // The ended hold resumes the live poll; the watch itself would ask for the session or the result.
+          out = {answer, after, watched, resumed: {panel: t.overlay.querySelectorAll(".restart-watch").length, runs: t.log.counts.watchRestart,
+                 requests: t.log.fetch.slice(fetches).filter(path => path !== "/api/ui/live"), state: t.run("restartWatchState")}};""")
+        self.assertEqual(out["answer"], {"state": "not_sent", "failure": None, "payload": None, "marker": None})
+        self.assertEqual(out["after"], {"stored": None, "held": False, "state": None})
+        self.assertEqual(out["watched"], 0)
+        self.assertEqual(out["resumed"], {"panel": 0, "runs": 0, "requests": [], "state": None})
+
+    def test_an_unmarked_abort_is_never_reported_as_unsent(self):
+        out = self.run_hold(r"""
+          out = {};
+          for (const name of ["AbortError", "TimeoutError"]) {
+            const t = makeHold({answer: devicePaths()});
+            const owner = new AbortController();
+            const send = () => { owner.abort(); return Promise.reject(new DOMException("aborted", name)); };
+            const answer = await t.run("requestRestart")("apply", send, {signal: owner.signal});
+            const stored = JSON.parse(t.memory["rtk-restart-watch"] || "null");
+            out[name] = {state: answer.state, uncertain: Boolean(answer.marker && answer.marker.uncertain), held: t.run("restartHoldActive()"),
+                         stored: stored && {phase: stored.phase, uncertain: stored.uncertain}};
+          }""")
+        for name in ("AbortError", "TimeoutError"):
+            self.assertEqual(out[name], {"state": "uncertain", "uncertain": True, "held": True,
+                                         "stored": {"phase": "restarting", "uncertain": True}}, name)
+
+    def test_only_the_strict_boolean_mark_counts(self):
+        out = self.run_hold(r"""
+          out = {};
+          for (const [name, mark] of [["string", "true"], ["one", 1], ["object", {}]]) {
+            const t = makeHold({answer: devicePaths()});
+            const answer = await t.run("requestRestart")("reboot", () => Promise.reject(Object.assign(new DOMException("aborted", "AbortError"), {notEmitted: mark})), {});
+            out[name] = {state: answer.state, held: t.run("restartHoldActive()"), stored: Boolean(t.memory["rtk-restart-watch"])};
+          }""")
+        for name in ("string", "one", "object"):
+            self.assertEqual(out[name], {"state": "uncertain", "held": True, "stored": True}, name)
+
+    # #119 V3 Task 3.2: the sign-in button of the restart panel.
+    SIGNIN = r"""
+      const signinButton = t => { const node = t.overlay.querySelector("section.restart-watch"), box = node && node.querySelector(".restart-actions");
+        return box ? box.children.find(node => node.textContent === "Sign in") || null : null; };
+      const phaseOf = t => { const node = t.overlay.querySelector("section.restart-watch"); return node ? node.dataset.phase : null; };
+      const signedOut = () => makeHold({answer: path => path === "/api/session" ? {status: 401, body: {authenticated: false}} : {body: {}}});
+      const untilPhase = async (t, phase) => { for (let i = 0; i < 40 && phaseOf(t) !== phase; i++) await t.advance(250, 250); };
+    """
+
+    def test_sign_in_button_and_watch_reload_leave_once(self):
+        out = self.run_hold(self.SIGNIN + r"""
+          out = {};
+          for (const order of ["tap first", "reload first"]) {
+            const t = signedOut();
+            t.run("startRestartWatch")("apply", MARK({started_ms: t.clock.now}));
+            await untilPhase(t, "back");
+            const button = signinButton(t), phase = phaseOf(t);
+            if (order === "tap first") { button.click(); await t.advance(3000); }
+            else { await t.advance(3000); button.click(); await t.advance(500); }
+            out[order] = {phase, disabled: button.disabled, reloads: t.log.reload.length, released: t.log.counts.releaseDirtyGuard,
+                          marker: JSON.parse(t.memory["rtk-restart-watch"]).phase};
+          }""")
+        for order in ("tap first", "reload first"):
+            self.assertEqual(out[order]["phase"], "back", order)
+            self.assertIs(out[order]["disabled"], False, order)
+            self.assertEqual(out[order]["reloads"], 1, order + ": exactly one reload")
+            self.assertGreaterEqual(out[order]["released"], 1, order)
+            self.assertEqual(out[order]["marker"], "back", order)
+
+    def test_sign_in_button_is_locked_with_a_reason_until_the_device_answers(self):
+        out = self.run_hold(self.SIGNIN + r"""
+          out = {};
+          {
+            const t = makeHold({answer: path => path === "/api/session" ? new Promise(() => {}) : {body: {}}});
+            t.run("startRestartWatch")("apply", MARK({started_ms: t.clock.now}));
+            await t.advance(1000);
+            const button = signinButton(t);
+            button.click(); await t.advance(500);
+            out.restarting = {phase: phaseOf(t), present: Boolean(button), disabled: button.disabled, reason: button.reason, reloads: t.log.reload.length};
+          }
+          {
+            const t = makeHold({answer: path => path === "/api/ui/live" ? new Promise(() => {}) : {body: {}}});
+            t.memory["rtk-restart-watch"] = JSON.stringify(MARK({phase: "restarting", started_ms: t.clock.now}));
+            t.run("resumeRestartWatch()");
+            await t.advance(500);
+            const button = signinButton(t);
+            button.click(); await t.advance(500);
+            out.resuming = {phase: phaseOf(t), present: Boolean(button), disabled: button.disabled, reason: button.reason, reloads: t.log.reload.length};
+          }""")
+        for phase in ("restarting", "resuming"):
+            self.assertEqual(out[phase], {"phase": phase, "present": True, "disabled": True,
+                                          "reason": "Becomes active once the device reports that the session has ended.", "reloads": 0})
+
+    def test_sign_in_button_of_a_finished_watch_does_nothing(self):
+        out = self.run_hold(self.SIGNIN + r"""
+          const t = signedOut();
+          t.run("startRestartWatch")("apply", MARK({started_ms: t.clock.now}));
+          await untilPhase(t, "back");
+          const button = signinButton(t), present = Boolean(button);
+          t.run("finishRestartWatch()");
+          button.click(); await t.advance(3000);
+          out = {present, reloads: t.log.reload.length, panels: t.overlay.querySelectorAll(".restart-watch").length};""")
+        self.assertEqual(out, {"present": True, "reloads": 0, "panels": 0})
+
+    def test_no_sign_in_button_after_the_session_is_back(self):
+        out = self.run_hold(self.SIGNIN + r"""
+          out = {};
+          const labels = t => t.overlay.querySelector("section.restart-watch").querySelector(".restart-actions").children.map(node => node.textContent);
+          for (const phase of ["verifying", "settling"]) {
+            const t = makeHold({answer: path => path === "/api/ui/live" ? new Promise(() => {}) : {body: {}}});
+            t.run("startRestartWatch")("apply", MARK({phase, started_ms: t.clock.now}));
+            await t.advance(1000);
+            out[phase] = {phase: phaseOf(t), labels: labels(t)};
+          }
+          const t = makeHold({answer: devicePaths()}), outcome = {state: "failed", code: "access_point_not_found", restored: []};
+          const marker = MARK({phase: "final", outcome, started_ms: t.clock.now});
+          t.memory["rtk-restart-watch"] = JSON.stringify(marker);
+          t.run("resumeRestartWatch()");
+          await t.advance(1000);
+          const view = t.run("restartOutcomeView")(outcome, marker, {phase: "final", outcome});
+          out.final = {phase: phaseOf(t), labels: labels(t), expected: view.actions.map(action => t.run("restartActionLabel")(action))};""")
+        for phase in ("verifying", "settling"):
+            self.assertEqual(out[phase]["phase"], phase)
+            self.assertNotIn("Sign in", out[phase]["labels"], phase)
+        self.assertEqual(out["final"]["phase"], "final")
+        self.assertTrue(out["final"]["expected"])
+        self.assertEqual(out["final"]["labels"], out["final"]["expected"], "the actions of the view, nothing else")
 
     def test_watch_reload_releases_the_dirty_guard(self):
         out = self.run_hold(r"""

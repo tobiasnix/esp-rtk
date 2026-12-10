@@ -1,10 +1,29 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """HTTP layer: URL decoding, POST parsing, headers, and setup page."""
+
+from http_fixtures import (
+    EPOCH_2000,
+    EventWriter,
+    JUMP_26Y_S,
+    MeasurementEndpointsFixture,
+    ResetWriter,
+    StakeoutHttpFixture,
+    _RecordingWriter,
+    _real_open,
+    _real_remove,
+    _restore_fix_and_gate,
+    _save_fix_and_gate
+)
+
+from support import FakeStreamWriter as FakeWriter
+from host_fakes import temporary_directory
+from support import TempCwdTestCase
 import asyncio
 import builtins
 import contextlib
 import copy
 import inspect
+import io
 import json
 import os
 import shutil
@@ -15,56 +34,66 @@ from unittest import mock
 
 import support
 from support import access, cfg, exact_fix, state, web
-import assets
 import events
 import web_routing
 import tracking
 import measurement
 import stakeout
-import stakeout_progress
-from test_access_v11 import FakeReader
-from test_events import BufferedWriter
-from test_http_status_matrix import SIGN_IN
-from test_measurement import held_app, attach_gst
-from test_tracking import FIX
-from test_stakeout_store import (P128, P256, compact, make_package, sample_package,
-                                 wide_package)
+from http_request_fixtures import FakeReader
+from http_status_matrix_fixtures import SIGN_IN
+from measurement_fixtures import held_app, attach_gst
+from fakes import FIX
+from stakeout_store_fixtures import P128, P256, compact, make_package, sample_package, wide_package
 
 
-EPOCH_2000 = 946_684_800
-JUMP_26Y_S = 820_540_800  # 9497 days
-
-_FIX_AND_GATE_FIELDS = ("_last_fix", "_fix_ticks_ms", "_fix_seq", "_fix_rev", "_fix_expired",
-                        "_gate_quality", "_gate_accepted", "_gate_changed_ms",
-                        "_gate_hold_since_ms", "_gate_receiver_accuracy")
 
 
-def _save_fix_and_gate():
-    return {name: getattr(state.app, name) for name in _FIX_AND_GATE_FIELDS}
 
 
-def _restore_fix_and_gate(saved):
-    for name, value in saved.items():
-        setattr(state.app, name, value)
 
 
-class FakeWriter:
-    """Collects data written by _http_send."""
 
-    def __init__(self):
-        self.buf = bytearray()
-
-    def write(self, data):
-        self.buf.extend(data)
-
-    def get_extra_info(self, key):
-        return ("192.168.4.2", 12345)
-
-    async def drain(self):
-        pass
 
 
 class TestHttpAnswer(unittest.TestCase):
+    def test_unknown_route_lists_current_entry_points_once(self):
+        from http_request_fixtures import http_request
+        response = http_request(b"GET /missing-page HTTP/1.0\r\n\r\n")
+        head, body = response.split(b"\r\n\r\n", 1)
+        self.assertIn(b"404 Not Found", head)
+        self.assertEqual(body, b"Not found. App: /, Status: /status, RTCM: /rtcm, "
+                              b"error log: /errors, Module: /gnss")
+
+    def test_accept_callback_stamps_before_the_handler_runs(self):
+        # #41 D30: start_server calls the callback right after accept().
+        from http_request_fixtures import FakeReader
+        clock = [1000]
+        with mock.patch.object(web.time, "ticks_ms", lambda: clock[0]):
+            handler = web._accept_http_client(FakeReader(b"GET /missing HTTP/1.0\r\n\r\n"),
+                                              FakeWriter())
+            self.assertTrue(asyncio.iscoroutine(handler))
+            self.assertEqual(handler.cr_frame.f_locals["accepted_ms"], 1000)
+            clock[0] = 1600
+            answers = []
+            original = web._HttpAnswer.__init__
+
+            def spy(answer, writer, accepted_ms=None):
+                original(answer, writer, accepted_ms)
+                answers.append(answer)
+            with mock.patch.object(web._HttpAnswer, "__init__", spy):
+                asyncio.run(handler)
+        self.assertEqual((answers[0].accepted_ms, answers[0].handler_ms), (1000, 1600))
+
+    def test_busy_503_is_counted(self):
+        from http_request_fixtures import FakeReader
+        before = state.app.stats.get("http_busy_503", 0)
+        writer = FakeWriter()
+        with mock.patch.object(web, "_http_connections", web.HTTP_MAX_CONNECTIONS):
+            asyncio.run(web.handle_http_client(FakeReader(b"GET / HTTP/1.0\r\n\r\n"), writer))
+        self.assertTrue(bytes(writer.buf).startswith(b"HTTP/1.0 503"))
+        self.assertIn(b"Retry-After: 2", bytes(writer.buf))
+        self.assertEqual(state.app.stats["http_busy_503"], before + 1)
+
     def test_started_from_the_first_write_attempt(self):
         answer = web._HttpAnswer(FakeWriter())
         self.assertIs(answer.started, False)
@@ -195,10 +224,10 @@ class TestWifiScanContract(unittest.TestCase):
         manager.request_scan.assert_called_once_with()
 
     def test_scan_is_blocked_only_during_an_active_measurement(self):
-        for active_line, measurement in (({"state": "recording"}, False),
+        for active_line, measurement_active in (({"state": "recording"}, False),
                                          ({"state": "paused"}, True),
                                          (None, True)):
-            response, manager = self._request(active_line, measurement)
+            response, manager = self._request(active_line, measurement_active)
             self.assertIn(b"409 Conflict", response)
             self.assertIn(b"wifi_scan_busy", response)
             manager.request_scan.assert_not_called()
@@ -219,14 +248,8 @@ class TestWifiScanContract(unittest.TestCase):
 
     def test_manifest_has_all_offline_assets(self):
         self.assertEqual(set(web.STATIC_ASSETS), {
-            "/base.css", "/pages.css",
-            "/pages.js", "/i18n.js", "/qr.js", "/app.css", "/app.js"})
-
-    def test_shared_page_behaviour_uses_no_native_blocking_dialogs(self):
-        with open("pages.js", encoding="utf-8") as source:
-            javascript = source.read()
-        for obsolete in ("prompt(", "confirm(", "alert("):
-            self.assertNotIn(obsolete, javascript)
+            "/fonts/fira-sans-400.woff2", "/fonts/fira-sans-600.woff2", "/fonts/fira-code-600.woff2",
+            "/i18n.js", "/qr.js", "/app.css", "/app.js", "/changelog.txt"})
 
 
 class TestFixViewPendingGst(unittest.TestCase):
@@ -612,7 +635,7 @@ class TestUrlDecode(unittest.TestCase):
 
 
 class TestParsePostData(unittest.TestCase):
-    def test_einfaches_formular(self):
+    def test_plain_form(self):
         got = web.parse_post_data(b"wifi_ssid=Home&ntrip_port=2101")
         self.assertEqual(got, {"wifi_ssid": "Home", "ntrip_port": "2101"})
 
@@ -628,7 +651,7 @@ class TestParsePostData(unittest.TestCase):
     def test_the_value_contains_the_same_sign(self):
         self.assertEqual(web.parse_post_data(b"p=a=b"), {"p": "a=b"})
 
-    def test_urlkodierte_werte(self):
+    def test_urlencoded_values(self):
         got = web.parse_post_data(b"ntrip_user=a%40b.de&wifi_ssid=my+network")
         self.assertEqual(got["ntrip_user"], "a@b.de")
         self.assertEqual(got["wifi_ssid"], "my network")
@@ -645,7 +668,7 @@ class TestContentLength(unittest.TestCase):
     def test_is_found(self):
         self.assertEqual(self.parse(b"Content-Length: 42"), 42)
 
-    def test_gross_klein_egal(self):
+    def test_case_insensitive(self):
         self.assertEqual(self.parse(b"content-length: 7"), 7)
 
     def test_fehlt(self):
@@ -704,12 +727,16 @@ class TestRouteMethodPolicy(unittest.TestCase):
                     self.assertEqual(error, expected_error, (path, method))
 
     def test_read_only_routes_accept_get_and_head(self):
-        for path in web.READ_ONLY_ROUTES:
+        for path, policy in web_routing.ROUTES.items():
+            if policy[0] != ("GET", "HEAD"):
+                continue
             self.assertIsNone(web._route_method_error(path, "GET"), path)
             self.assertIsNone(web._route_method_error(path, "HEAD"), path)
 
     def test_read_only_routes_reject_mutating_methods(self):
-        for path in web.READ_ONLY_ROUTES:
+        for path, policy in web_routing.ROUTES.items():
+            if policy[0] != ("GET", "HEAD"):
+                continue
             self.assertEqual(web._route_method_error(path, "POST"),
                              "GET required", path)
 
@@ -746,137 +773,23 @@ class TestHttpDomainBoundaries(unittest.TestCase):
 
     def test_tracking_route_has_larger_declared_body_limit(self):
         self.assertEqual(web._route_body_limit("/api/tracking"),
-                         web.MAX_TRACKING_BODY_BYTES)
+                         web_routing.TRACKING_BODY_LIMIT)
         self.assertEqual(web._route_body_limit("/api/config"),
-                         web.MAX_BODY_BYTES)
+                         web_routing.DEFAULT_BODY_LIMIT)
 
     def test_only_the_restore_route_has_the_larger_config_limit(self):
         self.assertEqual(web._route_body_limit("/api/config/restore"),
                          web_routing.CONFIG_RESTORE_BODY_LIMIT)
         for path in ("/api/config", "/save", "/api/config/apply", "/api/measurement-gate"):
-            self.assertEqual(web._route_body_limit(path), web.MAX_BODY_BYTES, path)
+            self.assertEqual(web._route_body_limit(path), web_routing.DEFAULT_BODY_LIMIT, path)
 
 
-class TestRenderSetup(unittest.TestCase):
-    def setUp(self):
-        self.saved = dict(cfg.CONFIG)
-        self.saved_identity = web.app.identity
-
-    def tearDown(self):
-        cfg.CONFIG.clear()
-        cfg.CONFIG.update(self.saved)
-        web.app.identity = self.saved_identity
-
-    def test_no_placeholders_remain_standing(self):
-        # V9.0 used str.format() and failed on the CSS staples.
-        html = web.render_setup()
-        for key in ("version", "wifi_ssid", "ntrip_host", "ntrip_port",
-                    "ntrip_mount", "ntrip_user", "ap_ssid", "ap_ip"):
-            self.assertNotIn("{%s}" % key, html)
-
-    def test_external_stylesheet_is_linked(self):
-        html = web.render_setup()
-        self.assertIn('href="/pages.css?v=%s"' % assets.ASSET_VERSION, html)
-        self.assertNotIn("<style", html)
-
-    def test_values_are_used(self):
-        cfg.CONFIG["wifi_ssid"] = "MeinNetz"
-        cfg.CONFIG["ntrip_mount"] = "SYNTH"
-        html = web.render_setup()
-        self.assertIn("MeinNetz", html)
-        self.assertIn("SYNTH", html)
-
-    def test_passwords_do_not_appear_in_the_html(self):
-        cfg.CONFIG["wifi_pass"] = "streng-secret-wlan"
-        cfg.CONFIG["ntrip_pass"] = "streng-secret-ntrip"
-        cfg.CONFIG["ap_pass"] = "streng-secret-ap"
-        html = web.render_setup()
-        self.assertNotIn("streng-secret-wlan", html)
-        self.assertNotIn("streng-secret-ntrip", html)
-        self.assertNotIn("streng-secret-ap", html)
-
-    def test_device_code_is_masked_by_default_and_switchable(self):
-        web.app.identity = dict(web.app.identity or {}, device_code="CODE-1234")
-        html = web.render_setup()
-        self.assertIn('id="device-code" type="password"', html)
-        self.assertIn('value="CODE-1234" readonly', html)
-        self.assertIn("data-secret-toggle", html)
-        with open("pages.js", encoding="utf-8") as source:
-            self.assertIn('input.type = show ? "text" : "password"', source.read())
-        self.assertIn('aria-pressed="false"', html)
-        self.assertIn(">Show</button>", html)
-
-    def test_form_fields_cover_the_configuration(self):
-        html = web.render_setup()
-        for field in ("wifi_ssid", "wifi_pass", "ntrip_host", "ntrip_port",
-                     "ntrip_mount", "ntrip_user", "ntrip_pass"):
-            self.assertIn('name="%s"' % field, html)
+class TestMeasurementEndpoints(MeasurementEndpointsFixture):
 
 
-class TestMeasurementEndpoints(unittest.TestCase):
-    PROGRESS_KEYS = ["active", "collected", "total", "mean_h_sigma_m", "mean_v_sigma_m",
-                     "mean_alt_m", "cancelled", "waiting_reasons", "rejected_samples",
-                     "mode", "phase", "elapsed_sec"]
 
-    def post(self, payload):
-        writer = FakeWriter()
-        with mock.patch.object(web, "_admin_allowed", return_value=True), \
-                mock.patch.object(web.tracker, "_loaded", True), \
-                mock.patch.object(web.tracker, "live_status", return_value={}), \
-                mock.patch.object(web, "log"):
-            asyncio.run(web._handle_tracking_request(
-                writer, "/api/tracking", "POST", "", json.dumps(payload).encode(), False, {}))
-        header, body = bytes(writer.buf).split(b"\r\n\r\n", 1)
-        return header.split(b"\r\n", 1)[0], json.loads(body)
 
-    def post_real(self, tracker, payload):
-        """One tracking POST against a real tracker, failures answered as handle_http_client does."""
-        raw = FakeWriter()
-        writer = web._HttpAnswer(raw)
 
-        async def run():
-            try:
-                await web._handle_tracking_request(
-                    writer, "/api/tracking", "POST", "", json.dumps(payload).encode(), False, {})
-            except Exception as error:
-                await web._answer_failure(writer, error)
-        with mock.patch.object(web, "tracker", tracker), \
-                mock.patch.object(web, "_admin_allowed", return_value=True), \
-                mock.patch.object(web, "log"):
-            asyncio.run(run())
-        header, body = bytes(raw.buf).split(b"\r\n\r\n", 1)
-        return header.split(b"\r\n", 1)[0], json.loads(body)
-
-    def real_tracker(self):
-        """A real tracker in a temporary folder with one active project."""
-        folder = tempfile.mkdtemp(prefix="esp-rtk-http-undo-")
-        self.addCleanup(shutil.rmtree, folder, True)
-        storage = mock.patch.object(tracking.Tracker, "storage_capacity", return_value={
-            "free_flash_bytes": 8_000_000, "required_flash_reserve_bytes": 3_000_000,
-            "estimated_temporary_bytes": 16_384, "writable": True})
-        storage.start()
-        self.addCleanup(storage.stop)
-        path = os.path.join(folder, "survey")
-        tracker = tracking.Tracker(path)
-        self.addCleanup(tracker.point_store.close)
-        self.addCleanup(tracker._sync_journal, True)
-        tracker.create_project("HTTP")
-        self.tracker_path = path
-        # A failure answer counts and lists the error; keep both out of the shared state.
-        for patch in (mock.patch.dict(state.app.stats), mock.patch.object(state.app, "errors", [])):
-            patch.start()
-            self.addCleanup(patch.stop)
-        return tracker
-
-    def live_candidate(self, tracker):
-        with mock.patch.object(web, "tracker", tracker):
-            return web.ui_live_snapshot()["undo_candidate"]
-
-    def durable_count(self):
-        """The feature count of a tracker freshly opened from the same path."""
-        reopened = tracking.Tracker(self.tracker_path)
-        self.addCleanup(reopened.point_store.close)
-        return reopened.feature_count()
 
     def test_post_real_answers_a_real_action(self):
         tracker = self.real_tracker()
@@ -884,6 +797,24 @@ class TestMeasurementEndpoints(unittest.TestCase):
         self.assertIn(b"200 OK", status)
         self.assertEqual(body["name"], "Second")
         self.assertEqual(body["tracking_live"]["active_project"]["name"], "Second")
+
+    def test_create_only_preserves_the_active_project_in_the_response(self):
+        tracker = self.real_tracker()
+        active = tracker.active_project_id
+        status, body = self.post_real(tracker, {"action": "create_project", "name": "Later", "activate": False})
+        self.assertIn(b"200 OK", status)
+        self.assertNotEqual(body["id"], active)
+        self.assertEqual(tracker.active_project_id, active)
+        self.assertEqual(body["tracking_live"]["active_project"]["id"], active)
+
+    def test_create_rejects_an_invalid_activation_flag_without_writing(self):
+        tracker = self.real_tracker()
+        ids = [project["id"] for project in tracker.projects]
+        for invalid in (None, 0, "false"):
+            with self.subTest(invalid=invalid):
+                status, _ = self.post_real(tracker, {"action": "create_project", "name": "Later", "activate": invalid})
+                self.assertIn(b"400 Bad Request", status)
+                self.assertEqual([project["id"] for project in tracker.projects], ids)
 
     def test_rejected_measurement_answers_reason_codes(self):
         rejected = tracking.MeasurementRejected(
@@ -1020,11 +951,6 @@ class TestMeasurementEndpoints(unittest.TestCase):
                     self.assertIn(b"200 OK", status)
                     self.assertEqual(body["request_id"], request_id)
 
-    def capture_after(self, tracker, request_id):
-        with mock.patch.object(measurement.measurement_session, "collect",
-                               mock.AsyncMock(return_value=dict(FIX))):
-            return self.post_real(tracker, {"action": "add_asset", "name": "A1",
-                                            "object_type": "tap", "request_id": request_id})
 
     def test_a_failure_after_the_durable_append_answers_500_and_keeps_the_point(self):
         tracker = self.real_tracker()
@@ -1106,7 +1032,7 @@ class TestMeasurementEndpoints(unittest.TestCase):
         self.assertIn(b"400 Bad Request", status)
         self.assertEqual(body, {"error": "invalid_tracking_request", "message": "Name exists."})
 
-    def test_progress_shape_is_unchanged(self):
+    def test_progress_additions_keep_compact_and_detail_shapes(self):
         for query in ("view=progress", ""):
             writer = FakeWriter()
             with mock.patch.object(web, "_admin_allowed", return_value=True), \
@@ -1115,9 +1041,12 @@ class TestMeasurementEndpoints(unittest.TestCase):
                 asyncio.run(web._handle_tracking_request(
                     writer, "/api/tracking", "GET", query, b"", False, {}))
             body = json.loads(bytes(writer.buf).split(b"\r\n\r\n", 1)[1])
-            self.assertEqual(sorted(body["measurement_progress"]), sorted(self.PROGRESS_KEYS), query)
+            self.assertEqual(sorted(body["measurement_progress"]),
+                             sorted(self.PROGRESS_KEYS + (["last_rejected_reasons"]
+                                    if query == "view=progress" else [])), query)
             self.assertEqual(body["measurement_progress"],
-                             measurement.measurement_session.snapshot(), query)
+                             json.loads(json.dumps(measurement.measurement_session.snapshot(
+                                 full=query == "view=progress"))), query)
             self.assertEqual(sorted(body["storage_operation"]),
                              ["error", "operation", "processed", "state", "total"], query)
         writer = FakeWriter()
@@ -1128,20 +1057,10 @@ class TestMeasurementEndpoints(unittest.TestCase):
             asyncio.run(web._handle_ui_live_request(writer, "", False, {}))
         body = json.loads(bytes(writer.buf).split(b"\r\n\r\n", 1)[1])
         self.assertEqual(sorted(body["measurement_progress"]), sorted(self.PROGRESS_KEYS))
-        self.assertEqual(body["measurement_progress"], measurement.measurement_session.snapshot())
+        self.assertEqual(body["measurement_progress"],
+                         json.loads(json.dumps(measurement.measurement_session.snapshot())))
 
-    NETWORK_KEYS = ["access_state", "last_ntrip_error_code", "last_wifi_error",
-                    "net_mode", "ntrip_config", "ntrip_state", "ntrip_substate",
-                    "reconnects", "wifi_status_code"]
 
-    def get_progress(self):
-        writer = FakeWriter()
-        with mock.patch.object(web, "_admin_allowed", return_value=True), \
-                mock.patch.object(web.tracker, "_loaded", True), \
-                mock.patch.object(web.tracker, "status", return_value={}):
-            asyncio.run(web._handle_tracking_request(
-                writer, "/api/tracking", "GET", "view=progress", b"", False, {}))
-        return json.loads(bytes(writer.buf).split(b"\r\n\r\n", 1)[1])
 
     def test_progress_carries_the_live_network_block(self):
         stats = {"ntrip_state": "auth_error", "ntrip_config": "ready",
@@ -1158,17 +1077,33 @@ class TestMeasurementEndpoints(unittest.TestCase):
                          ("auth_error", "ready", "auth_error"))
 
     def test_network_view_is_small(self):
+        from net import DIAGNOSTIC_MAX
         # The longest known value of each closed set; the two error codes at 32 characters.
         stats = {"access_state": "CONNECTING", "ntrip_state": "waiting_wifi",
                  "ntrip_substate": "stale", "ntrip_config": "switched_off",
                  "net_mode": "AP_RECOVERY", "last_ntrip_error_code": "n" * 32,
                  "last_wifi_error": "w" * 32, "wifi_status_code": -1000,
-                 "wifi_reconnects": 99999}
-        with mock.patch.dict(state.app.stats, stats):
+                 "wifi_reconnects": 99999, "ntrip_config_loads": DIAGNOSTIC_MAX,
+                 "ntrip_attempt": DIAGNOSTIC_MAX, "ntrip_error_uptime_sec": 0}
+        with mock.patch.dict(state.app.stats, stats), \
+                mock.patch.object(state.app, "uptime_seconds", return_value=DIAGNOSTIC_MAX), \
+                mock.patch.object(web, "ntrip_trial_view", return_value=None):
             view = web.network_view()
         self.assertEqual(view["last_wifi_error"], "w" * 32)
         self.assertEqual(view["wifi_status_code"], -1000)
-        self.assertLessEqual(len(json.dumps(view)), 400)
+        self.assertEqual(view["ntrip_error_age_sec"], DIAGNOSTIC_MAX)
+        without_proof = dict(view)
+        self.assertIsNone(without_proof.pop("msm_age_sec"))
+        baseline = dict(without_proof)
+        self.assertEqual(baseline.pop("ntrip_config_loads"), DIAGNOSTIC_MAX)
+        # Retain the original base projection's cap; #58 adds exactly one scalar.
+        self.assertLessEqual(len(json.dumps(baseline).encode("utf-8")), 400)
+        compact = lambda value: json.dumps(value, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(compact(without_proof)) - len(compact(baseline)), 31)
+        self.assertEqual(len(compact(view)) - len(compact(without_proof)), 19)
+        self.assertLessEqual(len(compact(view)), 400 + 31 + 24)
+        # The real producer's five trial phases and complete SSE retain the separate
+        # 480-byte additions / 4608-byte frame gates in test_b_live.WireBudgetTests.
 
     def test_cancel_action_answers_cancelled(self):
         with mock.patch.object(measurement.measurement_session, "cancel",
@@ -1325,7 +1260,7 @@ class TestFixFreshnessContract(unittest.TestCase):
         self.assertEqual(status["fix"]["correction_age_sec"], 1.0)
 
     def test_fresh_stream_ages_agree_within_three_seconds(self):
-        from test_rtcm import SUNDAY_0001, msm_epoch
+        from fakes import SUNDAY_0001, msm_epoch
         from support import net
         counter = net.RtcmCounter()
         # A fresh net.app built under the test clock: the RTCM stamp and the link's
@@ -1428,32 +1363,21 @@ class TestNoFalseErrors(unittest.TestCase):
         self.assertFalse(web._client_disconnected(OSError(12, "Memory")))
 
 
-class ResetWriter(FakeWriter):
-    """A client gone before the answer: every write attempt fails with ECONNRESET."""
-
-    def __init__(self):
-        super().__init__()
-        self.attempts = []
-
-    def write(self, data):
-        self.attempts.append(bytes(data))
-        raise OSError(104, "reset")
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        pass
 
 
-class TestFailureAnswers(unittest.TestCase):
+class TestFailureAnswers(TempCwdTestCase):
     """A failure in a handler is answered once, before the answer began, and never escapes."""
 
     INTERNAL = {"error": "internal_error",
                 "message": "The device encountered an internal error."}
 
     def setUp(self):
-        from test_access_v11 import FakeReader, http_request
+        super().setUp()
+        # The production sender opens and stats a board-relative asset before
+        # committing a 200 header. Give it a real owned asset in every cwd.
+        with open("app.js", "wb") as target:
+            target.write(b"synthetic asset\n" * 256)
+        from http_request_fixtures import FakeReader, http_request
         self.reader, self.http_request = FakeReader, http_request
         self.log = self.patch(web, "log")
         self.log_error = self.patch(web.app, "log_error")
@@ -1501,7 +1425,7 @@ class TestFailureAnswers(unittest.TestCase):
     def test_failure_answer_survives_a_closed_client(self):
         written, writer = self.answer_failure(KeyError("x"), ResetWriter())
         self.assertEqual(len(writer.attempts), 1)
-        from test_access_v11 import FakeHttpWriter
+        from http_request_fixtures import FakeHttpWriter
 
         class Reset(FakeHttpWriter):
             def write(self, data):
@@ -1618,7 +1542,7 @@ class TestFailureAnswers(unittest.TestCase):
             self.assertNotIn(b"project_not_found", response)
 
         with self.subTest("L2 import answer"):
-            folder = tempfile.mkdtemp(prefix="failure-import-")
+            folder = temporary_directory(self, prefix="failure-import-")
             self.addCleanup(shutil.rmtree, folder, True)
             source = tracking.Tracker(os.path.join(folder, "source"))
             self.addCleanup(source.point_store.close)
@@ -1773,187 +1697,10 @@ class TestParallelBenchmarkApi(unittest.TestCase):
         self.assertIn(b"benchmark_active", writer.buf)
 
 
-_real_open = builtins.open
-_real_remove = os.remove
 
 
-class _RecordingWriter:
-    """Records writes and drains; the write attempt number fail_at raises error."""
-
-    def __init__(self, fail_at=None, error=None):
-        self.writes = []
-        self.attempts = 0
-        self.drains = 0
-        self.fail_at = fail_at
-        self.error = error
-
-    def write(self, data):
-        self.attempts += 1
-        if self.attempts == self.fail_at:
-            raise self.error
-        self.writes.append(bytes(data))
-
-    async def drain(self):
-        self.drains += 1
-
-    @property
-    def data(self):
-        return b"".join(self.writes)
 
 
-class StakeoutHttpFixture:
-    """A device session, a tracker and a stakeout store behind the real dispatcher.
-
-    A mixin without tests: TestStakeoutHttp and the stakeout session tests add
-    unittest.TestCase after it.
-    """
-
-    HOST = "rtk-d4e5f6.local"
-    ORIGIN = "http://rtk-d4e5f6.local"
-    SET_ID = "so-3a4739b9"
-
-    def setUp(self):
-        from test_access_v11 import http_request
-        self.http_request = http_request
-        self.folder = tempfile.mkdtemp(prefix="stakeout-http-")
-        self.addCleanup(shutil.rmtree, self.folder, True)
-        self.tracker = tracking.Tracker(os.path.join(self.folder, "survey"))
-        self.addCleanup(self.tracker.point_store.close)
-        self.addCleanup(self.tracker._sync_journal, True)
-        self.pid = self.tracker.create_project("Stakeout")["id"]
-        self.root = os.path.join(self.folder, "stakeout")
-        self.store = stakeout.TargetStore(self.root)
-        # Each test has its own progress log over its own store (stakeout WP4).
-        self.progress = stakeout_progress.ProgressLog(self.store)
-        for patch in (mock.patch.object(web, "tracker", self.tracker),
-                      mock.patch.object(web.stakeout, "store", self.store),
-                      mock.patch.object(stakeout_progress, "progress", self.progress),
-                      mock.patch.object(web, "log"),
-                      mock.patch.object(stakeout, "log"),
-                      mock.patch.object(stakeout_progress, "log")):
-            patch.start()
-            self.addCleanup(patch.stop)
-        access.reset()
-        self.addCleanup(access.reset)
-        self.session, error = access.login("ABCDEF123456", "ABCDEF123456",
-                                           "203.0.113.9")
-        self.assertIsNone(error)
-
-    # --- helpers ---------------------------------------------------------
-
-    def raw_request(self, method, path, body=b"", content_type="application/json",
-                    csrf=True, origin=ORIGIN, cookie=True, length=None):
-        """The bytes of one request with the fixture's real session."""
-        lines = ["%s %s HTTP/1.0" % (method, path), "Host: " + self.HOST]
-        if origin:
-            lines.append("Origin: " + origin)
-        if cookie:
-            lines.append("Cookie: rtk_session=" + self.session["token"])
-        if csrf:
-            lines.append("X-CSRF-Token: " +
-                         (csrf if isinstance(csrf, str) else self.session["csrf"]))
-        if method in ("POST", "PUT"):
-            lines.append("Content-Type: " + content_type)
-            lines.append("Content-Length: %d" % (len(body) if length is None else length))
-        return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
-
-    def request(self, method, path, body=b"", **kwargs):
-        """The raw response of one request with the fixture's real session."""
-        return self.http_request(self.raw_request(method, path, body, **kwargs))
-
-    def call(self, method, path, body=b"", **kwargs):
-        """(status, headers, body bytes) of one request."""
-        raw = self.request(method, path, body, **kwargs)
-        head, _, payload = raw.partition(b"\r\n\r\n")
-        status = int(head.split(b" ", 2)[1]) if head else None
-        return status, head, payload
-
-    def api(self, method, path, body=b"", **kwargs):
-        """(status, parsed JSON body) of one request."""
-        status, _head, payload = self.call(method, path, body, **kwargs)
-        return status, json.loads(payload)
-
-    def package(self, pkg=None):
-        pkg = copy.deepcopy(pkg or sample_package(self.pid))
-        pkg["project_id"] = self.pid
-        return pkg
-
-    def import_(self, pkg=None, **kwargs):
-        body = pkg if isinstance(pkg, bytes) else compact(self.package(pkg))
-        return self.api("POST", "/api/stakeout/import", body, **kwargs)
-
-    def overview(self, project_id=None):
-        query = "" if project_id is None else "?project_id=" + project_id
-        return self.api("GET", "/api/stakeout" + query)
-
-    def read_set(self, set_id=SET_ID):
-        return self.call("GET", "/api/stakeout?project_id=%s&set_id=%s"
-                         % (self.pid, set_id))
-
-    def delete(self, set_id=SET_ID, **fields):
-        action = {"action": "delete_set", "set_id": set_id, "expected_confirmed": 0}
-        action.update(fields)
-        return self.api("POST", "/api/stakeout", json.dumps(action).encode())
-
-    def path(self, set_id=SET_ID):
-        return os.path.join(self.root, self.pid, set_id + ".json")
-
-    def files(self):
-        """The files of the stakeout store, as <project_id>/<name>."""
-        found = []
-        for folder, _dirs, names in os.walk(self.root):
-            found += [os.path.relpath(os.path.join(folder, name), self.root)
-                      for name in names]
-        return sorted(found)
-
-    def name(self, set_id=SET_ID):
-        return "%s/%s.json" % (self.pid, set_id)
-
-    def file_bytes(self, path):
-        with _real_open(path, "rb") as source:
-            return source.read()
-
-    def handle(self, writer, method, path, query="", body=b""):
-        """Run the stakeout handler directly on writer with the fixture's session."""
-        headers = {"host": self.HOST, "origin": self.ORIGIN,
-                   "cookie": "rtk_session=" + self.session["token"],
-                   "x-csrf-token": self.session["csrf"],
-                   "content-type": "application/json"}
-        asyncio.run(web._handle_stakeout_request(writer, path, method, query, body,
-                                                 False, headers))
-        return writer
-
-    def cold(self):
-        """A new store over the same files: the next access lists them again."""
-        self.use_store(stakeout.TargetStore(self.root))
-
-    def use_store(self, store):
-        """Make store the stakeout store, with a new progress log over it (a restart)."""
-        self.store = web.stakeout.store = store
-        self.progress = stakeout_progress.progress = stakeout_progress.ProgressLog(store)
-
-    def assert_error(self, response, status, code, **fields):
-        self.assertEqual(response[0], status, response)
-        self.assertEqual(response[1]["error"], code, response)
-        self.assertIsInstance(response[1]["message"], str)
-        for key, value in fields.items():
-            self.assertEqual(response[1].get(key), value, response)
-
-    def assert_nothing_written(self):
-        self.assertEqual(self.files(), [])
-        self.assertIs(self.store.busy, False)
-
-    def two_sets(self):
-        """The sample set and a second set; returns the second set's id."""
-        self.assertEqual(self.import_()[0], 200)
-        status, answer = self.import_(make_package(targets=3, project_id=self.pid))
-        self.assertEqual(status, 200, answer)
-        return answer["set_id"]
-
-    def states(self):
-        status, answer = self.overview()
-        self.assertEqual(status, 200, answer)
-        return dict((item["set_id"], item["state"]) for item in answer["sets"])
 
 
 class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
@@ -2163,7 +1910,7 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
 
     def serve(self, raw, reader=None):
         """Task running one connection through the real handler; (task, writer)."""
-        from test_access_v11 import FakeHttpWriter, FakeReader
+        from http_request_fixtures import FakeHttpWriter, FakeReader
         writer = FakeHttpWriter()
         return asyncio.ensure_future(
             web.handle_http_client(reader or FakeReader(raw), writer)), writer
@@ -2220,7 +1967,7 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
         self.assertEqual(self.states(), {self.SET_ID: "ok"})
 
     def test_seventh_connection_is_refused_while_an_import_holds_six_open(self):
-        from test_access_v11 import FakeReader
+        from http_request_fixtures import FakeReader
 
         class Silent(FakeReader):
             async def read(self, size=-1):
@@ -2986,8 +2733,9 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
         self.assertNotIn("stakeout_cleanup", response[1])
         self.assert_project_kept(files)
         self.assertEqual(self.store._blocked, set())
-        # The journal written but its sync or the index after it failing:
-        # the project is gone in RAM, so the folder stays for the next start.
+        # The journal written but its sync failing: the project is gone in
+        # RAM, so the folder stays for the next start. (#41 D1: no index write
+        # follows the event any more, so a failing index cannot answer 507.)
         sync = self.tracker._sync_journal
 
         def failing_sync(close=False):
@@ -2997,7 +2745,7 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
                 raise OSError(5, "io")
             return sync(close)
 
-        for name in ("_sync_journal", "_write_index"):
+        for name in ("_sync_journal",):
             with self.subTest(name):
                 if not self.live():
                     self.restart()
@@ -3393,6 +3141,552 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
         self.assertFalse(os.path.exists(aside))
         self.assertEqual(state.app.stats["tracking_startup"]["state"], "ready")
 
+    # --- archive deletion (#91) -------------------------------------------
+
+    def archive_file(self, archive_id=None):
+        return os.path.join(self.tracker.archive_dir,
+                            (archive_id or self.archive_id) + ".ndjson")
+
+    def archive_ids(self):
+        status, answer = self.api("GET", "/api/tracking")
+        self.assertEqual(status, 200, answer)
+        return [item["id"] for item in answer["archives"]]
+
+    def archive_os(self, name, fake, path=None):
+        """Patch os.<name> for the archive folder only (or for path only);
+        fake(real, *args) runs instead."""
+        real = getattr(os, name)
+        prefix = path or self.tracker.archive_dir
+
+        def call(target, *args, **kwargs):
+            if (str(target) == prefix) if path else str(target).startswith(prefix):
+                return fake(real, target, *args, **kwargs)
+            return real(target, *args, **kwargs)
+
+        return mock.patch.object(os, name, call)
+
+    def index_reads(self, state):
+        """open(index.json, "r") of the tracker raises OSError(5) while state["broken"]."""
+        index = self.tracker.archive_index_path
+
+        def call(path, mode="r", *args, **kwargs):
+            if str(path) == index and "r" in mode and state["broken"]:
+                raise OSError(5, "io")
+            return _real_open(path, mode, *args, **kwargs)
+
+        return mock.patch.object(tracking.archive, "open", call, create=True)
+
+    def archive_state(self):
+        """Archive file, index and stakeout files, with bytes."""
+        files = {name: self.file_bytes(os.path.join(self.tracker.archive_dir, name))
+                 for name in sorted(os.listdir(self.tracker.archive_dir))}
+        return files, self.snapshot()
+
+    def unowned(self):
+        status, answer = self.overview(self.pid)
+        self.assertEqual(status, 200, answer)
+        return answer["unowned_folders"]
+
+    def test_deleting_an_archive_removes_file_entry_and_then_its_sets(self):
+        files, others = self.with_sets()
+        neighbour = self.project_files(self.neighbour)
+        self.assertEqual(self.archive_ids(), [self.archive_id])
+        status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["stakeout_cleanup"], "done")
+        self.assertEqual(answer["archive_id"], self.archive_id)
+        self.assertGreater(answer["freed_bytes"], 0)
+        self.assertIn("tracking_live", answer)
+        self.assertFalse(os.path.exists(self.archive_file()))
+        self.assertFalse(os.path.exists(os.path.join(self.root, self.archived)))
+        self.assertFalse(os.path.exists(os.path.join(self.root, self.archived + ".deleting")))
+        self.assertEqual(self.project_files(), files)
+        self.assertEqual(self.project_files(self.neighbour), neighbour)
+        self.assertEqual(self.others(), {name: data for name, data in others.items()
+                                         if not name.startswith(self.archived + "/")})
+        status, view = self.api("GET", "/api/tracking")
+        self.assertEqual(status, 200, view)
+        self.assertEqual(view["archives"], [])
+        self.assertEqual(view["capacity"]["archived_projects"], 0)
+
+    def test_archive_status_matrix(self):
+        self.with_sets()
+        second = self.archive_id
+        status, answer = self.track("archive_project", project_id=self.neighbour)
+        self.assertEqual(status, 200, answer)
+        first = answer["id"]
+        download = "/api/tracking/export?format=archive&archive_id="
+
+        def downloaded(method, archive_id):
+            status, head, payload = self.call(method, download + archive_id)
+            return status, head, payload
+
+        def assert_missing(archive_id, code="archive_not_found", status=404):
+            for action in ("verify_archive", "reactivate_archive", "delete_archive"):
+                with self.subTest(action=action, archive_id=archive_id):
+                    self.assert_error(self.track(action, archive_id=archive_id),
+                                      status, code)
+            for method in ("GET", "HEAD"):
+                with self.subTest(method=method, archive_id=archive_id):
+                    answer_status, _head, payload = downloaded(method, archive_id)
+                    self.assertEqual(answer_status, status)
+                    if method == "GET":
+                        self.assertEqual(json.loads(payload)["error"], code)
+
+        # Unknown ID.
+        assert_missing("archive-x")
+        # Entry and file: valid, the download answers 200.
+        status, answer = self.track("verify_archive", archive_id=first)
+        self.assertEqual((status, answer["valid"]), (200, True), answer)
+        data = self.file_bytes(self.archive_file(first))
+        for method in ("GET", "HEAD"):
+            status, _head, payload = downloaded(method, first)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload, data if method == "GET" else b"")
+        # The file cannot be opened: verify names the inner failure, a
+        # reactivation refuses, the download is a 500, a failing removal 507.
+        path = self.archive_file(first)
+
+        def unreadable(target, *args, **kwargs):
+            if str(target) == path:
+                raise OSError(5, "io")
+            return _real_open(target, *args, **kwargs)
+
+        before = self.archive_state()
+        with mock.patch.object(builtins, "open", unreadable):
+            status, answer = self.track("verify_archive", archive_id=first)
+            self.assertEqual((status, answer), (200, dict(answer, valid=False,
+                                                          error="archive_invalid")))
+            self.assert_error(self.track("reactivate_archive", archive_id=first), 400,
+                              "invalid_tracking_request")
+            for method in ("GET", "HEAD"):
+                status, _head, payload = downloaded(method, first)
+                self.assertEqual(status, 500)
+                if method == "GET":
+                    self.assertEqual(json.loads(payload)["error"], "internal_error")
+        with self.archive_os("remove", self.failing(), path):
+            self.assert_error(self.track("delete_archive", archive_id=first), 507,
+                              "tracking_storage_failed")
+        self.assertEqual(self.archive_state(), before)
+        self.assertIn(first, self.archive_ids())
+        # An entry without its file.
+        os.remove(path)
+        status, answer = self.track("verify_archive", archive_id=first)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual((answer["valid"], answer["error"]), (False, "archive_missing"))
+        self.assert_error(self.track("reactivate_archive", archive_id=first), 400,
+                          "invalid_tracking_request")
+        for method in ("GET", "HEAD"):
+            status, _head, payload = downloaded(method, first)
+            self.assertEqual(status, 404)
+            if method == "GET":
+                self.assertEqual(json.loads(payload)["error"], "archive_not_found")
+        # An unclear index refuses the deletion with 503; reading still works.
+        state = {"broken": True}
+        self.tracker.archives_unverified = True
+        with self.index_reads(state):
+            self.assert_error(self.track("delete_archive", archive_id=first), 503,
+                              "tracking_storage_failed")
+            status, answer = self.track("verify_archive", archive_id=second)
+            self.assertEqual((status, answer["valid"]), (200, True), answer)
+        state["broken"] = False
+        status, answer = self.track("delete_archive", archive_id=first)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["freed_bytes"], 0)
+        self.assertNotIn(first, self.archive_ids())
+        # A deleted archive is unknown.
+        assert_missing(first)
+        # Reactivation consumes the archive only after durable activation.
+        status, answer = self.track("reactivate_archive", archive_id=second)
+        self.assertEqual(status, 200, answer)
+        self.assert_error(self.track("delete_archive", archive_id=second), 404, "archive_not_found")
+
+    def test_reactivation_progress_correlates_the_current_request(self):
+        self.with_sets()
+        status, answer = self.track("reactivate_archive", archive_id=self.archive_id,
+                                    request_id="reactivation-current")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["request_id"], "reactivation-current")
+        progress = self.tracker.operation_snapshot()
+        self.assertEqual(progress["request_id"], "reactivation-current")
+        self.assertEqual(progress["state"], "complete")
+        self.assertEqual(progress["result"]["id"], self.archived)
+
+    def test_deleting_the_archive_of_a_reactivated_project_keeps_its_sets(self):
+        import stakeout_session
+        self.with_sets()
+        status, answer = self.track("reactivate_archive", archive_id=self.archive_id)
+        self.assertEqual(status, 200, answer)
+        session = stakeout_session.StakeoutSession()
+        with mock.patch.object(stakeout_session, "session", session), \
+                mock.patch.dict(cfg.CONFIG, {"stakeout_tolerance_m": 0.1,
+                                             "stakeout_fine_radius_m": 5.0}):
+            self.tracker.select_project(self.archived)
+            [listed] = self.overview(self.archived)[1]["sets"]
+            tid = listed["set_id"] + "/1/1"
+            status, answer = self.api("POST", "/api/stakeout", json.dumps(
+                {"action": "select_target", "tid": tid}).encode())
+            self.assertEqual(status, 200, answer)
+            before = self.project_files(self.archived)
+            view = session.overview(self.archived)
+            self.assertEqual(view["target"]["tid"], tid)
+            self.assert_error(self.track("delete_archive", archive_id=self.archive_id), 404, "archive_not_found")
+            self.assertFalse(os.path.exists(self.archive_file()))
+            self.assertEqual(self.project_files(self.archived), before)
+            self.assertEqual(self.states_of(self.archived), ["ok"])
+            self.assertEqual(session.overview(self.archived), view)
+            self.assertTrue(self.live(self.archived))
+
+    def test_the_last_archive_of_a_project_id_takes_its_sets(self):
+        self.with_sets()
+        first = self.archive_id
+        # Keep the first archive via a cleanup failure to exercise multiple owners.
+        with mock.patch.object(self.tracker, "delete_archive", side_effect=OSError(5, "cleanup")):
+            status, answer = self.track("reactivate_archive", archive_id=first)
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(answer["cleanup_pending"])
+        status, answer = self.track("archive_project", project_id=self.archived)
+        self.assertEqual(status, 200, answer)
+        second = answer["id"]
+        before = self.project_files(self.archived)
+        self.assertTrue(before)
+        status, answer = self.track("delete_archive", archive_id=first)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "kept"), answer)
+        self.assertEqual(self.project_files(self.archived), before)
+        status, answer = self.track("delete_archive", archive_id=second)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "done"), answer)
+        self.assertEqual(self.project_files(self.archived), {})
+        self.assertEqual(self.archive_ids(), [])
+
+    def test_archive_deletion_refusals_change_nothing(self):
+        self.with_sets()
+        before = self.archive_state()
+
+        @contextlib.contextmanager
+        def pending():
+            aside = os.path.join(self.root, self.archived + ".deleting")
+            os.mkdir(aside)
+            try:
+                yield
+            finally:
+                os.rmdir(aside)
+
+        @contextlib.contextmanager
+        def blocked():
+            self.store._blocked = {self.archived}
+            try:
+                yield
+            finally:
+                self.store._blocked = set()
+
+        @contextlib.contextmanager
+        def reading():
+            self.store._readers[self.archived] = 1
+            try:
+                yield
+            finally:
+                self.store._readers[self.archived] = 0
+
+        cases = ((pending, 409, "stakeout_cleanup_pending"),
+                 (blocked, 409, "stakeout_recovery_pending"),
+                 (reading, 409, "storage_busy"))
+        for condition, status, code in cases:
+            with self.subTest(code), condition():
+                self.assert_error(self.track("delete_archive", archive_id=self.archive_id),
+                                  status, code)
+            self.assertEqual(self.archive_state(), before)
+            self.assertEqual(self.archive_ids(), [self.archive_id])
+
+    def test_a_cleanup_failure_after_the_archive_is_gone_answers_pending(self):
+        _files, others = self.with_sets()
+        self.assertEqual(self.unowned(), 0)
+        # (i) The folder cannot be set aside: it stays, unowned.
+        web.log.reset_mock()
+        with self.store_os("rename", self.failing()):
+            status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "pending"), answer)
+        self.assertEqual(web.log.call_args[0][0], "WARN")
+        self.assertFalse(os.path.exists(self.archive_file()))
+        self.assertEqual(self.archive_ids(), [])
+        self.assertTrue(os.path.isdir(os.path.join(self.root, self.archived)))
+        self.assertEqual(self.unowned(), 1)
+        self.assertEqual(self.store._blocked, set())
+        shutil.rmtree(os.path.join(self.root, self.archived))
+        # (ii) A file in the set-aside folder cannot be removed: the next
+        # start removes the rest.
+        self.archived = self.new_project("Archived again", targets=4)
+        status, answer = self.track("archive_project", project_id=self.archived)
+        self.assertEqual(status, 200, answer)
+        self.archive_id = answer["id"]
+        with self.store_os("remove", self.failing()):
+            status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "pending"), answer)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, self.archived + ".deleting")))
+        self.restart()
+        self.assertEqual(self.project_files(self.archived), {})
+        self.assertEqual(self.archive_ids(), [])
+        self.assertEqual(self.store._blocked, set())
+
+    def test_a_failure_before_the_publication_keeps_archive_and_sets(self):
+        self.with_sets()
+        folder = self.project_files(self.archived)
+        temporary = self.tracker.archive_index_path + ".tmp"
+
+        def no_space(path, mode="r", *args, **kwargs):
+            if str(path) == temporary and "w" in mode:
+                raise OSError(28, "no space")
+            return _real_open(path, mode, *args, **kwargs)
+
+        web.log.reset_mock()
+        with mock.patch.object(tracking.archive, "open", no_space, create=True):
+            self.assert_error(self.track("delete_archive", archive_id=self.archive_id),
+                              507, "tracking_storage_failed")
+        self.assertIn("ERROR", [entry[0][0] for entry in web.log.call_args_list])
+        self.assertEqual(self.archive_ids(), [self.archive_id])
+        status, answer = self.track("verify_archive", archive_id=self.archive_id)
+        self.assertEqual((status, answer["error"]), (200, "archive_missing"), answer)
+        self.assertEqual(self.project_files(self.archived), folder)
+        self.assertFalse(os.path.exists(os.path.join(self.root, self.archived + ".deleting")))
+        # A second deletion finishes the job.
+        status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "done"), answer)
+        self.assertEqual(self.project_files(self.archived), {})
+
+    def test_an_index_read_back_that_is_no_object_answers_507(self):
+        # The read-back of the new index is no JSON, or JSON without an object: a
+        # storage failure (507), not a request error; the archive stays listed.
+        self.with_sets()
+        temporary = self.tracker.archive_index_path + ".tmp"
+        for text in ('{"kind', "[]"):
+            with self.subTest(text=text):
+                def read_back(path, mode="r", *args, **kwargs):
+                    if str(path) == temporary and "r" in mode:
+                        return io.StringIO(text)
+                    return _real_open(path, mode, *args, **kwargs)
+
+                with mock.patch.object(tracking.archive, "open", read_back, create=True):
+                    self.assert_error(self.track("delete_archive",
+                                                 archive_id=self.archive_id),
+                                      507, "tracking_storage_failed")
+                self.assertEqual(self.archive_ids(), [self.archive_id])
+        status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(self.archive_ids(), [])
+
+    def test_an_unclear_index_answers_503_and_blocks_archive_writes(self):
+        self.with_sets()
+        folder = self.project_files(self.archived)
+        index = self.tracker.archive_index_path
+        state = {"broken": True}
+        # (i) The old index cannot move to .previous, and the reload cannot read it.
+        with self.archive_os("rename", self.failing(), index), self.index_reads(state):
+            self.assert_error(self.track("delete_archive", archive_id=self.archive_id),
+                              503, "tracking_storage_failed")
+            self.assertIs(self.tracker.archives_unverified, True)
+            self.assertEqual(self.project_files(self.archived), folder)
+            self.assertEqual(self.archive_ids(), [self.archive_id])
+            files = sorted(os.listdir(self.tracker.archive_dir))
+            self.assert_error(self.track("archive_project", project_id=self.pid), 503,
+                              "tracking_storage_failed")
+            self.assertEqual(sorted(os.listdir(self.tracker.archive_dir)), files)
+            self.assertTrue(self.live())
+        state["broken"] = False
+        status, answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "done"), answer)
+        self.assertIs(self.tracker.archives_unverified, False)
+        self.assertEqual(self.project_files(self.archived), {})
+        # (ii) A start with only the temporary index and a failing promotion.
+        status, answer = self.track("archive_project", project_id=self.neighbour)
+        self.assertEqual(status, 200, answer)
+        os.rename(index, index + ".tmp")
+        data = self.file_bytes(index + ".tmp")
+        with self.archive_os("rename", self.failing(), index + ".tmp"):
+            self.restart()
+            self.assertEqual(self.archive_ids(), [answer["id"]])
+            self.assert_error(self.track("archive_project", project_id=self.pid), 503,
+                              "tracking_storage_failed")
+            self.assertTrue(self.live())
+        self.assertEqual(self.file_bytes(index + ".tmp"), data)
+        self.assertFalse(os.path.exists(index))
+
+    def test_a_stale_archive_list_is_read_again_before_the_ownership_check(self):
+        # Fix wave: the publication without A succeeds, the read-back fails (RAM [A, B],
+        # flash [B], one project ID); deleting B reads the index again before it asks
+        # who else owns the sets, so the folder goes with the last archive.
+        self.with_sets()
+        first = self.archive_id
+        # Keep the first archive via a cleanup failure to exercise multiple owners.
+        with mock.patch.object(self.tracker, "delete_archive", side_effect=OSError(5, "cleanup")):
+            status, answer = self.track("reactivate_archive", archive_id=first)
+        self.assertEqual(status, 200, answer)
+        self.assertTrue(answer["cleanup_pending"])
+        status, answer = self.track("archive_project", project_id=self.archived)
+        self.assertEqual(status, 200, answer)
+        second = answer["id"]
+        self.assertTrue(self.project_files(self.archived))
+        index = self.tracker.archive_index_path
+        state = {"broken": True}
+
+        def renames_then_fails(real, source, target):
+            real(source, target)
+            raise OSError(5, "io")
+
+        web.log.reset_mock()
+        with self.archive_os("rename", renames_then_fails, index + ".tmp"), \
+                self.index_reads(state):
+            self.assert_error(self.track("delete_archive", archive_id=first), 503,
+                              "tracking_storage_failed")
+        self.assertIs(self.tracker.archives_unverified, True)
+        self.assertEqual([item["id"] for item in self.tracker.archives], [first, second])
+        # A 503 is no persist failure: nothing is logged as ERROR.
+        self.assertNotIn("ERROR", [entry[0][0] for entry in web.log.call_args_list])
+        state["broken"] = False
+        status, answer = self.track("delete_archive", archive_id=second)
+        self.assertEqual((status, answer["stakeout_cleanup"]), (200, "done"), answer)
+        self.assertIs(self.tracker.archives_unverified, False)
+        self.assertEqual(self.archive_ids(), [])
+        self.assertEqual(self.project_files(self.archived), {})
+        self.assertEqual(self.unowned(), 0)
+
+    def test_an_unreadable_index_at_start_up_blocks_archive_writes(self):
+        # Fix wave: a start that cannot read the index leaves it unverified; archive
+        # writes answer 503 until a re-read works, then the index keeps every entry.
+        self.with_sets()
+        status, answer = self.track("archive_project", project_id=self.neighbour)
+        self.assertEqual(status, 200, answer)
+        archived = [self.archive_id, answer["id"]]
+        state = {"broken": True}
+        with self.index_reads(state), mock.patch.object(tracking.archive, "log",
+                                                        create=True) as logged:
+            self.restart()
+            self.assertIs(self.tracker.archives_unverified, True)
+            self.assertIn(mock.call("WARN", "TRACK", "Archive index unreadable at start-up; "
+                                    "archive actions answer 503 until it is read again."),
+                          logged.call_args_list)
+            files = sorted(os.listdir(self.tracker.archive_dir))
+            index = self.file_bytes(self.tracker.archive_index_path)
+            self.assert_error(self.track("archive_project", project_id=self.pid), 503,
+                              "tracking_storage_failed")
+            self.assert_error(self.track("delete_archive", archive_id=archived[0]), 503,
+                              "tracking_storage_failed")
+            self.assertEqual(sorted(os.listdir(self.tracker.archive_dir)), files)
+            self.assertEqual(self.file_bytes(self.tracker.archive_index_path), index)
+            self.assertTrue(self.live())
+        state["broken"] = False
+        with mock.patch.object(tracking.archive, "log", create=True) as logged:
+            status, answer = self.track("archive_project", project_id=self.pid)
+        self.assertEqual(status, 200, answer)
+        self.assertIs(self.tracker.archives_unverified, False)
+        self.assertIn(mock.call("INFO", "TRACK", "Archive index read again; archive actions "
+                                "are available."), logged.call_args_list)
+        self.assertEqual(self.archive_ids(), archived + [answer["id"]])
+        self.restart()
+        self.assertEqual(self.archive_ids(), archived + [answer["id"]])
+
+    def test_an_archive_deletion_measures_the_flash_after_its_answer(self):
+        self.with_sets()
+        order = []
+        send, capacity = web._send_json, self.tracker.storage_capacity
+
+        def answer(writer, payload, *args, **kwargs):
+            order.append("answer")
+            return send(writer, payload, *args, **kwargs)
+
+        def measured(*args, **kwargs):
+            order.append(kwargs)
+            return capacity(*args, **kwargs)
+
+        with mock.patch.object(web, "_send_json", answer), \
+                mock.patch.object(self.tracker, "storage_capacity", measured):
+            status, _answer = self.track("delete_archive", archive_id=self.archive_id)
+        self.assertEqual(status, 200)
+        self.assertNotIn({"force": True}, order[:order.index("answer")])
+        self.assertEqual(order[order.index("answer"):], ["answer", {"force": True}])
+
+    def test_a_power_loss_at_any_step_of_an_archive_deletion_converges(self):
+        class PowerLoss(BaseException):
+            pass
+
+        files, _others = self.with_sets()
+        neighbour = self.project_files(self.neighbour)
+        readme = self.file_bytes(os.path.join(self.root, "readme.txt"))
+        folder = self.project_files(self.archived)
+        steps = [(name, when) for name in ("archive_remove", "index_backup", "index_rename",
+                                           "folder_rename")
+                 for when in ("before", "after")]
+        steps += [(name, when) for name in ["remove"] * len(folder) + ["rmdir"]
+                  for when in ("before", "after")]
+        kept = steps[:1]
+        missing = steps[1:3]
+        unowned = steps[3:7]
+        counts = {}
+        for index, (name, when) in enumerate(steps):
+            nth = sum(1 for step in steps[:index] if step == (name, when))
+            with self.subTest(step=name, when=when, nth=nth):
+                if index:
+                    self.archived = self.new_project("Archived %d" % index, targets=4)
+                    status, answer = self.track("archive_project", project_id=self.archived)
+                    self.assertEqual(status, 200, answer)
+                    self.archive_id = answer["id"]
+                folder = self.project_files(self.archived)
+                archive_path = self.archive_file()
+                index_path = self.tracker.archive_index_path
+                counts.clear()
+
+                def dying(label):
+                    def call(real, *args):
+                        counts[label] = counts.get(label, 0) + 1
+                        if label == name and counts[label] == nth + 1:
+                            if when == "after":
+                                real(*args)
+                            raise PowerLoss()
+                        return real(*args)
+                    return call
+
+                with self.archive_os("remove", dying("archive_remove"), archive_path), \
+                        self.archive_os("rename", dying("index_backup"), index_path), \
+                        self.archive_os("rename", dying("index_rename"), index_path + ".tmp"), \
+                        self.store_os("rename", dying("folder_rename")), \
+                        self.store_os("remove", dying("remove")), \
+                        self.store_os("rmdir", dying("rmdir")):
+                    with self.assertRaises(PowerLoss):
+                        asyncio.run(web._delete_archive(self.archive_id))
+                self.restart()
+                listed = self.archive_id in self.archive_ids()
+                if (name, when) in kept:
+                    self.assertTrue(listed)
+                    status, answer = self.track("verify_archive", archive_id=self.archive_id)
+                    self.assertEqual((status, answer["valid"]), (200, True), answer)
+                    self.assertEqual(self.project_files(self.archived), folder)
+                elif (name, when) in missing:
+                    self.assertTrue(listed)
+                    status, answer = self.track("verify_archive", archive_id=self.archive_id)
+                    self.assertEqual((status, answer["error"]), (200, "archive_missing"))
+                    self.assertEqual(self.project_files(self.archived), folder)
+                elif (name, when) in unowned:
+                    self.assertFalse(listed)
+                    self.assertEqual(self.project_files(self.archived), folder)
+                    self.assertEqual(self.unowned(), 1)
+                    # Removed by hand (no tool does yet): count again.
+                    shutil.rmtree(os.path.join(self.root, self.archived))
+                    self.progress.forget_all()
+                else:
+                    self.assertFalse(listed)
+                    self.assertEqual(self.project_files(self.archived), {})
+                if listed:
+                    status, answer = self.track("delete_archive", archive_id=self.archive_id)
+                    self.assertEqual((status, answer["stakeout_cleanup"]), (200, "done"),
+                                     answer)
+                self.assertNotIn(self.archive_id, self.archive_ids())
+                self.assertFalse(os.path.exists(archive_path))
+                self.assertEqual(self.project_files(self.archived), {})
+                self.assertEqual(self.unowned(), 0)
+                self.assertEqual(self.project_files(), files)
+                self.assertEqual(self.project_files(self.neighbour), neighbour)
+                self.assertEqual(self.file_bytes(os.path.join(self.root, "readme.txt")),
+                                 readme)
+                self.assertEqual(self.store._blocked, set())
+
     # --- session and CSRF -------------------------------------------------
 
     def test_session_and_csrf_are_enforced(self):
@@ -3431,15 +3725,6 @@ class TestStakeoutHttp(StakeoutHttpFixture, unittest.TestCase):
                               401, "admin_session_required")
 
 
-class EventWriter(BufferedWriter):
-    """The event stream test writer, reached on the STA address of the test device."""
-
-    def get_extra_info(self, key):
-        if key == "peername":
-            return ("203.0.113.10", 43210)
-        if key == "sockname":
-            return ("203.0.113.20", 80)
-        return None
 
 
 class TestEventsEndpoint(unittest.TestCase):
@@ -3827,7 +4112,7 @@ class TestEventsEndpoint(unittest.TestCase):
 
     def test_events_route_is_read_only(self):
         self.assertEqual(web_routing.ROUTES["/api/events"], web_routing._GET)
-        self.assertIn("/api/events", web.READ_ONLY_ROUTES)
+        self.assertEqual(web_routing.ROUTES["/api/events"][0], ("GET", "HEAD"))
         cookie, csrf, _token = self.login()
 
         async def run():

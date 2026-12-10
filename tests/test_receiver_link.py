@@ -1,51 +1,29 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Receiver UART silence: link state, one log line per transition, GNSS loop wiring."""
+
+from receiver_link_fixtures import (
+    CHUNK,
+    Clock,
+    FreshApp,
+    GGA,
+    Queue,
+    StopAfter,
+    time_diff,
+    wrapping_diff
+)
 import asyncio
 import unittest
 from unittest import mock
 
-import support
-from support import gnss, state, sentence
+from support import gnss, state
 
 
-GGA = sentence("GNGGA,120000.00,5000.0000000,N,00800.0000000,E,1,10,1.0,100.0,M,47.0,M,,")
-RMC = sentence("GNRMC,120000.00,A,5000.0000000,N,00800.0000000,E,0.0,0.0,080926,,,A")
-CHUNK = (GGA + "\r\n" + RMC + "\r\n").encode()
 
 
-def wrapping_diff(period):
-    """ticks_diff of a tick counter with the given period (MicroPython semantics)."""
-    return lambda a, b: (a - b + period // 2) % period - period // 2
 
 
-def time_diff(a, b, period):
-    return wrapping_diff(period)(a, b)
 
 
-class FreshApp:
-    """A newly constructed AppState as state.app and gnss.app, with log and recorder spies."""
-
-    def setUp(self):
-        self.addCleanup(mock.patch.stopall)
-        self.log = support.patch_module_global("state", "log").start()
-        self.recorder = mock.Mock()
-        mock.patch.dict(state._instances, {"field_diagnostics": self.recorder}).start()
-        self.use_fresh_app()
-
-    def use_fresh_app(self):
-        """Start over with another fresh AppState (also between subtests)."""
-        self.app = state.AppState()
-        mock.patch.object(state, "app", self.app).start()
-        mock.patch.object(gnss, "app", self.app).start()
-        self.log.reset_mock()
-        self.recorder.reset_mock()
-
-    def levels(self, level):
-        return [call for call in self.log.call_args_list if call.args[0] == level]
-
-    def link_events(self):
-        return [call.args for call in self.recorder.event.call_args_list
-                if call.args[0] == "receiver_link"]
 
 
 class TestReceiverLinkState(FreshApp, unittest.TestCase):
@@ -90,6 +68,18 @@ class TestReceiverLinkState(FreshApp, unittest.TestCase):
             self.assertEqual(self.app.check_receiver_link(now + 50), "ok")
         self.assertEqual(len(self.log.call_args_list), 2)
         self.assertEqual(len(self.link_events()), 2)
+
+    def test_each_silence_is_counted_for_the_route_guard(self):
+        # #129: the route startup guard tells a receiver reset (silence) from an
+        # event-loop stall (no silence) by this count.
+        self.assertEqual(self.app.receiver_silences, 0)
+        self.go_silent_from_boot()
+        self.assertEqual(self.app.receiver_silences, 1)
+        self.app.note_uart_data(13050)
+        self.assertEqual(self.app.check_receiver_link(13100), "ok")
+        self.assertEqual(self.app.receiver_silences, 1)
+        self.assertEqual(self.app.check_receiver_link(16100), "silent")
+        self.assertEqual(self.app.receiver_silences, 2)
 
     def test_regular_data_never_logs(self):
         self.app.start_receiver_watch(0)
@@ -160,41 +150,10 @@ class TestReceiverLinkState(FreshApp, unittest.TestCase):
         self.assertEqual(len(self.levels("INFO")), 1)
 
 
-class Clock:
-    """ticks_ms that advances by a fixed step on every reading."""
-
-    def __init__(self, start=0, step=7, period=None):
-        self.now, self.step, self.period = start, step, period
-
-    def advance(self, ms):
-        self.now += ms
-
-    def peek(self):
-        return self.now % self.period if self.period else self.now
-
-    def ticks_ms(self):
-        self.now += self.step
-        return self.peek()
 
 
-class StopAfter:
-    """sleep_ms/sleep double: advances the clock and stops the loop on a condition."""
-
-    def __init__(self, stop, clock, advance_ms, done):
-        self.stop, self.clock, self.advance_ms, self.done = stop, clock, advance_ms, done
-        self.calls = 0
-
-    async def __call__(self, delay):
-        self.calls += 1
-        self.clock.advance(self.advance_ms)
-        if self.done(self):
-            self.stop.set()
-        await asyncio.sleep(0)
 
 
-class Queue:
-    def put_nowait(self, data): return True
-    def qsize(self): return 0
 
 
 class TestGnssLoopReceiverLink(FreshApp, unittest.IsolatedAsyncioTestCase):
@@ -280,6 +239,20 @@ class TestGnssLoopReceiverLink(FreshApp, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checked[-1][0], "ok")
         self.assertEqual(self.app.receiver_link(clock.peek()), "ok")
         self.assertEqual(self.levels("WARN"), [])
+
+    async def test_gga_hands_the_silence_count_to_the_route_guard(self):
+        clock = Clock(start=10000)
+        self.app.start_receiver_watch(0)
+        self.app.note_uart_data(0)
+        self.app.receiver_silences = 3
+        uart = gnss.UART()
+        uart.rx.extend((GGA + "\r\n").encode())
+        sleeper = StopAfter(self.stop, clock, 1, lambda s: True)
+        with mock.patch.object(gnss.RouteStartupGuard, "check", autospec=True,
+                               return_value=True) as check:
+            await self.run_loop(clock, uart, sleep_ms=sleeper)
+        self.assertEqual(check.call_count, 1)
+        self.assertEqual(check.call_args.args[4], 3)
 
     async def test_empty_reads_do_not_count_as_data(self):
         clock = Clock(start=0)

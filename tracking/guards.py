@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Storage guards and the errors of the survey store."""
-import os
+from fsutil import random_token
 
 
 _STORAGE_BUSY_MESSAGES = {
@@ -43,9 +43,36 @@ class UndoCandidateChanged(ValueError):
         super().__init__("The last recorded point changed. Nothing was removed.")
 
 
+class SurveyLoadError(ValueError):
+    """A survey load step failed; cause names it in tracking_startup (#134 D2)."""
+
+    def __init__(self, cause, message):
+        super().__init__(message)
+        self.cause = cause
+
+
+class PointStoreBehind(ValueError):
+    """A checkpoint candidate failed its deficit check: the point store lacks points."""
+
+
+class ReactivationUnavailable(RuntimeError):
+    """Committed project metadata cannot be read; stop boot without quarantine."""
+
+
+class ArchiveNotFound(ValueError):
+    """No archive with the given ID is indexed (404 archive_not_found)."""
+
+    def __init__(self, message="Archive not found."):
+        super().__init__(message)
+
+
+class ArchiveIndexUnavailable(OSError):
+    """The archive index cannot be read or promoted; archive mutations wait (503)."""
+
+
 # RAM only: tells one survey inventory from the next (boot, restore); never stored (#21c).
 def _new_inventory_epoch():
-    return "".join("%02x" % byte for byte in os.urandom(4))
+    return random_token(4)
 
 
 def _storage_busy(code):
@@ -87,6 +114,8 @@ class _MaintenanceGuard:
         self._token = None
         self._depth_taken = False
         self.entered = False
+        # Whether this guard wrote its progress into operation_progress (rc21, C2).
+        self.published = False
 
     async def __aenter__(self):
         import uasyncio as asyncio
@@ -113,6 +142,7 @@ class _MaintenanceGuard:
             tracker.storage_busy = True
             if self._progress is not None:
                 tracker.operation_progress.update(self._progress)
+                self.published = True
             if parent is None:
                 while tracker.storage_readers:
                     await asyncio.sleep_ms(20)

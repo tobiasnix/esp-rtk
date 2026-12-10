@@ -5,12 +5,12 @@ import re
 import subprocess
 import unittest
 
-from test_navigation import ROUTE_PREFIXES, run_app_node
-from test_ui import GATE_DECLARATION_PREFIXES
+from app_source import APP_JS_TEXT
+from navigation_fixtures import LIVE_TRANSPORT_PREFIXES, ROUTE_PREFIXES, run_app_node
+from ui_fixtures import GATE_DECLARATION_PREFIXES, tr_stub
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as source:
-    APP_JS = source.read()
+APP_JS = APP_JS_TEXT  # the bundle before the build's indent strip (tests/app_source.py)
 with open(os.path.join(ROOT, "app.css"), encoding="utf-8") as source:
     APP_CSS = source.read()
 # The merge commit of Task 0: src/40-tracking-actions.js must stay byte-identical to it (E9), apart from the one call
@@ -45,81 +45,62 @@ class DeadLayersTest(unittest.TestCase):
         self.assertIn("captureAction(", start)
 
 
-# E7: the Measure screen renders through one updateStatus made of named steps in the former layer order.
-UPDATE_STATUS_STEPS = ("renderStatusCore(live)", "renderStartupBlock(live)", "renderStatusExtras(live)",
-                       "applyLiveFreshness(live)", "placeFeedbackSlots(live)", "renderFieldSummary(live)")
-
-
+# E7: one owner-fenced Measure wrapper; native core owns its inner presentation.
 class UpdateStatusStepsTest(unittest.TestCase):
     def test_update_status_is_one_function(self):
         self.assertIsNone(re.search(r"^updateStatus=function", APP_JS, re.M))
         for layer in ("const updateStatusBase=", "const updateStatusGate=", "const updateStatusFresh="):
             self.assertNotIn(layer, APP_JS)
-        lines = [line for line in APP_JS.split("\n") if line.startswith("function updateStatus(")]
-        self.assertEqual(len(lines), 1)
-        positions = [lines[0].find(step) for step in UPDATE_STATUS_STEPS]
-        self.assertNotIn(-1, positions, "every step is called")
-        self.assertEqual(positions, sorted(positions), "steps run in the former layer order")
+        wrapper=block_of("function updateStatus(")
+        self.assertEqual(len(re.findall(r"^function updateStatus\(",APP_JS,re.M)),1)
+        self.assertEqual(wrapper.count("renderStatusCore(live,now)"),1)
+        self.assertEqual(wrapper.count("placeFeedbackSlots(live)"),1)
+        self.assertLess(wrapper.index("renderStatusCore(live,now)"),wrapper.index("placeFeedbackSlots(live)"))
 
     def test_update_status_runs_every_step_in_order(self):
-        stubs = r"""
-let statusRefs = {};
-const calls = [];
-function renderStatusCore(live) { calls.push("core"); }
-function renderStartupBlock(live) { calls.push("startup"); return live.startup; }
-function renderStatusExtras(live) { calls.push("extras"); }
-function applyLiveFreshness(live) { calls.push("freshness"); }
-function placeFeedbackSlots(live) { calls.push("feedback"); }
-function renderFieldSummary(live) { calls.push("summary"); }
+        stubs=r"""
+const owner=new AbortController();let statusRefs={signal:owner.signal};const calls=[];
+function renderStatusCore(live,now){calls.push(["core",live.name,now]);}
+function placeFeedbackSlots(live){calls.push(["feedback",live.name]);}
 """
-        body = r"""
-const run = live => { calls.length = 0; updateStatus(live); return calls.slice(); };
-eq("storage ready", run({startup: false}), ["core", "startup", "extras", "freshness", "feedback", "summary"]);
-eq("storage starting", run({startup: true}), ["core", "startup", "freshness", "feedback", "summary"]);
-statusRefs = null;
-eq("no measure screen", run({startup: false}), []);
+        body=r"""
+for(const name of ["ready","loading","error"]){calls.length=0;updateStatus({name},123);
+ eq(name+" order and payload",calls,[["core",name,123],["feedback",name]]);}
+owner.abort();calls.length=0;updateStatus({name:"late"},124);eq("aborted owner renders nothing",calls,[]);
+statusRefs=null;updateStatus({name:"absent"},125);eq("no Measure owner renders nothing",calls,[]);
 """
-        try:
-            out = run_app_node(("function updateStatus(",), body, stubs)
-        except AssertionError as error:
-            lines = str(error).strip().splitlines()
-            self.fail("expected order core, startup, extras, freshness, feedback, summary; got: %s"
-                      % next((line for line in lines if "Error" in line), lines[-1] if lines else "no output"))
-        self.assertEqual(out["failures"], [])
+        self.assertEqual(run_app_node(("function updateStatus(",),body,stubs)["failures"],[])
 
     def test_startup_block_only_for_unready_storage(self):
-        stubs = r"""
-let statusRefs = null;
-const cleared = [];
-function clearActionBar(bar) { cleared.push(bar.name); bar.children.length = 0; }
-function h(tag, attrs) { return {tag, attrs}; }
-function localText(text) { return text; }
-const freshRefs = () => ({hero: {className: "readiness-hero ready"}, title: {textContent: "T"},
-  subtitle: {textContent: "S"}, actions: {name: "actions", children: ["button"], append(node) { this.children.push(node); }}});
+        stubs=r"""
+let lastValues=null;const localText=value=>value,tr=(key,fallback)=>fallback,measureText=(key,values)=>{lastValues=values;return key;};
+let measurementCancelPending=false,measurementRequestActive=false;const feedbackItems=[];
+const store={state:{live:{active_project:{id:"p1"},capacity:{level:"ok"}}}};
+const document={activeElement:null},transportLost=()=>false,captureLocked=()=>false,fieldAwaitingFreshLive=()=>false,fieldSyncModeSwitch=()=>{},
+ gateHeadline=()=>null,gateRows=()=>[],measurementApproved=()=>true,storageBlocked=()=>false;
+const toggles=()=>({hidden:false,toggleAttribute(name,value){this[name]=value;}});
+const bar=Object.assign(toggles(),{children:[],querySelector(){return null;},update(model){this.children=model.buttons;}});
+const ui={button(kind,options){return{dataset:{},attrs:{},model:options,disabled:false,
+ update(next){Object.assign(this.model,next,{reasonValues:next.reason?lastValues:null});this.disabled=next.disabled;},dispose(){},
+ getAttribute(name){return this.attrs[name];},setAttribute(name,value){this.attrs[name]=value;}};}};
+const statusRefs={signal:new AbortController().signal,actionButtons:new Map()};
 """
-        body = r"""
-const hint = "Measurement actions unlock when survey storage is ready.";
-for (const [name, live] of [["ready", {tracking_startup: {state: "ready"}}], ["absent", {}]]) {
-  statusRefs = freshRefs();
-  eq(name + " result", renderStartupBlock(live), false);
-  eq(name + " hero", statusRefs.hero.className, "readiness-hero ready");
-  eq(name + " title", statusRefs.title.textContent, "T");
-  eq(name + " actions", statusRefs.actions.children, ["button"]);
-}
-eq("nothing cleared", cleared, []);
-statusRefs = freshRefs();
-eq("loading result", renderStartupBlock({tracking_startup: {state: "loading"}}), true);
-eq("loading hero", statusRefs.hero.className, "readiness-hero blocked");
-eq("loading title", statusRefs.title.textContent, "Loading survey storage");
-eq("loading subtitle", statusRefs.subtitle.textContent, hint);
-eq("loading cleared", cleared, ["actions"]);
-eq("loading hint", statusRefs.actions.children.map(node => node.tag ? [node.tag, node.attrs.text] : node), [["p", hint]]);
-statusRefs = freshRefs();
-eq("error result", renderStartupBlock({tracking_startup: {state: "error"}}), true);
-eq("error title", statusRefs.title.textContent, "Survey storage unavailable");
+        body=r"""
+const model={reason:null,buttons:[{id:"start-line",kind:"primary",label:"Start",disabled:false},
+ {id:"object-point",kind:"secondary",label:"Point",disabled:false}]};
+renderActionBar(bar,model);const original=bar.children.slice();
+for(const state of ["loading","error"]){store.state.live.tracking_startup={state};renderActionBar(bar,model);
+ eq(state+" bar hidden",bar.hidden,true);eq(state+" all writes locked",bar.children.map(n=>n.disabled),[true,true]);
+ eq(state+" original controls retained",bar.children.every((n,i)=>n===original[i]),true);
+ eq(state+" every locked button names the storage",bar.children.map(n=>n.model.reason),["locked","locked"]);
+ eq(state+" the reason text",bar.children.map(n=>n.model.reasonValues),[{reason:"Loading survey storage"},{reason:"Loading survey storage"}]);}
+for(const startup of [{state:"ready"},undefined]){store.state.live.tracking_startup=startup;renderActionBar(bar,model);
+ eq("ready bar shown",bar.hidden,false);eq("ready controls unlock",bar.children.map(n=>n.disabled),[false,false]);
+ eq("ready original controls",bar.children.every((n,i)=>n===original[i]),true);}
+model.buttons[1].disabled=true;renderActionBar(bar,model);
+ eq("a server-model lock remains",["start-line","object-point"].map(id=>bar.children.find(n=>n.dataset.action===id).disabled),[false,true]);
 """
-        out = run_app_node(("function renderStartupBlock(",), body, stubs)
-        self.assertEqual(out["failures"], [])
+        self.assertEqual(run_app_node(("const measurePut=","function renderActionBar("),body,stubs)["failures"],[])
 
 
 def app_line(prefix):
@@ -160,20 +141,48 @@ bindLive(gone.signal, () => { late += 1; });
 acceptLive({revision: 9});
 eq("a binding of an aborted signal never runs", late, 0);
 """
-        out = run_app_node(("const liveBindings=", "function bindLive(", "function renderLiveBindings(",
+        out = run_app_node(LIVE_TRANSPORT_PREFIXES + ("const liveBindings=", "function bindLive(", "function renderLiveBindings(",
                             "function acceptLive("), body, stubs)
+        self.assertEqual(out["failures"], [])
+
+    def test_poll_preserves_single_adoption_fences_and_conservatively_ages_history(self):
+        stubs = r"""
+let now=1000,requestSerial=0,pollBusy=false,measurementRequestActive=false,answer;
+let activeController=new AbortController();const store={state:{live:null}},adopted=[];
+const performance={now:()=>now},document={hidden:false},navigator={onLine:true};
+const restartHoldActive=()=>false,setConnection=()=>{};
+const api={json:()=>new Promise(resolve=>{answer=resolve;})};
+const acceptLive=live=>adopted.push(live);
+"""
+        body = r"""
+const frame={current_fix:{previous_receiver_accuracy:{age_ms:500,horizontal_sigma_m:.123,altitude_sigma_m:.234}}};
+let run=pollLive();now+=750;answer(frame);await run;
+eq("one adoption",adopted.length,1);
+eq("whole HTTP duration ages prior estimate",adopted[0].current_fix.previous_receiver_accuracy.age_ms,1250);
+eq("response object unchanged",frame.current_fix.previous_receiver_accuracy.age_ms,500);
+eq("copy preserves estimate provenance",adopted[0].current_fix.previous_receiver_accuracy.horizontal_sigma_m,.123);
+for(const fence of ["abort","superseded","reordered"]){
+ const before=adopted.length;activeController=new AbortController();store.state.live=null;
+ run=pollLive();if(fence==="abort")activeController.abort();
+ if(fence==="superseded")requestSerial++;
+ if(fence==="reordered")store.state.live={revision:20};
+ now+=250;answer({...frame,revision:19});await run;
+ eq(fence+" rejects late adoption",adopted.length,before);eq(fence+" releases poll owner",pollBusy,false);
+}
+"""
+        out = run_app_node(("function agePreviousAccuracy(", "function livePollStillCurrent(",
+                            "async function pollLive("), body, stubs, asynchronous=True)
         self.assertEqual(out["failures"], [])
 
     def test_poll_and_map_use_accept_live(self):
         poll = app_line("async function pollLive(")
-        self.assertIn("acceptLive(live)", poll)
         self.assertNotIn("updateStatus(", poll)
         self.assertNotIn("store.set({live})", poll)
         with open(os.path.join(ROOT, "src", "70-project-detail.js"), encoding="utf-8") as source:
             detail = source.read()
         self.assertIn("acceptLive(next)", detail)
         self.assertNotIn("store.set({live:next})", detail)
-        self.assertIn("bindLive(signal,measureLiveBinding)", app_line("async function mountMeasure("))
+        self.assertIn("bindLive(ctx.signal,measureLiveBinding)", app_line("const measureFieldProvider="))
         known = subprocess.run(["git", "cat-file", "-e", TASK0_SHA + "^{commit}"], cwd=ROOT, capture_output=True)
         if known.returncode != 0:
             self.skipTest("the Task 0 commit is not in this checkout")
@@ -183,14 +192,24 @@ eq("a binding of an aborted signal never runs", late, 0);
             now = source.read()
         renew = b"if(!delta)return result;invalidateLive();"
         self.assertEqual(now.count(renew), 1)
-        self.assertEqual(now.replace(renew, b"if(!delta)return result;"), before,
-                         "src/40-tracking-actions.js stays unchanged (E9) apart from the #27 renewal")
+        # #94 changes storage action deadlines and adds persistent reactivation
+        # progress; measurement handling and mutation freshness stay identical.
+        # EOF separator ownership changed in #87; the assembled asset is
+        # byte-identical and every byte of measurement handling stays pinned.
+        # #61 replaces measurement presentation and read adoption; actual write/return contract
+        # and all nonpresentation functions are protected in test_ui_measuring.
+        self.assertIn(b'trackingAction(action,Object.assign({},values,{samples}),qualityMode?null:125000,fence)', now)
+        self.assertIn(b'if(measurementCancelled(error))return null;', now)
+        mutation = next(line for line in now.splitlines() if line.startswith(b"function applyTrackingMutation"))
+        original = next(line for line in before.splitlines() if line.startswith(b"function applyTrackingMutation"))
+        self.assertEqual(mutation.replace(renew, b"if(!delta)return result;"), original)
+
 
 
 # Measure action model (E8): the gate helpers of app.js plus the model's own checks.
 MODEL_PREFIXES = GATE_DECLARATION_PREFIXES + (
     "const V2_DE=", "function localText(", "function measurementApproved(", "function storageBlocked(",
-    "function measurementPhaseText(", "function measurementTimeText(", "const formatClock=",
+    "const measuringNumber=",
     "function measureActionModel(")
 MODEL_FIXTURE = r"""
 const en = dict.en;
@@ -245,7 +264,6 @@ for (const [elapsed, hint] of [[3, null], [31, H30], [61, H60]]) {
   m = measureActionModel(fixture({active_line: recordingLine,
     measurement_progress: {active: true, phase: "collecting", collected: 2, total: 5, elapsed_sec: elapsed, rejected_samples: 1}}));
   eq("7 running " + elapsed + " s: hint", m.resume && m.resume.hint, hint);
-  eq("7 running " + elapsed + " s: summary", typeof (m.resume && m.resume.summary), "string");
   eq("7 running " + elapsed + " s: only danger stays free",
      m.buttons.map(item => [item.id, item.disabled]),
      [["add-vertex", true], ["object-point", true], ["line-state", true], ["finish-line", false], ["undo-last", false]]);
@@ -267,11 +285,13 @@ eq("8 another line changes the key", measureActionModel(other).key === measureAc
         stubs = r"""
 const camel = name => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const document = {activeElement: null};
+const statusRefs={signal:new AbortController().signal,barReason:{id:"current-reason"}};
+const store={state:{live:{active_project:{id:"p1"},system:{boot_id:"b1"},measurement_progress:{active:true}}}},transportLost=()=>false,localText=v=>v;
 let root = null;
 class El {
   constructor(tag) { Object.assign(this, {tagName: tag.toUpperCase(), children: [], parentNode: null, dataset: {}, attrs: {},
     className: "", disabled: false, hidden: false, own: "", listeners: {}}); }
-  get classList() { const el = this; return {contains: name => el.className.split(/\s+/).includes(name)}; }
+  get classList() { const el = this; return {contains: name => el.className.split(/\s+/).includes(name),add: name=>{if(!el.className.split(/\s+/).includes(name))el.className+=" "+name;}}; }
   get textContent() { return this.own + this.children.map(node => node.textContent).join(""); }
   set textContent(value) { this.children.forEach(node => { node.parentNode = null; }); this.children = []; this.own = String(value); }
   append(...nodes) { for (const node of nodes.flat()) { if (node.parentNode) node.remove(); node.parentNode = this; this.children.push(node); } }
@@ -280,6 +300,7 @@ class El {
   remove() { if (this.parentNode) { const list = this.parentNode.children; list.splice(list.indexOf(this), 1); this.parentNode = null; } }
   setAttribute(key, value) { if (key.startsWith("data-")) this.dataset[camel(key.slice(5))] = String(value); else this.attrs[key] = String(value); }
   getAttribute(key) { return key.startsWith("data-") ? this.dataset[camel(key.slice(5))] ?? null : this.attrs[key] ?? null; }
+  toggleAttribute(name,value) { if(value)this.setAttribute(name, "");else delete this.attrs[name];if(name==="hidden")this.hidden=!!value; }
   addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
   contains(node) { for (let item = node; item; item = item.parentNode) if (item === this) return true; return false; }
   get isConnected() { let node = this; while (node.parentNode) node = node.parentNode; return node === root; }
@@ -315,6 +336,8 @@ function h(tag, attrs, ...children) {
   return node;
 }
 function iconButton(label, handler, kind) { const node = h("button", {class: "btn " + (kind || "secondary"), text: label}); node.addEventListener("click", handler); return node; }
+const ui={button(kind,options){const node=iconButton(options.label,options.onActivate,kind);node.update=next=>{node.disabled=next.disabled;};node.dispose=()=>{};return node;}};
+function measurementProgressView({cancel}){const node=h("div",{class:"measuring-view"});node.append(cancel);const view={node,last:null,options:null,update(live,options){this.last=live;this.options=options;},dispose(){this.disposed=true;}};return view;}
 const MEASURE_ACTIONS = {};
 let cancelAnswer = null;
 const shownErrors = [];
@@ -322,69 +345,28 @@ function trackingAction(action) { return cancelAnswer.promise; }
 function showError(error) { shownErrors.push(error.message); }
 """
         body = r"""
-root = new El("body");
-const bar = h("div", {class: "field-actions"}), strip = h("div", {class: "capture-strip"});
-root.append(bar);
-bar.append(strip);
-const kinds = {"add-vertex": "primary", "object-point": "secondary", "line-state": "secondary", "finish-line": "danger", "undo-last": "danger ghost"};
-const model = (running, reason) => ({key: "line-l1", reason: reason || null,
-  buttons: Object.entries(kinds).map(([id, kind]) => ({id, label: id, kind, disabled: running && !kind.includes("danger")}))});
-const actions = () => bar.querySelectorAll(":scope > button");
-const H30 = "half a minute", H60 = "a minute";
-renderActionBar(bar, model(false));
-renderMeasurementResume(bar, null);
-const marked = actions();
-marked.forEach((node, index) => { node.__probe = index; });
-eq("five action buttons", marked.map(node => node.dataset.action), Object.keys(kinds));
-eq("the strip stays last", bar.children[bar.children.length - 1] === strip, true);
-const steps = [{summary: "s1", hint: null}, {summary: "s2", hint: H30}, {summary: "s3", hint: H60}];
-let cancel = null;
-steps.forEach((resume, index) => {
-  const name = "step " + (index + 2);
-  renderActionBar(bar, model(true));
-  renderMeasurementResume(bar, resume);
-  const blocks = bar.querySelectorAll(":scope > .measurement-resume");
-  eq(name + ": one resume block", blocks.length, 1);
-  eq(name + ": resume block first", bar.children[0] === blocks[0], true);
-  const block = blocks[0] || h("div", {});
-  const button = block.querySelector("button");
-  if (index === 0) cancel = button;
-  eq(name + ": same cancel button", button !== null && button === cancel, true);
-  eq(name + ": cancel button tagged", button && button.getAttribute("data-measurement-cancel"), "");
-  const summary = block.querySelector(".resume-summary"), hint = block.querySelector(".resume-hint");
-  eq(name + ": summary", summary && summary.textContent, resume.summary);
-  eq(name + ": hint", hint && (hint.hidden ? "hidden" : hint.textContent), resume.hint === null ? "hidden" : resume.hint);
-  eq(name + ": action buttons kept", actions().length === marked.length && marked.every((node, i) => actions()[i] === node), true);
-  eq(name + ": non-danger buttons locked", actions().map(node => node.disabled), [true, true, true, false, false]);
-  // Review #29b (2): the cancel button follows the state on every pass: locked while its request is pending, free again
-  // after a lost connection had locked it.
-  if (index === 0) eq("step 2: cancel free while no request is pending", cancel && cancel.disabled, false);
-  if (index === 0) measurementCancelPending = true;
-  if (index === 1) { eq("step 3: cancel locked while its request is pending", cancel && cancel.disabled, true); measurementCancelPending = false; if (cancel) cancel.disabled = true; }
-  if (index === 2) eq("step 4: cancel free again after a lock from outside", cancel && cancel.disabled, false);
-});
-if (cancel) { cancel.disabled = false; cancel.focus(); }
-renderActionBar(bar, model(false));
-renderMeasurementResume(bar, null);
-eq("step 5: resume block removed", bar.querySelectorAll(":scope > .measurement-resume").length, 0);
-eq("step 5: action buttons kept", actions().length === marked.length && marked.every((node, i) => actions()[i] === node), true);
-eq("step 5: action buttons free", actions().map(node => node.disabled), [false, false, false, false, false]);
-eq("step 5: focus on the first free action button", document.activeElement === marked[0], true);
-renderActionBar(bar, model(false, "Resume the line"));
-eq("reason added in place", (bar.querySelector(":scope > .action-reason") || {}).textContent, "Resume the line");
-eq("reason before the strip", bar.children.indexOf(bar.querySelector(":scope > .action-reason")) < bar.children.indexOf(strip), true);
-renderActionBar(bar, model(false));
-eq("reason removed in place", bar.querySelector(":scope > .action-reason"), null);
-eq("buttons kept with reason changes", marked.every((node, i) => actions()[i] === node), true);
-renderActionBar(bar, Object.assign(model(false), {key: "other"}));
-eq("a new key rebuilds the buttons", actions().some(node => marked.includes(node)), false);
-eq("a rebuild keeps the strip", bar.children[bar.children.length - 1] === strip, true);
-clearActionBar(bar);
-eq("clearing forgets the key", bar.dataset.actionKey, undefined);
+root=new El("body");const bar=h("div",{class:"field-actions"});root.append(bar);
+const first=h("button",{text:"Point"}),second=h("button",{text:"Finish"});bar.append(first,second);
+const steps=[{summary:"s1",hint:null},{summary:"s2",hint:"half a minute"},{summary:"s3",hint:"a minute"}];let cancel;
+for(const [index,resume]of steps.entries()){
+ renderMeasurementResume(bar,resume);const block=bar.querySelector(":scope > .measurement-resume"),button=block.querySelector("button");
+ if(!cancel)cancel=button;
+ eq("one current resume",bar.querySelectorAll(":scope > .measurement-resume").length,1);
+ eq("resume before actions",bar.children[0]===block,true);eq("same Cancel node",button===cancel,true);
+ eq("shared current device model",block.resumeView.last===store.state.live,true);
+ eq("actual hint",block.resumeView.options.hint,resume.hint);
+ if(index===0){eq("Cancel initially free",cancel.disabled,false);measurementCancelPending=true;}
+ if(index===1){eq("Cancel request stays locked",cancel.disabled,true);measurementCancelPending=false;cancel.disabled=true;}
+ if(index===2)eq("Cancel recovers after an external lock",cancel.disabled,false);
+ eq("original action nodes retained",bar.children.includes(first)&&bar.children.includes(second),true);
+}
+first.disabled=true;cancel.focus();renderMeasurementResume(bar,null);
+ eq("finished resume removed",bar.querySelector(":scope > .measurement-resume"),null);
+ eq("focus moves to first ENABLED action",document.activeElement===second,true);
+ eq("actions retained after removal",bar.children.length===2&&bar.children[0]===first&&bar.children[1]===second,true);
 """
-        out = run_app_node(("let measurementCancelPending=", "function renderMeasurementResume(", "function renderActionBar(",
-                            "function clearActionBar("), body, stubs)
-        self.assertEqual(out["failures"], [])
+        out=run_app_node(("let measurementCancelPending=","function renderMeasurementResume("),body,stubs)
+        self.assertEqual(out["failures"],[])
         # A click marks the request pending until it ends; a failure still shows its error.
         click = r"""
 root = new El("body");
@@ -436,14 +418,13 @@ for (const [start, now, expected] of [[0, 0, null], [0, 999, null], [0, 1000, 1]
         self.assertNotIn("setConnection(", cancel)
 
     def test_cancel_loading_only_for_the_current_route(self):
-        stubs = r"""
+        stubs = tr_stub(text=False) + r"""
 let activeController = null, renders = 0;
 const attrs = {}, shown = [];
 const main = {setAttribute(key, value) { attrs[key] = value; }};
 function replace(target, ...nodes) { shown.push(nodes); }
 function notice(text, kind) { return {notice: text, kind, attrs: {}, setAttribute(key, value) { this.attrs[key] = value; }}; }
 function iconButton(label, handler, kind) { return {button: label, handler, kind}; }
-function tr(key, fallback) { return fallback; }
 function renderRoute() { renders += 1; }
 """
         body = r"""
@@ -470,7 +451,7 @@ eq("a second cancel does nothing", shown.length, 1);
 
 # E1: the cache declarations of src/17-route-cache.js and the route helpers they key with.
 CACHE_PREFIXES = ROUTE_PREFIXES + ("const ROUTE_CACHE_LIMIT=", "const CACHED_VIEWS=", "const routeCache=",
-                                   "function cacheGet(", "function cachePut(", "function cacheForget(",
+                                   "function cacheKey(", "function cacheGet(", "function cachePut(", "function cacheForget(",
                                    "function forgetTrackingCache(")
 
 
@@ -479,7 +460,8 @@ class RouteCacheTest(unittest.TestCase):
 
     def test_route_cache_keys_and_limits(self):
         body = r"""
-const route = id => ({view: "project", path: "projects/" + id});
+// A route as resolveRoute builds it (#113 A1.3: the key of a project page comes from params.id).
+const route = id => ({view: "project", path: "projects/" + id, params: {id}});
 const stored = cachePut(route("p1"), 1);
 eq("cachePut returns the entry", Boolean(stored) && stored.data, 1);
 const hit = cacheGet(route("p1"));
@@ -499,10 +481,26 @@ eq("the key is the canonical path", cacheGet(resolveRoute("#projects/p2")) && ca
         out = run_app_node(CACHE_PREFIXES, body)
         self.assertEqual(out["failures"], [])
 
+    def test_project_focus_bookmarks_share_one_cache_entry(self):
+        # #113 A1.3 (R-83 Q3): projects/:id, .../lines, .../points, .../stakeout and (A2) .../import are one page and one
+        # cache entry; the LRU counts it once and forgetTrackingCache empties it.
+        body = r"""
+for (const hash of ["#projects/p1", "#projects/p1/lines", "#projects/p1/points", "#projects/p1/stakeout", "#projects/p1/import"]) cachePut(resolveRoute(hash), hash);
+eq("one entry per project page", [...routeCache.keys()], ["projects/p1"]);
+eq("every focus reads it", ["#projects/p1", "#projects/p1/points", "#projects/p1/stakeout"].map(hash => (cacheGet(resolveRoute(hash)) || {}).data), ["#projects/p1/import", "#projects/p1/import", "#projects/p1/import"]);
+for (let n = 2; n <= 6; n += 1) cachePut(resolveRoute("#projects/p" + n), n);
+cacheGet(resolveRoute("#projects/p1/lines")); cachePut(resolveRoute("#projects/p7"), 7);
+eq("the LRU counts the project once", [...routeCache.keys()], ["projects/p3", "projects/p4", "projects/p5", "projects/p6", "projects/p1", "projects/p7"]);
+forgetTrackingCache("p1");
+eq("forgetTrackingCache empties it", routeCache.has("projects/p1"), false);
+"""
+        out = run_app_node(CACHE_PREFIXES, body)
+        self.assertEqual(out["failures"], [])
+
     def test_route_cache_never_holds_live_views(self):
         body = r"""
-for (const view of ["device", "measure", "field-setup", "connections", "display", "diagnostics", "rtcm", "log", "console",
-                    "maintenance", "project-stakeout"]) {
+for (const view of ["device", "measure", "field-setup", "connections", "display", "diagnostics",
+                    "maintenance"]) {
   const route = {view, path: routeHash(view, {id: "p1"})};
   eq(view + ": not stored", cachePut(route, {kept: true}), null);
   eq(view + ": nothing comes back", cacheGet(route), null);
@@ -556,7 +554,6 @@ const same = {
   "gate deviations and warnings": t => { t.gate_deviations = [{key: "max_hdop"}]; t.config_warnings = ["x"]; },
   "a journal size within the shown 0.1 KB": t => { t.storage_bytes = 2050; },
   "more points in the only frame": (t, p1) => { t.projects[1].frames = {unknown: 9}; },
-  "archive size and time": (t, p1, a) => { a.size_bytes = 1000; a.archived_at = 500; },
 };
 for (const [name, change] of Object.entries(same)) eq(name + " keeps the signature", variant(change), base);
 const differs = {
@@ -575,6 +572,7 @@ const differs = {
   "an archive rename": (t, p1, a) => { a.name = "New"; },
   "an archive count": (t, p1, a) => { a.point_count = 5; },
   "an archive schema": (t, p1, a) => { a.schema_version = 4; },
+  "archive size and time": (t, p1, a) => { a.size_bytes = 1000; a.archived_at = 500; },
   "another archive": t => { t.archives.push({id: "arc-2", project_id: "p8", name: "Older", point_count: 1, line_count: 0, schema_version: 5}); },
 };
 for (const [name, change] of Object.entries(differs)) eq(name + " changes the signature", variant(change) !== base, true);
@@ -710,19 +708,22 @@ eq("(5b) the result", result, null);
     def test_mutations_forget_the_cache(self):
         # E4: each own mutation forgets after its successful write and before it navigates or renders the route again.
         cases = (
-            ("async function renameProject(", "forgetTrackingCache(project.id)", "await trackingAction(", "location.hash="),
-            ("async function deleteProject(", "forgetTrackingCache(project.id)", "await trackingAction(", "location.hash="),
-            ("async function archiveProject(", "forgetTrackingCache(project.id)", "await trackingAction(", "location.hash="),
-            ("async function reactivateArchive(", "forgetTrackingCache(item.project_id)", "await trackingAction(", "renderRoute()"),
+            ("async function renameProject(", "forgetTrackingCache(project.id)", "await trackingAction(", "returnToProjects(live"),
+            ("async function deleteProject(", "forgetTrackingCache(project.id)", "await trackingAction(", "returnToProjects(live"),
+            ("async function archiveProject(", "forgetTrackingCache(project.id)", 'trackingAction("archive_project"', "returnToProjects(life.signal"),
+            ("async function reactivateArchive(", "forgetTrackingCache(item.project_id)", "maintenanceAction(", "renderRoute()"),
+            ("async function deleteArchive(", "forgetTrackingCache(item.project_id)", 'trackingAction("delete_archive"', "renderRoute()"),
             ("async function assignReferenceFrame(", "forgetTrackingCache(project.id)",
              'await trackingAction("assign_reference_frame"', "renderRoute()"),
             ("async function revokeReferenceFrame(", "forgetTrackingCache(project.id)",
              'await trackingAction("revoke_reference_frame"', "renderRoute()"),
-            ("async function createProject(", "forgetTrackingCache()", "await trackingAction(", "location.hash="),
+            # Plan #116 E3: the create goes out through api.post on the run's life signal (finding 25).
+            ("async function createProject(", "forgetTrackingCache()", "await api.post(", "location.hash="),
             ("async function restoreSurvey(", "forgetTrackingCache()", "await maintenanceAction(", "renderRoute()"),
             ("async function compactSurvey(", "forgetTrackingCache()", "await maintenanceAction(", "renderRoute()"),
             # The project view's activate closure delegates to activateProject (#24-UI), which writes and renders again.
-            ("async function activateProject(", "forgetTrackingCache()", "await trackingAction(", "renderRoute()"),
+            # Plan #116 E3a: it writes through the one send of select_project.
+            ("async function activateProject(", "forgetTrackingCache()", "await selectProject(", "renderRoute()"),
         )
         for prefix, call, after, before in cases:
             with self.subTest(prefix):
@@ -730,7 +731,7 @@ eq("(5b) the result", result, null);
                 start = block.index(after)
                 self.assertIn(call, block[start:], "forgets after the write")
                 self.assertLess(block.index(call, start), block.index(before, start), "forgets before it navigates")
-        self.assertIn("const activate=()=>activateProject(project,signal)", block_of("async function mountProjectDetail("))
+        self.assertIn("onActivate:()=>activateProject(project,signal)", block_of("function projectChrome("))
         choose = block_of("async function chooseCapacityProject(")
         self.assertIn("forgetTrackingCache()", choose[choose.index("await archiveProject("):])
         with open(os.path.join(ROOT, "src", "40-tracking-actions.js"), encoding="utf-8") as handle:
@@ -902,9 +903,9 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const variant = change => { const t = clone(tracking), p = t.projects[0]; change(p, t); return projectViewSignature(p, t); };
 eq("a string", typeof base, "string");
 eq("same for another device time and storage size", variant((p, t) => { t.device_time = 999; t.storage_bytes = 1; }), base);
-eq("same for another update time", variant(p => { p.updated_at = 99; }), base);
-// Recording adds points to the tally of a single frame: the view shows only that a frame is unknown, not the counts.
-eq("same for more points in the only frame", variant(p => { p.frames = {unknown: 9}; }), base);
+eq("the displayed update time changes the signature", variant(p => { p.updated_at = 99; }) !== base, true);
+// #65 shows the actual unknown-frame tally alongside the explicit assignment action.
+eq("the visible unknown tally changes the signature", variant(p => { p.frames = {unknown: 9}; }) !== base, true);
 const mixed = clone(project);
 Object.assign(mixed, {frames: {ETRS89: 40, unknown: 2}, mixed_frames: true, unknown_frames: false});
 const mixedBase = projectViewSignature(mixed, tracking);

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Receiver configuration, offline UTC, and cold-start route qualification."""
+
+from fakes import position
+import asyncio
 import sys
 import unittest
 from unittest import mock
@@ -7,12 +10,6 @@ from unittest import mock
 from support import gnss, state, sentence
 
 
-def position(second, **changes):
-    fix = {"utc": "1200%02d.000" % second, "lat": 50.0, "lon": 8.0,
-           "alt": 100.0, "lat_e8": 5000000000, "lon_e8": 800000000, "alt_mm": 100000,
-           "qual": 1, "sats": 10, "hdop": 1.0}
-    fix.update(changes)
-    return fix
 
 
 def frame(n):
@@ -105,6 +102,45 @@ class TestRouteStartup(unittest.TestCase):
         self.assertFalse(guard.check(position(51, qual=0), 51000, True))
         self.assertFalse(guard.check(position(52), 52000, True))
 
+    @staticmethod
+    def walking(second, metres_per_second=1):
+        # About one metre north per second (1e-8 degree of latitude is 1.11 mm).
+        return position(second, lat_e8=5000000000 + second * 900 * metres_per_second)
+
+    def ready_walker(self):
+        guard = gnss.RouteStartupGuard()
+        for second in range(11):
+            guard.check(self.walking(second), second * 1000, True, 0)
+        self.assertTrue(guard.ready)
+        return guard
+
+    def test_an_event_loop_stall_keeps_a_running_route_ready(self):
+        # #129: in the field 26 stalls of 3-8 s each cost at least 13 s of route,
+        # although the receiver kept sending; the next GGA after the stall continues
+        # the walk.
+        guard = self.ready_walker()
+        self.assertTrue(guard.check(self.walking(18), 18000, True, 0))
+        self.assertEqual(guard.status()["reason"], "ready")
+        self.assertTrue(guard.check(self.walking(19), 18000, True, 0))
+
+    def test_receiver_silence_rearms_a_running_route(self):
+        # A receiver reset is UART silence, which the link watch counts; its first
+        # positions are cold-start candidates even after a short gap.
+        guard = self.ready_walker()
+        self.assertFalse(guard.check(self.walking(15), 15000, True, 1))
+        self.assertEqual(guard.status()["reason"], "settling")
+
+    def test_an_implausible_jump_after_a_stall_rearms(self):
+        guard = self.ready_walker()
+        # 5 s of stall, but 1 km further: not a walk, a new solution.
+        self.assertFalse(guard.check(self.walking(15, metres_per_second=70), 15000, True, 0))
+        self.assertEqual(guard.status()["reason"], "settling")
+
+    def test_a_long_gap_still_rearms_a_running_route(self):
+        guard = self.ready_walker()
+        self.assertFalse(guard.check(self.walking(10 + gnss.ROUTE_STALL_TOLERANCE_MS // 1000 + 1),
+                                     10000 + gnss.ROUTE_STALL_TOLERANCE_MS + 1000, True, 0))
+
     def test_tick_wrap_does_not_shorten_the_window(self):
         period = 1 << 20
         with mock.patch.object(gnss.time, "ticks_diff",
@@ -113,6 +149,103 @@ class TestRouteStartup(unittest.TestCase):
             for second in range(11):
                 now = (period - 5000 + second * 1000) % period
                 self.assertEqual(guard.check(position(second), now, True), second == 10)
+
+    def test_route_guard_reset_event_names_gap_and_reason(self):
+        # #129: each loss of readiness of a running route is a field-log event
+        # with its cause and the time since the last accepted fix.
+        stall = 10 + gnss.ROUTE_STALL_TOLERANCE_MS // 1000 + 1
+        cases = (("gap", lambda g: g.check(self.walking(stall), stall * 1000, True, 0),
+                  (stall - 10) * 1000),
+                 ("receiver_silence", lambda g: g.check(self.walking(11), 11000, True, 1), 1000),
+                 ("implausible_jump", lambda g: g.check(
+                     self.walking(15, metres_per_second=70), 15000, True, 0), 5000),
+                 ("position_invalid", lambda g: g.check(
+                     position(11, qual=0), 11000, True, 0), 1000),
+                 ("clock_invalid", lambda g: g.check(self.walking(12), 12000, False, 0), 2000))
+        for reason, lose, gap in cases:
+            with self.subTest(reason=reason):
+                guard = self.ready_walker()
+                self.assertIsNone(guard.take_reset())
+                self.assertFalse(lose(guard))
+                self.assertEqual(guard.take_reset(), {"reason": reason, "gap_ms": gap})
+                # Taken once; a guard that is already settling reports nothing more.
+                self.assertIsNone(guard.take_reset())
+                guard.check(position(13, qual=0), 13000, True, 0)
+                guard.check(self.walking(40), 40000, True, 0)
+                self.assertIsNone(guard.take_reset())
+
+    def test_a_failing_reset_report_still_resets_the_guard(self):
+        # Diagnostics never change the decision: the reset happens even if
+        # recording its cause runs out of memory.
+        guard = self.ready_walker()
+        with mock.patch.object(gnss.time, "ticks_diff", side_effect=MemoryError):
+            self.assertFalse(guard.check(self.walking(11), 11000, False, 0))
+        self.assertFalse(guard.ready)
+        self.assertEqual(guard.status()["reason"], "waiting_clock")
+        self.assertIsNone(guard.take_reset())
+
+    def test_a_kept_route_or_a_cold_start_reports_no_reset(self):
+        guard = self.ready_walker()
+        self.assertTrue(guard.check(self.walking(18), 18000, True, 0))
+        self.assertIsNone(guard.take_reset())
+        cold = gnss.RouteStartupGuard()
+        cold.check(position(0), 0, True)
+        cold.check(position(1, lat_e8=5000113300), 1000, True)
+        cold.check(position(2, qual=0), 2000, True)
+        cold.check(position(3), 3000, False)
+        self.assertIsNone(cold.take_reset())
+
+
+class TestRouteGuardResetEvent(unittest.IsolatedAsyncioTestCase):
+    GGA = sentence("GNGGA,120010.000,5000.000,N,00800.000,E,4,18,0.7,100.0,M,40.0,M,1.0,0054")
+
+    async def receive(self, lost, event_error=None):
+        stop = asyncio.Event()
+        chunks = [(self.GGA + "\r\n").encode()]
+
+        class Queue:
+            def put_nowait(self, data): return True
+            def qsize(self): return 0
+
+        class UART:
+            def any(self): return len(chunks[0]) if chunks else 0
+            def read(self): return chunks.pop(0)
+
+        async def schedule(ms):
+            if not chunks: stop.set()
+            await asyncio.sleep(0)
+
+        handler = gnss.GNSSHandler(Queue())
+        handler.uart = UART()
+        handler.route_startup = mock.Mock()
+        handler.route_startup.check.return_value = False
+        handler.route_startup.status.return_value = {"ready": False, "reason": "settling"}
+        handler.route_startup.take_reset.return_value = lost
+        with mock.patch.dict(gnss.app.stats), \
+                mock.patch.object(gnss, "shutdown_event", stop), \
+                mock.patch.object(gnss.asyncio, "sleep_ms", schedule), \
+                mock.patch.object(gnss.app, "update_fix") as update_fix, \
+                mock.patch.object(gnss, "replies", []), \
+                mock.patch.object(gnss, "log"), \
+                mock.patch.object(gnss, "field_recorder") as recorder:
+            recorder.event.side_effect = event_error
+            await asyncio.wait_for(handler.run(), 2)
+        handler.route_startup.take_reset.assert_called_once_with()
+        update_fix.assert_called_once()
+        return [call for call in recorder.event.call_args_list
+                if call.args[0] == "route_guard_reset"]
+
+    async def test_a_failing_recorder_does_not_hold_back_the_fix(self):
+        lost = {"reason": "gap", "gap_ms": 17000}
+        self.assertEqual(await self.receive(lost, MemoryError()),
+                         [mock.call("route_guard_reset", lost)])
+
+    async def test_the_gnss_loop_records_a_lost_route_guard(self):
+        lost = {"reason": "gap", "gap_ms": 17000}
+        self.assertEqual(await self.receive(lost), [mock.call("route_guard_reset", lost)])
+
+    async def test_a_kept_route_guard_records_nothing(self):
+        self.assertEqual(await self.receive(None), [])
 
 
 class TestGstConfiguration(unittest.TestCase):
@@ -295,14 +428,14 @@ class TestGnssClock(unittest.TestCase):
 
     LINE = "GNRMC,082700,A,5000.000,N,00800.000,E,0,0,110926,,,A"
 
-    def sync(self, handler, device_tm, now_ms=0, valid=True):
+    def sync(self, handler, device_tm, now_ms=0, valid=True, line=None):
         """Run _sync_rmc_clock against a simulated RTC reading device_tm."""
         with mock.patch.object(gnss, "clock_is_valid", return_value=valid), \
                 mock.patch.object(gnss.time, "gmtime", return_value=device_tm), \
                 mock.patch.object(gnss.time, "ticks_ms", return_value=now_ms), \
                 mock.patch.object(gnss, "RTC") as rtc, mock.patch.object(gnss, "log"), \
                 mock.patch.object(gnss.field_recorder, "event") as event:
-            handler._sync_rmc_clock(sentence(self.LINE))
+            handler._sync_rmc_clock(sentence(self.LINE if line is None else line))
         return rtc.return_value.datetime, event
 
     def test_utc_seconds_matches_the_calendar(self):
@@ -319,15 +452,24 @@ class TestGnssClock(unittest.TestCase):
         event.assert_not_called()
         self.assertEqual(state.app.clock_steps, before)   # first set is not a step
 
-    def test_drift_over_one_second_is_stepped_and_recorded(self):
+    def test_confirmed_drift_over_one_second_is_stepped_and_recorded(self):
         handler = gnss.GNSSHandler(object())
         before = state.app.clock_steps
         # RTC runs 3 s ahead of the receiver.
         setter, event = self.sync(handler, (2026, 9, 11, 8, 27, 3, 4, 254))
-        setter.assert_called_once_with((2026, 9, 11, 0, 8, 27, 0, 0))
+        setter.assert_not_called()
+        event.assert_not_called()
+        setter, _ = self.sync(handler, (2026, 9, 11, 8, 27, 4, 4, 254), now_ms=1000,
+                              line=self.LINE.replace("082700", "082701"))
+        setter.assert_not_called()
+        setter, event = self.sync(handler, (2026, 9, 11, 8, 27, 5, 4, 254), now_ms=2000,
+                                  line=self.LINE.replace("082700", "082702"))
+        setter.assert_called_once_with((2026, 9, 11, 0, 8, 27, 2, 0))
         event.assert_called_once_with("clock_resync", {
             "reason": "drift", "delta_s": -3,
-            "old": "2026-09-11T08:27:03Z", "new": "2026-09-11T08:27:00Z"})
+            "old": "2026-09-11T08:27:05Z", "new": "2026-09-11T08:27:02Z",
+            "evidence_age_ms": 0, "evidence_span_ms": 2000,
+            "backlog_bytes": 0, "backlog_max_bytes": 0})
         self.assertEqual(state.app.clock_steps, before + 1)
         self.assertEqual(state.app.stats["clock_last_delta_s"], -3)
 
@@ -356,6 +498,12 @@ class TestGnssClock(unittest.TestCase):
         handler = gnss.GNSSHandler(object())
         self.sync(handler, (2026, 9, 11, 8, 27, 0, 4, 254), now_ms=0)
         setter, event = self.sync(handler, (2026, 9, 11, 8, 26, 58, 4, 254), now_ms=3600000)
+        setter.assert_not_called()
+        event.assert_not_called()
+        self.sync(handler, (2026, 9, 11, 8, 26, 59, 4, 254), now_ms=3601000,
+                  line=self.LINE.replace("082700", "082701"))
+        setter, event = self.sync(handler, (2026, 9, 11, 8, 27, 0, 4, 254), now_ms=3602000,
+                                  line=self.LINE.replace("082700", "082702"))
         setter.assert_called_once()
         self.assertEqual(event.call_args[0][1]["reason"], "drift")
         self.assertEqual(event.call_args[0][1]["delta_s"], 2)
@@ -372,7 +520,7 @@ class TestGnssClock(unittest.TestCase):
             self.assertEqual(monitor.epoch_age_ms(), 1800)
             state.app.clock_steps += 1          # RMC re-sync stepped the RTC
             self.assertIsNone(monitor.epoch_age_ms())
-            self.assertFalse(monitor.epoch_stale())
+            self.assertFalse(monitor.age_is_stale(monitor.epoch_age_ms()))
 
     def test_gga_interval_follows_ticks_not_the_wall_clock(self):
         import asyncio
@@ -384,7 +532,7 @@ class TestGnssClock(unittest.TestCase):
         async def send(writer):
             sent.append(1)
             return True
-        client._sende_gga = send
+        client._send_gga = send
         now = [5000]
         with mock.patch.dict(net.CONFIG, {"ntrip_gga_interval_sec": 10}), \
                 mock.patch.object(net.time, "ticks_ms", side_effect=lambda: now[0]), \
@@ -434,7 +582,7 @@ class TestNtpClockStep(unittest.TestCase):
                 mock.patch.object(net.time, "ticks_ms", side_effect=list(ticks)), \
                 mock.patch.object(net, "log"), \
                 mock.patch.object(net.field_recorder, "event") as event:
-            net._zeit_holen()
+            net._sync_ntp_time()
         return event
 
     def test_ntp_step_of_a_valid_clock_counts_and_is_recorded(self):

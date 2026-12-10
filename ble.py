@@ -7,6 +7,7 @@ import ubinascii
 import uasyncio as asyncio
 import ujson
 
+from fsutil import _ENOENT, recover_json, replace_json
 from cfg import CONFIG, log
 from state import app, shutdown_event
 
@@ -75,24 +76,37 @@ class BLEManager:
         self._adv_payload, self._scan_response = self._payload()
         self._advertise()
 
-    def _load_secrets(self):
-        for path in (_BOND_FILE, _BOND_TEMP_FILE, _BOND_PREVIOUS_FILE):
+    @staticmethod
+    def _read_secrets(path):
+        try:
+            with open(path, "r") as source:
+                entries = ujson.load(source)
             secrets = {}
-            try:
-                with open(path, "r") as source:
-                    entries = ujson.load(source)
-                for sec_type, key, value in entries:
-                    secrets[(int(sec_type), ubinascii.unhexlify(key))] = (
-                        ubinascii.unhexlify(value))
-                if path != _BOND_FILE:
-                    try:
-                        os.rename(path, _BOND_FILE)
-                    except OSError:
-                        pass
-                return secrets
-            except (OSError, ValueError, TypeError):
-                continue
-        return {}
+            for sec_type, key, value in entries:
+                secrets[(int(sec_type), ubinascii.unhexlify(key))] = (
+                    ubinascii.unhexlify(value))
+            return secrets
+        except OSError as error:
+            if not error.args or error.args[0] != _ENOENT:
+                raise
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def _load_secrets(self):
+        result = {}
+
+        def validate(path):
+            secrets = self._read_secrets(path)
+            if secrets is None:
+                return False
+            result.clear()
+            result.update(secrets)
+            return True
+
+        recover_json(_BOND_FILE, validate,
+                     (_BOND_FILE, _BOND_TEMP_FILE, _BOND_PREVIOUS_FILE), fs=os)
+        return result
 
     @property
     def payload_size(self):
@@ -108,24 +122,16 @@ class BLEManager:
         entries = [[sec_type, ubinascii.hexlify(key).decode(),
                     ubinascii.hexlify(value).decode()]
                    for (sec_type, key), value in self.secrets.items()]
-        try:
-            with open(_BOND_TEMP_FILE, "w") as target:
+        def write(path):
+            with open(path, "w") as target:
                 ujson.dump(entries, target)
-            try:
-                os.remove(_BOND_PREVIOUS_FILE)
-            except OSError:
-                pass
-            try:
-                os.rename(_BOND_FILE, _BOND_PREVIOUS_FILE)
-            except OSError:
-                pass
-            os.rename(_BOND_TEMP_FILE, _BOND_FILE)
-            try:
-                os.remove(_BOND_PREVIOUS_FILE)
-            except OSError:
-                pass
+
+        try:
+            replace_json(_BOND_FILE, write,
+                         lambda path: self._read_secrets(path) == self.secrets,
+                         tmp=_BOND_TEMP_FILE, previous=_BOND_PREVIOUS_FILE, fs=os)
             self.secrets_dirty = False
-        except OSError as error:
+        except (OSError, ValueError) as error:
             log("ERROR", "BLE", "Could not persist BLE bonds: %s" % error)
 
     def _payload(self):

@@ -3,6 +3,7 @@
 import time
 import ujson
 from pointstore import _expand
+import fsutil
 
 
 TRACK_FILE = "tracking"
@@ -14,6 +15,25 @@ CHECKPOINT_BATCH_EVENTS = 256
 # commit can expire before that chain finishes, putting the next flash commit
 # ahead of the response. Keep a service window between the two long commits.
 CHECKPOINT_IO_SERVICE_MS = 100
+# #41 D33/D34: storage-size repairs, retries of a deferred point-store rewrite
+# and of a failed background compaction run at most once per minute of uptime.
+STORAGE_RETRY_MS = 60000
+# After a failed flash sample has been retried once, the next attempt waits this long.
+STATVFS_RETRY_MS = 10000
+
+
+def _retry_wait(now, last, period=STORAGE_RETRY_MS):
+    """True while a retry stamped at last is less than period ms old.
+
+    A negative ticks difference (a stamp from before a ticks wrap, about 12
+    days of uptime) counts as elapsed."""
+    if last is None:
+        return False
+    elapsed = time.ticks_diff(now, last)
+    return 0 <= elapsed < period
+# Slots of the tracker's per-sample I/O maxima (#41 F5), in this order.
+IO_SLOTS = ("journal_flush", "index_build", "index_replace", "statvfs", "point_flush")
+IO_JOURNAL_FLUSH, IO_INDEX_BUILD, IO_INDEX_REPLACE, IO_STATVFS, IO_POINT_FLUSH = range(5)
 # A restore pauses this long after each long staging write and after its
 # publication, a JSON restore also around upgrade and validation, so HTTP
 # gets service windows (_SERVICE_PAUSE).
@@ -25,7 +45,7 @@ FLASH_RECHECK_WRITES = 128
 # configurable ones (80 characters each for frame, epoch and mount).
 ARCHIVE_VERTEX_BYTES = 768
 SCHEMA_VERSION = 5
-LEGACY_SCHEMA_VERSIONS = (2, 3, 4)
+LEGACY_SCHEMA_VERSIONS = (4,)
 SEGMENT_MAX_BYTES = 131072
 SEGMENT_HARD_LIMIT_BYTES = 524288
 # Space that may still be consumed between reserve checks: one new journal and
@@ -33,7 +53,7 @@ SEGMENT_HARD_LIMIT_BYTES = 524288
 OPERATIONAL_FLASH_HEADROOM_BYTES = (2 * SEGMENT_MAX_BYTES) + (2 * 8192)
 MAX_PROJECTS = 20
 MAX_FEATURES = 5000
-_ENOENT = 2  # errno of a missing file, on MicroPython and POSIX hosts
+_ENOENT = fsutil._ENOENT
 TARGET_MAX_FEATURES = 10000
 MIN_FLASH_RESERVE_PERCENT = 20
 MAX_BACKUP_BYTES = 32 * 1024 * 1024

@@ -1,17 +1,27 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Makes main.py importable under CPython. main.py runs on MicroPython and imports modules that do not exist under CPython (machine, network, bluetooth, ubinascii, ujson, uasyncio). This file stores in sys.modules for stubs and imports main.py. The stubs are deliberately thin: the pure functions are tested (NMEA parsing, HTTP parsing, configuration casting, RTCM framing). Hardware-related classes are only replicated so that the import goes through. No pytest, no external packets - the sandbox has no pip, and the repo should remain dependency-free. Run with: python3 -m unittest discover -s tests
+"""MicroPython compatibility and isolated host fixtures.
+
+Import before firmware modules. All hardware adapters are in-memory fakes;
+ESP_RTK_NO_DEVICE blocks accidental real host-tool device access. Shared
+reference algorithms live separately and never call production calculations.
 """
+
+from fakes import nmea_checksum, sentence
+import atexit
+import builtins
+import copy
 import os
 import sys
 import types
+import unittest
 import tempfile
 import time as _real_time
 from unittest import mock as _mock
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from host_fakes import REPO, temporary_directory
 
 
-# --- MicroPython-extensions am echten time-Modul --------------------------
+# --- MicroPython extensions of the time module --------------------------
 # main.py uses time.ticks_ms()/ticks_diff(). This is not available under CPython; to get
 # it here is cheaper than a complete time-stub module, which the tester himself would
 # use.
@@ -21,7 +31,7 @@ if not hasattr(_real_time, "ticks_ms"):
     _real_time.sleep_ms = lambda ms: _real_time.sleep(ms / 1000)
 
 
-# --- MicroPython-extensions am echten gc-Modul ---------------------------
+# --- MicroPython extensions of the gc module ---------------------------
 import gc as _real_gc
 
 if not hasattr(_real_gc, "mem_free"):
@@ -119,10 +129,10 @@ _module("machine", UART=FakeUART, Pin=FakePin, WDT=FakeWDT, RTC=FakeRTC,
 
 # --- network ----------------------------------------------------------------
 class FakeWLAN:
-    def __init__(self, iface=0):
+    def __init__(self, iface=0, connected=False, ip="192.168.4.1", active=False):
         self.iface = iface
-        self._active = False
-        self._connected = False
+        self._active = active
+        self.connected, self.ip = connected, ip
         self.cfg = {}
 
     def active(self, value=None):
@@ -132,7 +142,7 @@ class FakeWLAN:
         return self._active
 
     def isconnected(self):
-        return self._connected
+        return self.connected
 
     def connect(self, *a):
         pass
@@ -147,7 +157,7 @@ class FakeWLAN:
 
     def ifconfig(self, cfg=None):
         if cfg is None:
-            return ("192.168.4.1", "255.255.255.0", "192.168.4.1", "192.168.4.1")
+            return (self.ip, "255.255.255.0", "192.168.4.1", "192.168.4.1")
         return cfg
 
 
@@ -242,7 +252,7 @@ _module("esp32", mcu_temperature=lambda: 46, HEAP_DATA=0, HEAP_EXEC=1, NVS=FakeN
 
 # --- micropython ------------------------------------------------------------
 _module("micropython", alloc_emergency_exception_buf=lambda n: None,
-        const=lambda x: x)
+        const=lambda x: x, native=lambda function: function)
 
 
 # --- uasyncio ---------------------------------------------------------------
@@ -259,8 +269,11 @@ _uasyncio.sleep_ms = lambda ms: _asyncio.sleep(ms / 1000)
 if not hasattr(sys, "print_exception"):
     import traceback
 
-    sys.print_exception = lambda exc, *a: traceback.print_exception(
-        type(exc), exc, exc.__traceback__)
+    def _print_exception(exc, *args):
+        if sys.stderr is not _console_stderr:
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+
+    sys.print_exception = _print_exception
 
 
 # --- Deterministic volume ---------------------------------------------------
@@ -340,16 +353,140 @@ def guard_package_facade(package, owned):
     types.ModuleType.__setattr__(module, "__class__", guarded)
 
 
-# --- main.py importieren ----------------------------------------------------
+# --- MicroPython 1.28 array (#141) ------------------------------------------
+# The board's array.array has append() and extend() and none of CPython's other
+# methods; item deletion raises TypeError and "in" NotImplementedError
+# (test_device_runtime_calls.NativeFactTests). CPython's array type cannot lose
+# methods, so every firmware module that binds the name array to array.array gets
+# DeviceArray instead when it is imported: the arrays it creates afterwards fail
+# like the device's. Copies stay DeviceArrays (slices, +, copy, deepcopy); a slice
+# with a step other than 1 raises NotImplementedError and * TypeError, as on the
+# board. Not modelled: arrays a module builds while it is being imported (they
+# stay CPython arrays).
+import array as _array_module
+import importlib.machinery as _machinery
+
+DEVICE_ARRAY_MISSING = ("pop", "insert", "remove", "index", "count", "reverse", "tobytes",
+                        "frombytes", "tolist", "fromlist", "byteswap", "buffer_info",
+                        "fromfile", "tofile", "fromunicode", "tounicode", "typecode", "itemsize")
+_ARRAY_TYPECODE = _array_module.array.__dict__["typecode"].__get__
+
+
+class _DeviceMissing:
+    def __set_name__(self, owner, name): self.name = name
+
+    def __get__(self, instance, owner=None):
+        if instance is None: return self
+        raise AttributeError("'array' object has no attribute '%s'" % self.name)
+
+
+def _no_item_deletion(self, key):
+    raise TypeError("'array' object doesn't support item deletion")
+
+
+def _no_contains(self, value):
+    raise NotImplementedError("MicroPython 1.28: no 'in' on array")
+
+
+def _device_copy(self, memo=None):
+    return DeviceArray(_ARRAY_TYPECODE(self), self)
+
+
+_ARRAY_GETITEM, _ARRAY_ADD = _array_module.array.__getitem__, _array_module.array.__add__
+
+
+def _device_getitem(self, key):
+    # A slice stays a DeviceArray; MicroPython slices with step 1 only.
+    value = _ARRAY_GETITEM(self, key)
+    if type(key) is not slice:
+        return value
+    if key.step not in (None, 1):
+        raise NotImplementedError("only slices with step=1 (aka None) are supported")
+    return DeviceArray(_ARRAY_TYPECODE(self), value)
+
+
+def _device_add(self, other):
+    return DeviceArray(_ARRAY_TYPECODE(self), _ARRAY_ADD(self, other))
+
+
+def _no_multiply(self, other):
+    raise TypeError("unsupported types for __mul__: 'array', '%s'" % type(other).__name__)
+
+
+DeviceArray = type("array", (_array_module.array,), dict(
+    [(name, _DeviceMissing()) for name in DEVICE_ARRAY_MISSING],
+    __slots__=(), __module__=__name__, __qualname__="DeviceArray",
+    __delitem__=_no_item_deletion, __contains__=_no_contains,
+    __copy__=_device_copy, __deepcopy__=_device_copy, __getitem__=_device_getitem,
+    __add__=_device_add, __mul__=_no_multiply, __rmul__=_no_multiply,
+    __imul__=_no_multiply))
+
+
+def host_array(value):
+    """A CPython copy of a DeviceArray, for test-side inspection (itemsize, pop ...)."""
+    return _array_module.array(_ARRAY_TYPECODE(value), value)
+
+
+def _firmware_file(path):
+    if not path or not os.path.abspath(path).startswith(REPO + os.sep):
+        return False
+    return os.path.relpath(path, REPO).split(os.sep)[0] not in ("tests", "tools")
+
+
+def _device_runtime(module):
+    if vars(module).get("array") is _array_module.array:
+        module.array = DeviceArray
+
+
+class _DeviceRuntimeFinder:
+    """Rebinds array in each firmware module right after it is imported."""
+
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        spec = _machinery.PathFinder.find_spec(name, path)
+        if spec is None or spec.loader is None or not _firmware_file(spec.origin):
+            return None
+        exec_module = spec.loader.exec_module
+
+        def run(module):
+            exec_module(module)
+            _device_runtime(module)
+        spec.loader.exec_module = run
+        return spec
+
+
+sys.meta_path.insert(0, _DeviceRuntimeFinder)
+for _module in list(sys.modules.values()):
+    if _firmware_file(getattr(_module, "__file__", None)):
+        _device_runtime(_module)
+
+
+# --- Import main.py ----------------------------------------------------
 # From an empty directory, so that load_config() does not read a real config.json of the
 # developer when imported and rotates the tests.
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
+# Quiet the console sink, while preserving real formatting, flash writes and
+# explicit output captures/mocks in logger tests.
+_console_print, _console_stdout, _console_stderr = builtins.print, sys.stdout, sys.stderr
+
+
+def _quiet_print(*args, **options):
+    if builtins.print is not _console_print or sys.stdout is not _console_stdout:
+        return builtins.print(*args, **options)
+
+
+import cfg_logging
+cfg_logging.print = _quiet_print
+
+
 # Order no matter - the modules import each other themselves in the correct sequence
 # (cfg <- state <- {net,web,ble,gnss} <- main).
 _cwd = os.getcwd()
-os.chdir(tempfile.mkdtemp(prefix="esp-rtk-test-"))
+_runtime_directory = tempfile.TemporaryDirectory(prefix="esp-rtk-test-")
+atexit.register(_runtime_directory.cleanup)
+os.chdir(_runtime_directory.name)
 try:
     import cfg
     import identity
@@ -367,6 +504,15 @@ try:
     guard_package_facade("tracking", owned=("tracker",))
 finally:
     os.chdir(_cwd)
+
+cfg._logger.error_file = os.path.join(_runtime_directory.name, os.path.basename(cfg.ERRORLOG_FILE))
+
+# #133 D7: the first identifier of a new second starts its counter at a random
+# value on the device. Host tests pin that start to the counter rc13 issued next,
+# so fixtures and goldens keep their identifiers; tests of the random start use
+# REAL_ID_START.
+REAL_ID_START = tracking.Tracker._id_start
+tracking.Tracker._id_start = lambda self: (self._sequence + 1) & 0xffff
 
 
 class _ModuleGlobalPatch:
@@ -436,17 +582,8 @@ def patch_module_global(package, name, new=_mock.DEFAULT, create=False, **mock_k
     return _ModuleGlobalPatch(package, name, new, create, mock_kwargs)
 
 
-def nmea_checksum(body):
-    """Independent reference implementation for test fixtures. Deliberately not imported from main.py - otherwise an error in the implementation would be mirrored by the fixtures and never fails.
-    """
-    value = 0
-    for char in body:
-        value ^= ord(char)
-    return "%02X" % value
 
 
-def sentence(body):
-    return "$%s*%s" % (body, nmea_checksum(body))
 
 
 def exact_fix(fix):
@@ -464,3 +601,141 @@ def exact_fix(fix):
     alt = fix.get("alt")
     out["alt_mm"] = None if alt is None else int(round(alt * 1000))
     return out
+
+
+class TempCwdTestCase(unittest.TestCase):
+    """Restore configuration, logger and RTC state around an owned scratch cwd."""
+
+    def setUp(self):
+        self.saved = copy.deepcopy(cfg.CONFIG)
+        self.cwd = os.getcwd()
+        self.tmp = temporary_directory(self, prefix="esp-rtk-case-")
+        self.addCleanup(os.chdir, self.cwd)
+        self.addCleanup(self._restore_config, self.saved)
+        for flag in ("_CONFIG_FILE_PROTECTED", "_CONFIG_DEFAULTS_ONLY"):
+            self.addCleanup(setattr, cfg, flag, getattr(cfg, flag))
+        warnings = copy.deepcopy(cfg.CONFIG_WARNINGS)
+        self.addCleanup(lambda: cfg.CONFIG_WARNINGS.__setitem__(slice(None), warnings))
+        logger = cfg._logger
+        saved_logger = {key: (copy.deepcopy(value) if key != "config" and
+                              isinstance(value, (dict, list, bytearray)) else value)
+                        for key, value in vars(logger).items()}
+        self.addCleanup(self._restore_logger, logger, saved_logger)
+        rtc = FakeRTC._memory
+        self.addCleanup(setattr, FakeRTC, "_memory", rtc)
+        os.chdir(self.tmp)
+        logger.error_file = os.path.join(self.tmp, os.path.basename(cfg.ERRORLOG_FILE))
+        logger.reset_error_state()
+
+    @staticmethod
+    def _restore_config(saved):
+        cfg.CONFIG.clear()
+        cfg.CONFIG.update(saved)
+
+    @staticmethod
+    def _restore_logger(logger, saved):
+        vars(logger).clear()
+        vars(logger).update(saved)
+
+
+class FakeStreamReader:
+    """A finite byte stream; read() never contacts a socket."""
+
+    def __init__(self, data=b""):
+        self.data = bytearray(data)
+
+    async def read(self, size=-1):
+        if size < 0:
+            size = len(self.data)
+        chunk = bytes(self.data[:size])
+        del self.data[:size]
+        return chunk
+
+
+class FakeStreamWriter:
+    """Collect writes and model peer/local socket metadata and close state."""
+
+    def __init__(self, peer="192.168.4.2", local="192.168.4.1", fails=False,
+                 sockname_supported=True):
+        self.buf = self.data = bytearray()
+        self.peer = peer if peer is None or isinstance(peer, tuple) else (peer, 12345)
+        self.local = local if local is None or isinstance(local, tuple) else (local, 80)
+        self.fails, self.sockname_supported = fails, sockname_supported
+        self.closed = False
+
+    def write(self, data):
+        if self.fails:
+            raise OSError(104, "Connection reset by peer")
+        self.buf.extend(data)
+
+    async def drain(self):
+        if self.fails:
+            raise OSError(104, "Connection reset by peer")
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        pass
+
+    def get_extra_info(self, key):
+        if key == "peername":
+            return self.peer
+        if key == "sockname" and self.sockname_supported:
+            return self.local
+        return None
+
+
+class RingUART:
+    """Finite drop-new RX ring; a timing model, never an ESP-IDF emulator."""
+
+    def __init__(self, wire, now, capacity=16384, initial=3000, rate=1820, read_delay=0):
+        self.wire, self.now = wire, now
+        self.capacity, self.initial, self.rate = capacity, initial, rate
+        self.buf = bytearray(wire[:initial])
+        self.source_offset = len(self.buf)
+        self.dropped, self.highwater = 0, len(self.buf)
+        self.read_delay = read_delay
+        self.read_times, self.read_durations = [], []
+
+    def advance(self, milliseconds):
+        self.now[0] += milliseconds
+        end = min(len(self.wire), self.initial + self.now[0] * self.rate // 1000)
+        arrived = self.wire[self.source_offset:end]
+        room = max(0, self.capacity - len(self.buf))
+        self.buf.extend(arrived[:room])
+        self.dropped += max(0, len(arrived) - room)
+        self.source_offset = end
+        self.highwater = max(self.highwater, len(self.buf))
+
+    def any(self):
+        return len(self.buf)
+
+    def read(self):
+        self.read_times.append(self.now[0])
+        self.advance(self.read_delay)
+        self.read_durations.append(self.read_delay)
+        chunk = bytes(self.buf)
+        self.buf.clear()
+        return chunk
+
+
+class FakeHttpWriter(FakeStreamWriter):
+    """An HTTP peer outside the AP, with explicit local-address support."""
+
+    def __init__(self, peer="203.0.113.10", local="203.0.113.20", sockname_supported=True):
+        super().__init__(peer=(peer, 43210), local=local, sockname_supported=sockname_supported)
+
+    def close(self):
+        # HTTP tests track an early disconnect separately from normal teardown.
+        pass
+
+
+class ScriptedLineReader:
+    """A scripted sequence of protocol lines, including deliberately partial lines."""
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+
+    async def readline(self):
+        return self.lines.pop(0) if self.lines else b""

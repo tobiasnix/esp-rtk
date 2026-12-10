@@ -6,7 +6,7 @@ import unittest
 import asyncio
 from unittest import mock
 
-from support import state  # noqa: F401 - MicroPython compatibility
+from support import state
 import pointstore
 from pointstore import FlashPointStore, _compact, _expand
 
@@ -48,6 +48,100 @@ class TestFlashPointStore(unittest.TestCase):
     def manifest(self, store):
         with open(store.manifest_path, encoding="utf-8") as source:
             return json.load(source)
+
+    def test_private_dict_records_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store._decode({"schema": 1, "record": "vertex", "order": 1,
+                                "line_id": "private", "coordinate": [8, 50, 100]})
+
+    def test_private_formats_fail_boot_without_changing_any_bytes(self):
+        from pathlib import Path
+        import tracking
+        from support import web
+        from http_fixtures import FakeWriter
+
+        for kind in ("monolith", "manifest", "manifest.tmp", "manifest.previous"):
+            for cooperative in (False, True):
+                with self.subTest(kind=kind, cooperative=cooperative), tempfile.TemporaryDirectory() as folder:
+                    path = os.path.join(folder, "survey")
+                    points = path + ".points-v1.jsonl"
+                    if kind == "monolith":
+                        Path(points).write_text(json.dumps({"schema": 1, "record": "vertex",
+                            "order": 1, "line_id": "private", "coordinate": [8, 50, 100],
+                            "measurement": {}}) + "\n")
+                    else:
+                        Path(points + ".g00000007-0001.pjs").write_text(
+                            '[2,1,"private",[8,50,100],{}]\n')
+                        suffix = kind[len("manifest"):]
+                        Path(points + ".segments.json" + suffix).write_text(json.dumps({
+                            "kind": "point_store", "schema": 2, "generation": 7,
+                            "segments": [1], "strings": []}))
+                    before = {p.name: p.read_bytes() for p in Path(folder).iterdir()}
+                    if cooperative:
+                        tracker = tracking.Tracker(path, autoload=False, point_store_autoload=False)
+                        with self.assertRaises(ValueError):
+                            asyncio.run(tracker.initialize_async())
+                        self.assertFalse(tracker.is_loaded())
+                        writer = FakeWriter()
+                        with mock.patch.object(web, "tracker", tracker), \
+                                mock.patch.object(web, "_admin_allowed", return_value=True):
+                            asyncio.run(web._handle_tracking_request(writer, "/api/tracking",
+                                "POST", "", b'{"action":"project_create","name":"replacement"}',
+                                False, {}))
+                        self.assertIn(b"503 Service Unavailable", writer.buf)
+                        tracker.point_store.close()
+                    else:
+                        with self.assertRaises(ValueError):
+                            tracking.Tracker(path)
+                    self.assertEqual({p.name: p.read_bytes() for p in Path(folder).iterdir()}, before)
+
+    def test_empty_unmanifested_staging_file_remains_usable(self):
+        with open(self.path, "w"):
+            pass
+        for cooperative in (False, True):
+            store = FlashPointStore(self.path, autoload=False)
+            if cooperative:
+                asyncio.run(store.load_async())
+            else:
+                store.load()
+            self.assertEqual(store.offsets, {})
+            store.close()
+        self.assertTrue(store.append(1, "new", [800000000, 5000000000, 100000], MEASUREMENT))
+        store.close()
+
+    def test_unmanifested_file_stat_failure_is_not_treated_as_an_empty_store(self):
+        real_stat = os.stat
+
+        def failed_stat(path):
+            if path == self.path:
+                raise OSError(5, "I/O error")
+            return real_stat(path)
+
+        for cooperative in (False, True):
+            with self.subTest(cooperative=cooperative), mock.patch.object(pointstore.os, "stat", failed_stat):
+                with self.assertRaises(OSError):
+                    if cooperative:
+                        asyncio.run(self.store.load_async())
+                    else:
+                        self.store.load()
+
+    def test_supported_fallback_recovers_and_quarantines_private_segments(self):
+        store = self.raw_store('[2,1,"public",[8,50,100],{}]\n', schema=3)
+        store.close()
+        os.rename(store.manifest_path, store.manifest_path + ".previous")
+        private_segment = store._segment_path(1, 8)
+        with open(private_segment, "w") as target:
+            target.write('[2,1,"private",[9,51,101],{}]\n')
+        with open(store.manifest_path, "w") as target:
+            json.dump({"kind": "point_store", "schema": 2, "generation": 8,
+                       "segments": [1]}, target)
+        recovered = FlashPointStore(self.path)
+        self.assertEqual(list(recovered.offsets), ["public"])
+        recovered.close()
+        cold = FlashPointStore(self.path)
+        self.assertEqual(cold.remove_unreferenced(), (0, 0))
+        self.assertTrue(os.path.exists(private_segment))
+        cold.close()
 
     def test_code_tables_are_append_only(self):
         self.assertEqual(len(pointstore._KEYS), 42)
@@ -180,18 +274,6 @@ class TestFlashPointStore(unittest.TestCase):
         self.assertEqual(store.offsets["line-a"], pointstore._offsets())
         self.assertEqual(store.legacy_skipped, {"line-a": [2]})
 
-    def test_schema1_migration_skips_only_the_unconvertible_vertex(self):
-        self.store.close(); self.store.remove_all()
-        with open(self.path, "w", encoding="utf-8") as target:
-            for order, altitude in ((1, 100), (2, 120100.0), (3, 101)):
-                target.write(json.dumps({"schema": 1, "record": "vertex", "order": order,
-                    "line_id": "legacy", "coordinate": [8, 50, altitude],
-                    "measurement": {"record_order": order}}) + "\n")
-        self.store = migrated = FlashPointStore(self.path)
-        self.assertEqual([item["coordinate"][2] for item in migrated.iter_line("legacy")],
-                         [100000, 101000])
-        self.assertEqual(migrated.legacy_skipped, {"legacy": [2]})
-        self.assertEqual(migrated.max_order, 3)
 
     def test_legacy_tombstones_and_upgraded_tail_read_together(self):
         store = self.raw_store('[2,1,"line-a",[8.0,50.0,100.0],[-1,12,1]]\n'
@@ -212,35 +294,6 @@ class TestFlashPointStore(unittest.TestCase):
                          ["legacy_float32", "e8"])
         cold.close()
 
-    def test_schema1_dict_records_decode_to_tagged_integers(self):
-        self.store.close(); self.store.remove_all()
-        with open(self.path, "w", encoding="utf-8") as target:
-            for value in ({"schema": 1, "record": "vertex", "order": 1, "line_id": "legacy",
-                           "coordinate": [8, 50, 100],
-                           "measurement": {"record_order": 1, "station_id": "SYNTH-STATION"}},
-                          {"schema": 1, "record": "vertex", "order": 2, "line_id": "legacy",
-                           "coordinate": [8.5, 50.25, -2.5], "measurement": {"record_order": 2}},
-                          {"schema": 1, "record": "remove", "order": 3, "line_id": "legacy"}):
-                target.write(json.dumps(value) + "\n")
-        self.store = migrated = FlashPointStore(self.path)
-        self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(len(migrated.offsets["legacy"]), 1)
-        value = migrated.read(migrated.offsets["legacy"][0])
-        self.assertEqual(value["coordinate"], [800000000, 5000000000, 100000])
-        self.assertEqual(value["measurement"], {"record_order": 1, "station_id": "SYNTH-STATION",
-                                                "precision": "legacy_float32"})
-        raw = self.segment_lines(migrated)
-        self.assertEqual(len(raw), 3)
-        self.assertTrue(all(line.startswith("[3,") for line in raw))
-        self.assertIn("[850000000,5025000000,-2500]", raw[1])
-        self.assertEqual(self.manifest(migrated)["strings"], ["SYNTH-STATION"])
-        legacy = {"schema": 1, "record": "vertex", "order": 1, "line_id": "a",
-                  "coordinate": [8.0, 50.0, 1], "measurement": {"source": "manual"}}
-        decoded = migrated._decode(legacy, False)
-        self.assertEqual(decoded["coordinate"], [800000000, 5000000000, 1000])
-        self.assertIsNone(decoded["measurement"])
-        self.assertEqual(legacy["coordinate"], [8.0, 50.0, 1])
-        self.assertEqual(legacy["measurement"], {"source": "manual"})
 
     def test_full_rewrite_keeps_the_legacy_tag(self):
         store = self.raw_store('[2,1,"line-a",[8.0,50.0,100.0],[-1,12,1]]\n'
@@ -503,16 +556,6 @@ class TestFlashPointStore(unittest.TestCase):
         self.assertEqual(recovered.strings,
                          ["synthetic-profile", "SYNTH-STATION"])
 
-    def test_schema_two_manifest_remains_readable(self):
-        self.append(1); self.store.sync(); self.store.close()
-        with open(self.store.manifest_path, encoding="utf-8") as source:
-            manifest = json.load(source)
-        manifest["schema"] = 2
-        manifest.pop("strings", None)
-        with open(self.store.manifest_path, "w", encoding="utf-8") as target:
-            json.dump(manifest, target)
-        recovered = FlashPointStore(self.path)
-        self.assertEqual(len(recovered.sequences("line-a")[0]), 1)
 
     def test_torn_tail_is_truncated_and_journal_order_can_be_replayed(self):
         self.append(1)
@@ -680,17 +723,6 @@ class TestFlashPointStore(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "flash reserve"):
                 self.append(2)
         self.assertEqual(len(self.store.sequences("line-a")[0]), 1)
-
-    def test_migrates_legacy_monolith_after_verified_segment_scan(self):
-        self.store.close(); self.store.remove_all()
-        with open(self.path, "w", encoding="utf-8") as target:
-            target.write(json.dumps({"schema":1,"record":"vertex","order":1,
-                "line_id":"legacy","coordinate":[8,50,100],
-                "measurement":{"record_order":1}})+"\n")
-        migrated=FlashPointStore(self.path)
-        self.assertEqual(len(migrated.sequences("legacy")[0]),1)
-        self.assertFalse(os.path.exists(self.path))
-        self.assertTrue(os.path.exists(migrated.manifest_path))
 
 
 if __name__ == "__main__":

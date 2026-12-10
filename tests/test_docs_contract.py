@@ -1,22 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The data-basis statements of docs/technical.md and docs/integration.md follow the code."""
+
+from fakes import FIX
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from support import state
+import support  # noqa: F401 - installs MicroPython stubs before cfg and tracking
 import cfg
 import tracking
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-FIX = {"lat": 50.0, "lon": 8.0, "alt": 123.4, "qual": 4,
-       "lat_e8": 5000000000, "lon_e8": 800000000, "alt_mm": 123400,
-       "geoid_sep_mm": 45600, "fix_status_text": "RTK_FIXED", "sats": 24,
-       "hdop": 0.6, "correction_age_sec": 0.5, "station_id": "0054",
-       "receiver_accuracy": {"source": "NMEA_GST", "semi_major_sigma_m": 0.02,
-                             "altitude_sigma_m": 0.04}}
 
 
 def _release_section(version):
@@ -33,6 +29,13 @@ def _read(name):
 
 
 class DocsContractTest(unittest.TestCase):
+    def test_public_upgrade_guarantee_has_no_schema_four_expiry(self):
+        section = self.technical.split("### Upgrade guarantee", 1)[1].split("### ", 1)[0]
+        for required in ("V15.8.0", "indefinitely", "schema 4", "manifest 3",
+                         "record marker 2", "legacy_float32", ".v4", "V15.8.1", "2947"):
+            self.assertIn(required, section)
+        self.assertEqual(tracking.LEGACY_SCHEMA_VERSIONS, (4,))
+
     @classmethod
     def setUpClass(cls):
         cls.technical = _read("technical.md")
@@ -178,7 +181,7 @@ class DocsContractTest(unittest.TestCase):
         flat = " ".join(self.limitations.split())
         for text in ("legacy_float32", "120 s", "epoch age", "arrival age", "phase centre",
                      "WGS84/ITRF", "ETRS89", "L5", "E5a", "B2a", "1 ppm", "2000-01-01",
-                     "stale_backlog", "Correction link", "_sync_rmc_clock", "_zeit_holen",
+                     "stale_backlog", "Correction link", "_sync_rmc_clock", "_sync_ntp_time",
                      "gps_utc_offset_sec", "technical.md#correction-ages",
                      "geo.py", "local_scale", "corrections_too_old", "gst_required"):
             self.assertIn(text, flat, text)
@@ -234,7 +237,8 @@ class DocsContractTest(unittest.TestCase):
         for text in ("### Stakeout session and live guidance", "`GET /api/stakeout/live`",
                      "`/api/stakeout/settings`", "`project_not_active`", "`project_changed`",
                      "`target_not_found`", "`part_not_found`", "`invalid_stakeout_settings`",
-                     "within 900 bytes", "1400 bytes", "target minus the rover",
+                     "within 930 bytes", "1400 bytes", "`position.accuracy_age_ms`",
+                     "target minus the rover",
                      "`schema_version` 3", "`stakeout` section"):
             self.assertIn(text, flat, text)
         for state in ("no_target", "no_position", "far", "coarse", "fine", "settling", "ready"):
@@ -294,6 +298,21 @@ class DocsContractTest(unittest.TestCase):
         for name in ("alt_ellipsoid_mm", "epoch_age_sec", "substate", "fix_stale", "fix_age_ms"):
             self.assertIn('"%s"' % name, source, name)
 
+    def test_field_diagnostics_delete_is_documented(self):
+        flat = " ".join(self.diagnostics.split())
+        for text in ('{"action": "delete"}', "freed_bytes", "delete_ms", "loop_lag_max_ms",
+                     "diagnostics_busy", "diagnostics_storage_error", "delete_failed",
+                     "Delete recordings"):
+            self.assertIn(text, flat, text)
+        self.assertNotIn("keep_current_session", flat)
+        row = [line for line in self.technical.splitlines() if "`/api/field-diagnostics`" in line]
+        self.assertTrue(row)
+        self.assertIn("delete", row[0])
+        self.assertNotIn("the portal offers no way to delete them", " ".join(self.technical.split()))
+        self.assertNotIn("cannot be deleted from the portal", " ".join(self.limitations.split()))
+        onboarding = open(os.path.join(REPO, "docs", "onboarding.md"), encoding="utf-8").read()
+        self.assertNotIn("The portal offers no way to delete", " ".join(onboarding.split()))
+
     def test_correction_age_is_defined_once(self):
         # The three ages are defined in technical.md only; the other documents link to it.
         self.assertEqual(self.technical.count("### Correction ages"), 1)
@@ -329,6 +348,45 @@ class DocsContractTest(unittest.TestCase):
         changelog = read_root("CHANGELOG.md")
         for internal in ("## V15.9.", "## V15.10."):
             self.assertNotIn(internal, changelog, internal)
+
+    def test_archive_deletion_is_documented(self):
+        def read_root(name):
+            with open(os.path.join(REPO, name), encoding="utf-8") as handle:
+                return " ".join(handle.read().split())
+
+        technical = " ".join(self.technical.split())
+        for text in ("`delete_archive`", "`archive_not_found`", "`archive_missing`",
+                     '"kept"', "the archive file is removed before its index entry",
+                     "only after the archive is deleted", "Nothing else is swept",
+                     "`tracking_storage_failed`",
+                     "A start that cannot read the archive index",
+                     "is such an unreadable index, and a restart does not clear the mark"):
+            self.assertIn(text, technical, text)
+        [transient] = [row for row in self.technical.splitlines()
+                       if row.startswith("| 503 | Transient")]
+        self.assertIn("`tracking_storage_failed` (archive index unverified)", transient)
+        limits = " ".join(_read("known-limitations.md").split())
+        for text in ("archived projects", "unowned_folders", "archive deletion",
+                     "An unreadable archive index blocks the archive actions",
+                     "answer `503 tracking_storage_failed`, also after a restart"):
+            self.assertIn(text, limits, text)
+        for flat in (" ".join(_read("onboarding.md").split()), read_root("README.md")):
+            self.assertIn("archived projects", flat)
+
+    def test_wait_capture_is_documented(self):
+        technical = " ".join(self.technical.split())
+        for text in ("wait_sec", "requires a request_id", "measurement_active",
+                     "capture_target_changed", '"already_saved": true', '"phase": "waiting_fix"',
+                     "120 s", "no idempotency beyond the duplicate guard"):
+            self.assertIn(text, technical, text)
+        diagnostics = " ".join(self.diagnostics.split())
+        import capture
+        for text in ("capture_attempt", "dropped_capture_events") + capture.RESULTS:
+            self.assertIn("`%s`" % text, diagnostics, text)
+        limitations = " ".join(self.limitations.split())
+        for text in ("ValueError", "after the storage call returned", "unclear",
+                     "restart"):
+            self.assertIn(text, limitations, text)
 
 
 if __name__ == "__main__":

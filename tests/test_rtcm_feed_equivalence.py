@@ -8,8 +8,8 @@ from unittest import mock
 
 from support import net
 import rtcm_reference
-from test_field_diagnostics import frame as crc_frame
-from test_rtcm import SUNDAY_0001, msm_epoch
+from fakes import payload_frame as crc_frame
+from fakes import SUNDAY_0001, msm_epoch
 
 MSM_NUMBERS = (1075, 1077, 1085, 1095, 1125, 1137)
 MSM_PAYLOAD_LENGTHS = (2, 6, 7, 8, 40, 300)
@@ -163,7 +163,7 @@ class TestFeedBuffers(unittest.TestCase):
         for byte in msm_epoch(1075, 78_000):
             counter.feed(bytes([byte]))
             self.assertIs(counter._buf, buf0)
-            self.assertEqual(len(counter._buf), 7)
+            self.assertEqual(len(counter._buf), 22)
         self.assertEqual(counter.counts, {1075: 1})
 
 

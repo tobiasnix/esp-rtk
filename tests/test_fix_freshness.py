@@ -4,6 +4,7 @@ import time
 import unittest
 from unittest import mock
 
+import support
 from support import state, cfg
 import tracking
 
@@ -31,12 +32,32 @@ class TestFixFreshness(unittest.TestCase):
             tracker.enqueue_fix.return_value = False
             self.app.update_fix(dict(fix))
 
-    def test_update_fix_never_reads_the_wall_clock(self):
-        with mock.patch.object(state.time, "time", side_effect=AssertionError("wall clock")):
+    def test_freshness_itself_never_reads_the_wall_clock(self):
+        # The log stamps its lines with the device clock (#142), so it is mocked here.
+        with support.patch_module_global("state", "log"), \
+                mock.patch.object(state.time, "time", side_effect=AssertionError("wall clock")):
             self.publish(GGA, 1000)
             self.publish(GGA, 1000)
         self.assertFalse(hasattr(self.app, "last_fix_time"))
         self.assertNotIn("_last_fix_time", vars(self.app))
+
+    def test_status_change_stamps_its_line_while_freshness_ignores_the_wall_clock(self):
+        # The real logger: a set clock stamps the status line, an unset one does not;
+        # the freshness values are the same either way.
+        results = []
+        for wall, stamp in ((EPOCH_2000 + JUMP_26Y_S, r" %d\] " % JUMP_26Y_S), (EPOCH_2000 + 5, r"\] ")):
+            self.app, self.now = state.AppState(), 10_000
+            with mock.patch.object(time, "time", return_value=wall), \
+                    mock.patch.dict(cfg.CONFIG, {"log_level": "INFO", "log_mute": ""}), \
+                    mock.patch("builtins.print") as printed:
+                self.publish(GGA, 1000)
+                self.now += 1500
+                results.append((self.app.fix_age_ms(), self.app.fix_is_stale(), self.app.fix_state()))
+            lines = [c.args[0] for c in printed.call_args_list if "Fix: RTK_FIXED" in str(c.args[0])]
+            self.assertEqual(len(lines), 1, printed.call_args_list)
+            self.assertRegex(lines[0], r"^\[\s*[\d.]+%sINFO  GNSS  Fix: RTK_FIXED" % stamp)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][0], 1500)
 
     def test_rtc_jump_of_26_years_between_two_fixes_keeps_the_age(self):
         with mock.patch.object(state.time, "time", return_value=EPOCH_2000):

@@ -2,13 +2,10 @@
 """System part of the runtime state: SystemState owns uptime, clock steps, loop lag, heartbeats, the error list and the device identity.
 """
 import time
+from cfg_logging import clock_is_valid as clock_is_valid  # the log stamps by the same rule
 
-
-def clock_is_valid(tm=None):
-    """True when the RTC holds a plausible UTC date (2024..2099). The one definition used by gnss and net."""
-    if tm is None:
-        tm = time.gmtime()
-    return 2024 <= tm[0] <= 2099
+# Stall records kept per field sample (#41 D21); later ones are counted as dropped.
+LAG_STEPS_MAX = 4
 
 
 class SystemState:
@@ -23,6 +20,9 @@ class SystemState:
         self.clock_steps = 0
         # Largest event-loop lag since the field recorder last took it; None if no tick ran.
         self._loop_lag_window_max_ms = None
+        # Storage steps of the stalls over one second since the recorder last took
+        # them (#41 D21): None or up to LAG_STEPS_MAX [name, max_ms, sum_ms, count, lag_ms].
+        self._lag_steps = None
         self.errors = []
         # Signs of life of the long-running tasks; the watchdog feeds only as long as
         # everyone is fresh.
@@ -50,7 +50,7 @@ class SystemState:
         return self._uptime_s
 
     def beat(self, name):
-        """Lebenszeichen eines Tasks."""
+        """Record a task heartbeat."""
         self.heartbeat[name] = time.ticks_ms()
 
     def note_loop_lag(self, lag_ms):
@@ -68,6 +68,29 @@ class SystemState:
         window = self._loop_lag_window_max_ms
         if window is None or lag_ms > window:
             self._loop_lag_window_max_ms = lag_ms
+
+    def note_lag_step(self, step, lag_ms):
+        """Copy fsutil.STORAGE_STEP for one stall over one second (#41 D21).
+
+        Classes for the reader: storage if sum_ms >= 0.8 * lag_ms, partial if
+        sum_ms is smaller but not 0, unknown if nothing was tagged. Runs only
+        for such a stall, so its allocation is not per tick."""
+        record = [step[0], step[1], step[2], step[3], lag_ms]
+        stats = self.stats
+        stats["loop_lag_step"] = record
+        steps = self._lag_steps
+        if steps is None:
+            self._lag_steps = [record]
+        elif len(steps) < LAG_STEPS_MAX:
+            steps.append(record)
+        else:
+            stats["loop_lag_steps_dropped"] = stats.get("loop_lag_steps_dropped", 0) + 1
+
+    def take_lag_steps(self):
+        """The stall records since the previous call (None if there were none); resets them."""
+        steps = self._lag_steps
+        self._lag_steps = None
+        return steps
 
     def take_loop_lag_window_max(self):
         """Return the largest lag since the previous call and reset the window.
@@ -92,7 +115,6 @@ class SystemState:
             self.errors.pop(0)
 
 
-# Modular global references for the Ctrl-C-Cleanup: In V9.0, "if 'gnss' in locals()" ran
-# into the void in the except block because gnss lived locally in main() - the cleanup
-# was never executed.
+# Module-level references let Ctrl-C cleanup access instances created locally
+# inside main().
 _instances = {}

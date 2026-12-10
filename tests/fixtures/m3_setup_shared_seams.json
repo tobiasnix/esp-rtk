@@ -1,0 +1,92 @@
+{
+  "src/15-store-api.js": {
+    "baseline_sha256": "08b426317b90635fdfc2d89fa61bb11fa158ebf7dcb6eb6aedb28e1e60408cd0",
+    "seams": [
+      {
+        "current": "const field=typeof fieldSetupDirtyGuard===\"function\"&&fieldSetupDirtyGuard();if(!leavingDocument&&field){if(leavePause&&!userAction)return Promise.resolve();leavePause=null;leaveQuestion=field.ask(true).then(accepted=>{leaveQuestion=null;if(!field.alive())return;if(!accepted){field.claim=null;const pause=leavePause={};setTimeout(()=>{if(leavePause===pause)leavePause=null;},LEAVE_QUESTION_PAUSE_MS);return;}field.discard();field.claim=null;return leaveDocument(go);});return leaveQuestion;}",
+        "baseline": ""
+      }
+    ]
+  },
+  "src/90-live-router.js": {
+    "baseline_sha256": "9887398efe2fd01c4574aadbae1902d04daa50001d35ef17e73ee9108a9ca584",
+    "seams": [
+      {
+        "current": "if(typeof fieldSetupBeforeRoute===\"function\"&&!await fieldSetupBeforeRoute())return;",
+        "baseline": ""
+      },
+      {
+        "current": "async function renderRoute(retry=0,beforeReplace=null){",
+        "baseline": "async function renderRoute(retry=0){"
+      },
+      {
+        "current": "let nextController;if(beforeReplace){nextController=new AbortController();try{beforeReplace(activeController,nextController);}catch{/* Optional focus handoff cannot block route replacement. */}}if(activeController)activeController.abort();activeController=nextController||new AbortController();",
+        "baseline": "if(activeController)activeController.abort();activeController=new AbortController();"
+      }
+    ]
+  },
+  "src/99-boot.js": {
+    "baseline_sha256": "b2e068d16959844828829246374e690bbb6da4f0c25b97b66f75ac738c44b8d9",
+    "seams": [
+      {
+        "current": "// #63 records route entry metadata without changing existing sheet or configuration behavior.\nfieldSetupTrackEntry();addEventListener(\"popstate\",fieldSetupTrackEntry,{capture:true});addEventListener(\"hashchange\",fieldSetupTrackEntry,{capture:true});\n",
+        "baseline": ""
+      },
+      {
+        "current": "document.addEventListener(\"click\",event=>{const link=event.target.closest&&event.target.closest('a[href^=\"/#\"]');if(link&&typeof fieldSetupLink===\"function\"&&fieldSetupLink(link.href))event.preventDefault();});\n",
+        "baseline": ""
+      },
+      {
+        "current": "||typeof fieldSetupDirtyGuard===\"function\"&&fieldSetupDirtyGuard()",
+        "baseline": ""
+      },
+      {
+        "current": "headerSignOut();displayLanguageRender();});",
+        "baseline": "headerSignOut();renderRoute();});"
+      }
+    ]
+  },
+  "hook_pins": {
+    "function_owners": {
+      "src/90-live-router.js": {
+        "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+        "baseline_sha256": "9887398efe2fd01c4574aadbae1902d04daa50001d35ef17e73ee9108a9ca584",
+        "reason": "#63 router hooks: renderRoute carries the fieldSetupBeforeRoute entry hook and the beforeReplace focus handoff (replaces the whole-file baseline of test_ui_field_setup)."
+      },
+      "src/99-boot.js": {
+        "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+        "baseline_sha256": "b2e068d16959844828829246374e690bbb6da4f0c25b97b66f75ac738c44b8d9",
+        "reason": "#63 entry and click hooks (fieldSetupTrackEntry, link click guard, configuration dirty guard, beforeunload), the offline/online/visibility poll stops and the boot calls (replaces the whole-file baseline of test_ui_field_setup). Released: the live-state and map clicks and the language re-render (whose #63 seam stays checked by count); headerSignOut goes to #110."
+      }
+    },
+    "pins": {
+      "src/90-live-router.js|async function renderRoute(": "26c88fdd9ccd72b4d20069df046b7591289d9fdc88d996e2e5ebfa94721d72ac",
+      "src/99-boot.js|fieldSetupTrackEntry();": "f7b17d460555f1c08e6264a79da5b6c065136aa617e0c924ba14d947b41b9eb1",
+      "src/99-boot.js|addEventListener(\"popstate\",fieldSetupTrackEntry,": "f92b76f3958337d7a97f98086019e85c6d178334b8eeaa0b7bc6d8e74dac6761",
+      "src/99-boot.js|addEventListener(\"hashchange\",fieldSetupTrackEntry,": "3f7274f1add3623c795fac5046d14903932867289518320bd3569224a011f5bf",
+      "src/99-boot.js|addEventListener(\"hashchange\",()=>renderRoute());": "768b7aea276b855108bed0e029bcd631f425e0bbda4a0845f125f017b6f54f87",
+      "src/99-boot.js|addEventListener(\"offline\",": "1b5f397d0de46884a8cd2f1585531a5057ab4646381eeb72728531c190a2f543",
+      "src/99-boot.js|addEventListener(\"online\",": "4611a3af933b378ba3063d26d3da5ca9e5399c04b9f314dd7df78e9efe103f32",
+      "src/99-boot.js|document.addEventListener(\"visibilitychange\",()=>{syncWakeLock();": "9064cf703f1c934d27a6b52ea73373831b15dae41464b338d2dc2165580ca631",
+      "src/99-boot.js|document.addEventListener(\"click\",event=>{": "4c6ec59fe2745d5a4793efb8a6a63835b6231fabb6e5448558ce704603169234",
+      "src/99-boot.js|document.addEventListener(\"click\",async event=>{": "251b1626f1b08c8237d8c31fb3f3ce52cb3f2059e218d1e939e63704e5f80a11",
+      "src/99-boot.js|addEventListener(\"beforeunload\",": "cbf3dfe56eb5d6266977d9a80f839a69d1427201245e7459c6e6ecebce3d8475",
+      "src/99-boot.js|canonicalizeRoute();": "073ca0fec8ccdd20f31d37d9332625d139c16654ae3b267af2e6a66aad1a4554",
+      "src/99-boot.js|resumeRestartWatch();": "5a7bd8ff68073607271fed9e4e6724041fb72b2da6e22ab64b7b107840d36fd1",
+      "src/99-boot.js|renderRoute();": "d79b9e4ce75be71b245099ec9bc7fa0dc1183142fac59e1d8de499f7009c9814",
+      "src/99-boot.js|noteLiveAttempt();": "eaac3c5658d9c44538a1fd21bc4c47ee06109fa0a757075fc419998421de849b",
+      "src/99-boot.js|setInterval(()=>tickFreshness(),1000);": "5e557885169b24fd3e744efe05c5e632d0ff8ac4c8921bd8c5a77020565ac453",
+      "src/99-boot.js|document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden){noteLiveAttempt(": "421248f73f65b330d9a3cd9b71507c1e29d2ed4f4c2ded31e0597fad8e898f34"
+    },
+    "released_with_successor": {
+      "src/99-boot.js|headerSignOut();": {
+        "issue": "#110",
+        "plan": "docs/internal/superpowers/plans/2026-11-09-ux-110-shell-routes.md",
+        "tests": [
+          "test_sign_out_never_uses_the_session_question",
+          "test_header_has_pill_heading_and_one_action_slot"
+        ]
+      }
+    }
+  }
+}

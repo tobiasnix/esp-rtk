@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Device-wide measurement defaults: the method beside the gate (#24b)."""
+from host_fakes import temporary_directory
 import asyncio
 import copy
 import json
 import os
-import tempfile
 import time
 import unittest
 from unittest import mock
@@ -12,9 +12,9 @@ from unittest import mock
 from support import cfg, state, web
 import tracking
 import web_routing
-from test_gate_consistency import GGA, GST
-from test_access_v11 import FakeHttpWriter
-from test_live_snapshot import FakeWriter
+from gate_consistency_fixtures import GGA, GST
+from http_request_fixtures import FakeHttpWriter
+from live_snapshot_fixtures import FakeWriter
 
 
 def call_gate(method, payload=None, dump=True):
@@ -159,7 +159,7 @@ class _ConfigCase(unittest.TestCase):
 
     def setUp(self):
         self.cwd = os.getcwd()
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-24b-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-24b-")
         os.chdir(self.tmp)
         self.saved = dict(cfg.CONFIG)
         self.saved_access_state = state.app.stats.get("access_state")

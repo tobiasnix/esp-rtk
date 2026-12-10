@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Flash stalls fit the overall HTTP deadline without resetting that deadline."""
+
+from support import FakeStreamWriter
+
+import support  # noqa: F401 - initializes the host import path and device fakes
 import asyncio
 import unittest
 from unittest import mock
@@ -12,7 +16,7 @@ class TestHttpFlashDelays(unittest.IsolatedAsyncioTestCase):
     async def read_with_delays(self, parts, body=False):
         clock = [0]
 
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount):
                 delay, value = parts.pop(0)
                 clock[0] += delay
@@ -27,8 +31,8 @@ class TestHttpFlashDelays(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(web.time, "ticks_ms", lambda: clock[0]), \
                 mock.patch.object(web.asyncio, "wait_for", timed_read):
-            return (await web._read_body(Reader(), b"", 4) if body else
-                    await web._read_request(Reader()))
+            return (await web._read_body(ScriptedReader(), b"", 4) if body else
+                    await web._read_request(ScriptedReader()))
 
     async def test_header_survives_one_flash_commit_within_five_seconds(self):
         header, body, error = await self.read_with_delays([
@@ -50,22 +54,12 @@ class TestHttpFlashDelays(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error, "header_timeout")
 
     async def test_parser_rejection_logs_reason_and_closes_connection(self):
-        class Writer:
-            def __init__(self):
-                self.data = b""
-                self.closed = False
-            def write(self, data):
-                self.data += data
-            async def drain(self):
-                pass
-            def close(self):
-                self.closed = True
-            async def wait_closed(self):
-                pass
+        def ResponseWriter():
+            return FakeStreamWriter(peer=None, local=None)
 
         for reason in ("header_timeout", "header_incomplete", "header_too_large"):
             with self.subTest(reason=reason):
-                writer = Writer()
+                writer = ResponseWriter()
                 admitted = web._http_connections
                 with mock.patch.object(web, "_read_request", mock.AsyncMock(
                         return_value=(None, None, reason))), \

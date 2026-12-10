@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+extendDictionaries({
+  "en": {
+    "shell.nav_field": "Field",
+    "shell.connections_edit": "Edit connections",
+    "shell.sign_out_unsaved": "Discard changes and sign out?",
+    "shell.sign_out_discard": "Discard and sign out",
+    "shell.sign_out_stay": "Stay",
+    "shell.signing_out": "Signing out …",
+    "shell.pill_corrections": "Corrections",
+    "shell.pill_sats": "{count} sat",
+    "shell.pill_lost": "disconnected",
+    "shell.pill_rec": "REC",
+    "shell.conn_lost": "Connection to the device lost",
+    "shell.why": "Why not?",
+    "shell.ntrip": "Correction source",
+    "shell.info": "Info",
+    "shell.project": "Project",
+    "shell.back_to": "Back to {context}",
+    "shell.skip_content": "Skip to content",
+    "shell.primary_nav": "Primary navigation",
+    "shell.actions": "Page actions",
+    "shell.capture": "Capture result"
+  },
+  "de": {
+    "shell.nav_field": "Feld",
+    "shell.connections_edit": "Verbindungen bearbeiten",
+    "shell.sign_out_unsaved": "Änderungen verwerfen und abmelden?",
+    "shell.sign_out_discard": "Verwerfen und abmelden",
+    "shell.sign_out_stay": "Bleiben",
+    "shell.signing_out": "Abmelden …",
+    "shell.pill_corrections": "Korrekturen",
+    "shell.pill_sats": "{count} Sat",
+    "shell.pill_lost": "getrennt",
+    "shell.pill_rec": "REC",
+    "shell.conn_lost": "Verbindung zum Gerät verloren",
+    "shell.why": "Warum nicht?",
+    "shell.ntrip": "Korrekturquelle",
+    "shell.info": "Info",
+    "shell.project": "Projekt",
+    "shell.back_to": "Zurück zu „{context}“",
+    "shell.skip_content": "Zum Inhalt springen",
+    "shell.primary_nav": "Hauptnavigation",
+    "shell.actions": "Seitenaktionen",
+    "shell.capture": "Aufnahmeergebnis"
+  }
+});

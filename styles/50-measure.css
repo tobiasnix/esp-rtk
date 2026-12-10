@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.readiness-hero{display:grid;gap:var(--space-4);padding:var(--space-8);color:var(--text);background:var(--surface);min-width:0}
+.readiness-hero .hero-state{padding:var(--space-4) var(--space-8);gap:var(--space-8);min-height:32px}.field-progress:empty{display:none}.readiness-hero .kit-chevron{transition:none}
+.readiness-hero .hero-state b{font-size:var(--text-size-17);line-height:1.25}
+.readiness-hero .hero-state span:empty{display:none}
+.field-reason,.hero-activity{margin:0;font-size:var(--text-size-14);line-height:1.25;overflow-wrap:anywhere}
+.hero-activity{font-size:var(--text-size-12);color:var(--text-2)}
+.readiness-hero .metric-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-8)}
+.readiness-hero .kit-metric>div{gap:var(--space-4);min-height:28px}
+.readiness-hero .kit-metric .kit-mark{flex:0 0 24px}
+.readiness-hero .kit-metric b{font-size:var(--text-size-16);line-height:1.3}
+.readiness-hero .kit-metric>span{font-size:var(--text-size-12);min-height:2.8em}
+@media(min-width:360px){.readiness-hero .kit-metric>span{min-height:0}}
+.readiness-hero .kit-metric b,.condition-detail{font-variant-numeric:tabular-nums}
+.condition-list{display:grid;margin-top:var(--space-8)}
+.condition{display:flex;align-items:flex-start;gap:var(--space-8);padding:var(--space-8) 0;border-top:1px solid var(--line-subtle);font-size:var(--text-size-14);color:var(--text)}
+.condition>div{min-width:0;flex:1}
+.condition b,.condition small{display:block;overflow-wrap:anywhere}
+.condition small{font-size:var(--text-size-13);line-height:1.4}
+.condition-diagnostic:not([hidden]){display:flex;gap:var(--space-4);align-items:flex-start;margin-top:var(--space-4);color:var(--text-2)}
+.condition-diagnostic .kit-mark{flex:0 0 22px}
+.field-reminders{display:grid;gap:var(--space-8)}
+.field-reminders:empty{display:none}
+.field-reminders .kit-callout{padding:var(--space-12)}
+.status-last{padding:var(--space-8) var(--space-12);font-size:var(--text-size-14)}
+.status-last p,.status-last .kit-section-label{margin:0 0 var(--space-4)}.status-last p:last-child{margin:0}
+.field-side .context-row{display:grid;gap:var(--space-4);font-size:var(--text-size-13);padding:var(--space-4) 0}
+.field-side .context-row b{font-family:var(--mono);overflow-wrap:anywhere}
+.measure-line-context{margin:var(--space-8) 0 0;overflow-wrap:anywhere;font-size:var(--text-size-14)}
+.measure-actions>.kit-button{min-width:0;font-size:var(--text-size-14);padding:var(--space-8) var(--space-4)}
+.measure-actions>.kit-button[data-action="choose-project"]{grid-column:1/-1}
+.measure-actions>.measurement-resume{grid-column:1/-1;grid-row:1}
+.capture-strip .kit-capture{grid-template-columns:max-content minmax(0,1fr);gap:var(--space-8);padding:var(--space-8);min-width:0}
+.capture-strip .kit-capture>div{min-width:0}
+.capture-strip .kit-capture>div>span{font-size:var(--text-size-12);overflow-wrap:anywhere}
+.capture-strip .kit-capture>.kit-button{grid-column:2;font-size:var(--text-size-14)}
+.capture-strip .kit-capture>[data-feedback-dismiss]{grid-column:1;grid-row:2;padding:var(--space-4);font-size:var(--text-size-12);white-space:nowrap;overflow-wrap:normal}
+.capacity-row{display:grid;gap:var(--space-4)}
+.capacity-row h2{display:none}
+.capacity-row progress{width:100%}
+.capacity-row .btn{justify-self:start}
+.capacity-row>a{display:inline-flex;align-items:center;min-height:var(--tap);justify-self:start}
+.status-diagnostics summary{min-height:var(--tap);display:flex;align-items:center;cursor:pointer}
+
+.asset-sheet .chip-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.asset-sheet .chip-grid>button{min-width:0;padding:var(--space-4);font-size:var(--text-size-13)}
+.field-hero-head{display:flex;gap:var(--space-8);justify-content:space-between;align-items:baseline;min-width:0}.field-hero-head .kit-section-label{margin:0;font-size:var(--text-size-12);line-height:1.25}.field-age{font:var(--weight-normal) var(--text-size-12)/1.3 var(--font);color:var(--text-2)}.field-state-form{display:grid;gap:var(--space-4)}.field-state-form[hidden]{display:none}
+.field-last-row{display:flex;flex-wrap:wrap;gap:var(--space-8);align-items:center;justify-content:space-between}.field-last-row>div{flex:1 1 80px;min-width:80px;overflow-wrap:break-word}.field-last-row>.kit-button{flex:none;max-width:100%;overflow-wrap:normal}

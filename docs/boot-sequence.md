@@ -45,11 +45,22 @@ whether this is a safe-mode start. Safe mode is entered after
 `SAFE_MODE_UPTIME_SEC` (300 s) of uptime, and only crash-like reset causes are
 counted; plugging the device in or a planned reset clears the counter.
 `SAFE_MODE_UPTIME_SEC` is not a start-up delay: it defines when a running boot
-counts as successful.
+counts as successful. Five boots in a row that ended in an automatic storage
+restart also mean safe mode; that streak comes from the slot at the start of
+RTC memory, which the flight recorder reads when `cfg` is imported and at once
+resets to "no restart".
 
 The start summary (reset cause, failed boots, version) is printed and also
 written to the persistent error log, because the serial line is often not
 re-enumerated yet at this point.
+
+If the previous boot ended in a storage restart, `main()` then sets
+`stats.storage_reset` (`op`, `errno`, `streak`), logs one `ERROR FS` line and
+adds a Diagnostics notice (a full flash is named as such). Finally it wires the
+production trip, `tracker.set_storage_trip(cfg.storage_trip)`, before any task
+starts: from now on a failed survey write restarts the device, during the
+survey load as well (see [technical.md](technical.md), *Write fence and storage
+restart*).
 
 ## 4. BOOT button
 
@@ -112,16 +123,29 @@ Only then are the supervised tasks created and handed to the event loop:
 `tracker.initialize_async()`, which
 
 1. completes a published restore or deletes an unpublished restore staging,
-   one rename or remove per scheduler turn,
-2. loads the point store,
+   one rename or remove per scheduler turn (a published or unpublished
+   reactivation likewise); this is also how a restore or reactivation that
+   failed after its commit rename attempt ends, because the device restarted
+   at once instead of retrying (operations 11 and 12 in `stats.storage_reset`),
+2. loads the point store and checks that point data has a usable point-file
+   list: point files with data and no list candidate accepted completely fail
+   the load with the cause `point_manifest_unusable`, before anything is
+   written,
 3. consumes the recovery generator, yielding to the event loop and feeding the
    task heartbeat every 16 steps: recover the index, load the checkpoint,
    replay the journal segments that are newer than the checkpoint, repair
    active references, recompute every line summary whose vertex count no
-   longer matches the line, and rewrite the small index,
+   longer matches the line, rewrite the small index only if it is missing or
+   stale, and measure the files of the storage-size counter once,
 4. deletes point-store segment files that no manifest names, but only after
    the main manifest itself loaded,
 5. loads the archive index.
+
+After the parallel-benchmark preparation and before the survey is marked
+loaded, the task takes the boot's first flash free-space sample
+(`warm_flash_sample_async()`, one `statvfs`; it waits while storage
+maintenance runs, and a failure is logged without stopping the start-up). The
+first capture after `ready` therefore does not walk the file system (#41).
 
 A summary that has to be recomputed is read through a sequential line
 iterator over the point store, one step per vertex, instead of a random read
@@ -132,8 +156,9 @@ log records `Survey storage ready: <n> points in <ms> ms.`; what steps 1 and 4
 repaired is published as `stats.storage_recovery` in `/status`. On failure the
 tracker stays unloaded, the state becomes `{"state": "error", "code": ...,
 "message": ...}` (`restore_commit_unreadable` or `restore_install_failed` for a
-survey restore that cannot be finished, otherwise `survey_recovery_failed`), the
-log records `Survey recovery failed: ...`, and the task keeps its heartbeat alive
+survey restore that cannot be finished, otherwise `survey_recovery_failed` with
+the `cause` of the failing step; a recovery write that finds the flash full is
+named `recovery_needs_space`), the log records `Survey recovery failed: ...`, and the task keeps its heartbeat alive
 so the watchdog does not restart the device.
 
 After a restart the first map request delivers a complete map; incremental

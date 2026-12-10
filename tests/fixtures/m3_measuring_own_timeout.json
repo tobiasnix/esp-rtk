@@ -1,0 +1,13 @@
+{
+  "error": "invalid_tracking_request",
+  "message": "Not enough valid GNSS samples were received.",
+  "reasons": [],
+  "measurement_refusal": {
+    "request_id": "own_61",
+    "cause": "timeout",
+    "limit_sec": 20,
+    "collected": 1,
+    "total": 5,
+    "last_rejected_reasons": ["rtk_fixed_required"]
+  }
+}

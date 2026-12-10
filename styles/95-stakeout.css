@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.stakeout-settings .kit-sheet-content{display:grid;gap:var(--s3)}
+.kit-actions:has(>[data-action="next"]:only-child){grid-template-columns:minmax(0,1fr)}
+.stakeout-list{display:grid;min-width:0}
+.targets-head{display:grid;gap:var(--s2);min-width:0}
+.targets-next{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.targets-controls{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;justify-content:space-between}
+.targets-filled,.stakeout-sets{display:grid;gap:var(--s3);min-width:0}
+.targets-empty{display:grid;gap:var(--s2);justify-items:start}
+.stakeout-import-sheet .kit-sheet-content{display:grid;gap:var(--s3)}

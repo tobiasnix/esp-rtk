@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Unreferenced point-store segment files are swept at boot, and only then."""
+from host_fakes import temporary_directory
 import asyncio
 import json
 import os
@@ -12,7 +13,7 @@ import support
 from support import state  # noqa: F401 - MicroPython compatibility
 import tracking
 from pointstore import FlashPointStore
-from test_tracking import FIX
+from fakes import FIX
 
 ORPHAN = json.dumps([3, 1, "line-ghost", [800000000, 5000000000, 1000], [-1]]) + "\n"
 
@@ -306,7 +307,7 @@ class PointStoreQuarantineTests(StoreFixture, unittest.TestCase):
     def test_a_reset_at_any_step_of_the_recovering_boot_keeps_the_newer_files(self):
         from powercut import Injector, PowerCut
         self.damage_main()
-        base = tempfile.mkdtemp(prefix="esp-rtk-quarantine-")
+        base = temporary_directory(self, prefix="esp-rtk-quarantine-")
         self.addCleanup(shutil.rmtree, base, True)
         def stage(name):
             folder = os.path.join(base, name)

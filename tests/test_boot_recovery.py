@@ -14,11 +14,38 @@ from support import state, web
 import tracking
 import pointstore
 from pointstore import FlashPointStore
-from test_tracking import FIX
-from test_http import FakeWriter
+from fakes import FIX
+from http_fixtures import FakeWriter
+from source_checks import has_internal_sources
 
 
 class BootRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_removed_checkpoint_formats_are_rejected_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tracker = tracking.Tracker(os.path.join(folder, "survey"))
+            path = tracker.checkpoint_path
+            for schema in (2, 3, 4):
+                with self.subTest(schema=schema):
+                    payload = {"kind": "survey_checkpoint", "schema_version": schema,
+                               "order": 1, "projects": []}
+                    text = json.dumps(payload)
+                    with open(path, "w") as target: target.write(text)
+                    self.assertIsNone(tracker._read_checkpoint(path, False))
+                    with open(path) as source: self.assertEqual(source.read(), text)
+            for schema in (4, 5):
+                with self.subTest(stream_schema=schema):
+                    rows = [{"kind": "survey_checkpoint_stream", "schema_version": schema,
+                             "record": "header", "order": 1},
+                            {"record": "vertex", "coordinate": [8, 50, 100]},
+                            {"record": "footer"}]
+                    text = "".join(json.dumps(row) + "\n" for row in rows)
+                    with open(path, "w") as target: target.write(text)
+                    with self.assertRaisesRegex(ValueError, "Unknown checkpoint record"):
+                        tracker._read_checkpoint(path, False)
+                    with open(path) as source: self.assertEqual(source.read(), text)
+            tracker._sync_journal(close=True)
+            tracker.point_store.close()
+
     async def test_buffered_selection_handles_long_utf8_rows_and_final_tail(self):
         with tempfile.TemporaryDirectory() as folder:
             store = FlashPointStore(os.path.join(folder, 'points'))
@@ -131,8 +158,7 @@ class BootRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_coordinate_projection_keeps_legacy_and_record_validation(self):
         with tempfile.TemporaryDirectory() as folder:
             store = FlashPointStore(os.path.join(folder, 'points'))
-            legacy = {'schema': 1, 'record': 'vertex', 'order': 1, 'line_id': 'a',
-                      'coordinate': [8., 50., 1], 'measurement': {'source': 'manual'}}
+            legacy = [2, 1, 'a', [8., 50., 1], {'source': 'manual'}]
             self.assertEqual(store._decode(legacy, False)['coordinate'], [800000000, 5000000000, 1000])
             store.append(1, 'a', [800000000, 5000000000, 1000], {'source': 'manual'})
             store.close()
@@ -309,77 +335,7 @@ class LegacyUpgradeTests(_LegacyStoreCase):
                          before["projects"][0]["points"])
         _close(reloaded)
 
-    def test_monolithic_schema3_checkpoint_loads_converted(self):
-        project = {"id": "p", "name": "Legacy", "description": "", "created_at": 1,
-                   "lines": [_legacy_line(
-                       state="finished", finished_at=9,
-                       coordinates=[[8.0, 50.0, 100.0], [8.00002, 50.0, 100.25]],
-                       measurements=[_legacy_measurement(2), _legacy_measurement(3)],
-                       _summary={"vertex_count": 2, "length_m": 999.0,
-                                 "quality_accepted_count": 2, "large_gap_count": 0,
-                                 "max_gap_m": 0.0, "large_vertical_step_count": 0,
-                                 "max_vertical_step_m": 0.0, "overlapping": False})],
-                   "points": [{"id": "point-1", "object_type": "valve", "name": "V-1",
-                               "note": "", "line_id": None, "chainage_m": None,
-                               "lateral_offset_m": None, "side": None,
-                               "projected_coordinate": None,
-                               "coordinate": [-0.654321, 40.0, -2.5],
-                               "measurement": _legacy_measurement(4, source="asset")}]}
-        with open(self.path + ".checkpoint.json", "w", encoding="utf-8") as target:
-            json.dump({"kind": "survey_checkpoint", "schema_version": 3, "order": 4,
-                       "segment": 0, "offset": 0, "profiles": [], "projects": [project],
-                       "active_project_id": "p", "active_line_id": None,
-                       "auto_distance_m": 1.0}, target)
-        recovered = tracking.Tracker(self.path)
-        line = recovered.projects[0]["lines"][0]
-        self.assertEqual(list(line["coordinates"]), [[800000000, 5000000000, 100000],
-                                                     [800002000, 5000000000, 100250]])
-        self.assertEqual([m["precision"] for m in line["measurements"]], ["legacy_float32"] * 2)
-        point = recovered.projects[0]["points"][0]
-        self.assertEqual(point["coordinate"], [-65432100, 4000000000, -2500])
-        self.assertIsNone(point["projected_coordinate"])
-        self.assertEqual(point["measurement"]["precision"], "legacy_float32")
-        # The stale cached length of the former distance model is rebuilt.
-        self.assertNotEqual(line["_summary"]["length_m"], 999.0)
-        self.assertAlmostEqual(line["_summary"]["length_m"], recovered._line_length(line), places=6)
-        backup = recovered.backup()
-        self.assertEqual(backup["schema_version"], 5)
-        tracking.validate_backup(copy.deepcopy(backup))
-        _close(recovered)
-        again = tracking.Tracker(self.path)
-        self.assertEqual(again.backup(), backup)
-        _close(again)
 
-    def test_schema4_snapshot_event_is_converted(self):
-        project = {"id": "p", "name": "Snapshot", "description": "", "created_at": 1,
-                   "lines": [_legacy_line(
-                       coordinates=[[10.0, 51.0, 200.0], [10.00001, 51.0, 200.5]],
-                       measurements=[_legacy_measurement(1), _legacy_measurement(2)],
-                       _summary={"vertex_count": 2, "length_m": 999.0})],
-                   "points": [{"id": "point-1", "object_type": "valve", "name": "V-1",
-                               "note": "", "line_id": "line-a", "chainage_m": 0.0,
-                               "lateral_offset_m": 0.0, "side": "on_line",
-                               "projected_coordinate": [10.0, 51.0, 200.0],
-                               "coordinate": [10.0, 51.0, 200.0],
-                               "measurement": _legacy_measurement(3, source="asset")}]}
-        _write_lines(self.segment(1), [
-            {"event": "snapshot", "order": 3, "schema_version": 4, "projects": [project],
-             "active_project_id": "p", "active_line_id": "line-a", "auto_distance_m": 1.0}])
-        recovered = tracking.Tracker(self.path)
-        line = recovered.projects[0]["lines"][0]
-        self.assertEqual(list(line["coordinates"]), [[1000000000, 5100000000, 200000],
-                                                     [1000001000, 5100000000, 200500]])
-        self.assertEqual([m["precision"] for m in line["measurements"]], ["legacy_float32"] * 2)
-        point = recovered.projects[0]["points"][0]
-        self.assertEqual(point["coordinate"], [1000000000, 5100000000, 200000])
-        self.assertEqual(point["projected_coordinate"], [1000000000, 5100000000, 200000])
-        self.assertEqual(point["measurement"]["precision"], "legacy_float32")
-        self.assertAlmostEqual(line["_summary"]["length_m"], recovered._line_length(line), places=6)
-        backup = recovered.backup()
-        _close(recovered)
-        again = tracking.Tracker(self.path)
-        self.assertEqual(again.backup(), backup)
-        _close(again)
 
     def test_schema4_checkpoint_summary_length_is_recomputed_on_first_load(self):
         stale = {"vertex_count": 2, "length_m": 999.0, "quality_accepted_count": 2,
@@ -477,50 +433,15 @@ class LegacyUpgradeTests(_LegacyStoreCase):
         # schema-5 one: the deficit goes to the point-store history check.
         shutil.rmtree(self.tmp.name); os.makedirs(self.tmp.name)
         self.write_schema4_store(point_count=2)
-        with mock.patch.object(pointstore.FlashPointStore, "checkpoint_counts_match",
-                               return_value=False) as check:
-            behind = tracking.Tracker(self.path)
+        def unexplained(*args):
+            return False
+            yield                      # the cooperative deficit check (#134 D1)
+        with mock.patch.object(pointstore.FlashPointStore, "checkpoint_counts_steps",
+                               side_effect=unexplained) as check:
+            with self.assertRaisesRegex(ValueError, "complete journal history"):
+                tracking.Tracker(self.path)
         check.assert_called_once_with({"line-a": 2}, 3)
-        self.assertEqual(behind._checkpoint_order, 0)
-        _close(behind)
 
-    def test_schema3_stream_checkpoint_vertex_records_load_converted(self):
-        measurement = _legacy_measurement(2, source="start")
-        _write_lines(self.path + ".checkpoint.json", [
-            {"kind": "survey_checkpoint_stream", "schema_version": 3, "record": "header",
-             "order": 4, "segment": 0, "offset": 0, "profiles": []},
-            {"record": "project", "project": {"id": "p", "name": "Legacy",
-                                              "description": "", "created_at": 1}},
-            {"record": "line", "project_id": "p", "line": _legacy_line(
-                state="finished", _summary={"vertex_count": 2, "length_m": 999.0})},
-            {"record": "vertex", "line_id": "line-a", "coordinate": [8.0, 50.0, 123.4],
-             "measurement": measurement},
-            {"record": "vertex", "line_id": "line-a", "coordinate": [8.00001, 50.0, 123.4],
-             "measurement": _legacy_measurement(3)},
-            {"record": "asset", "project_id": "p", "point": {
-                "id": "point-1", "object_type": "valve", "name": "V-1", "note": "",
-                "line_id": "line-a", "chainage_m": 0.0, "lateral_offset_m": 0.0,
-                "side": "on_line", "coordinate": [8.0, 50.0, 100.0],
-                "projected_coordinate": [8.0, 50.0, 123.4],
-                "measurement": _legacy_measurement(4, source="asset")}},
-            {"record": "footer", "active_project_id": "p", "active_line_id": None,
-             "auto_distance_m": 1.0}])
-        recovered = tracking.Tracker(self.path)
-        line = recovered.projects[0]["lines"][0]
-        self.assertEqual(list(line["coordinates"]), [[800000000, 5000000000, 123400],
-                                                     [800001000, 5000000000, 123400]])
-        self.assertEqual([m["precision"] for m in line["measurements"]], ["legacy_float32"] * 2)
-        point = recovered.projects[0]["points"][0]
-        self.assertEqual(point["coordinate"], [800000000, 5000000000, 100000])
-        self.assertEqual(point["projected_coordinate"], [800000000, 5000000000, 123400])
-        self.assertEqual(point["measurement"]["precision"], "legacy_float32")
-        self.assertLess(line["_summary"]["length_m"], 1.0)
-        backup = recovered.backup()
-        tracking.validate_backup(copy.deepcopy(backup))
-        _close(recovered)
-        again = tracking.Tracker(self.path)
-        self.assertEqual(again.backup(), backup)
-        _close(again)
 
     def test_cooperative_boot_converts_the_same_way(self):
         self.write_schema4_store()
@@ -541,10 +462,8 @@ class LegacyUpgradeTests(_LegacyStoreCase):
             rows = [json.loads(raw) for raw in source]
         rows[0]["schema_version"] = 6
         _write_lines(self.path + ".checkpoint.json", rows)
-        recovered = tracking.Tracker(self.path)
-        self.assertEqual(recovered.projects, [])
-        self.assertEqual(recovered._checkpoint_order, 0)
-        _close(recovered)
+        with self.assertRaisesRegex(ValueError, "complete journal history"):
+            tracking.Tracker(self.path)
 
 
 class LegacyValuePolicyTests(_LegacyStoreCase):
@@ -644,56 +563,7 @@ class LegacyValuePolicyTests(_LegacyStoreCase):
         self.assertNotIn("95", errors[0][2])
         _close(recovered)
 
-    def test_invalid_embedded_vertex_is_skipped_with_its_measurement(self):
-        project = {"id": "p", "name": "Legacy", "description": "", "created_at": 1,
-                   "lines": [_legacy_line(
-                       state="finished", finished_at=9,
-                       coordinates=[[8.0, 50.0, 100.0], [8.00001, 50.0, 100000.5],
-                                    [8.00002, 50.0, 100.25]],
-                       measurements=[_legacy_measurement(2), _legacy_measurement(3),
-                                     _legacy_measurement(4)])],
-                   "points": [self.asset("V-1", None, [8.0, 50.0, 100.0], None, 5)]}
-        with open(self.path + ".checkpoint.json", "w", encoding="utf-8") as target:
-            json.dump({"kind": "survey_checkpoint", "schema_version": 3, "order": 5,
-                       "segment": 0, "offset": 0, "profiles": [], "projects": [project],
-                       "active_project_id": "p", "active_line_id": None,
-                       "auto_distance_m": 1.0}, target)
-        recovered = tracking.Tracker(self.path)
-        line = recovered.projects[0]["lines"][0]
-        self.assertEqual(list(line["coordinates"]), [[800000000, 5000000000, 100000],
-                                                     [800002000, 5000000000, 100250]])
-        self.assertEqual([m["record_order"] for m in line["measurements"]], [2, 4])
-        self.assertEqual([m["recorded_at"] for m in line["measurements"]], [2, 4])
-        self.assertEqual([p["id"] for p in recovered.projects[0]["points"]], ["V-1"])
-        self.assertEqual(state.app.stats["legacy_conversion_errors"], 1)
-        errors = self.errors()
-        self.assertEqual(len(errors), 1)
-        self.assertIn("line line-a vertex 3", errors[0][2])
-        _close(recovered)
 
-    def test_invalid_stream_vertex_record_is_skipped(self):
-        _write_lines(self.path + ".checkpoint.json", [
-            {"kind": "survey_checkpoint_stream", "schema_version": 3, "record": "header",
-             "order": 4, "segment": 0, "offset": 0, "profiles": []},
-            {"record": "project", "project": {"id": "p", "name": "Legacy",
-                                              "description": "", "created_at": 1}},
-            {"record": "line", "project_id": "p", "line": _legacy_line(state="finished")},
-            {"record": "vertex", "line_id": "line-a", "coordinate": [8.0, 50.0, 123.4],
-             "measurement": _legacy_measurement(2, source="start")},
-            {"record": "vertex", "line_id": "line-a", "coordinate": [181.0, 50.0, 123.4],
-             "measurement": _legacy_measurement(3)},
-            {"record": "vertex", "line_id": "line-a", "coordinate": [8.00002, 50.0, 123.4],
-             "measurement": _legacy_measurement(4)},
-            {"record": "footer", "active_project_id": "p", "active_line_id": None,
-             "auto_distance_m": 1.0}])
-        recovered = tracking.Tracker(self.path)
-        line = recovered.projects[0]["lines"][0]
-        self.assertEqual(list(line["coordinates"]), [[800000000, 5000000000, 123400],
-                                                     [800002000, 5000000000, 123400]])
-        self.assertEqual([m["record_order"] for m in line["measurements"]], [2, 4])
-        self.assertEqual(state.app.stats["legacy_conversion_errors"], 1)
-        self.assertIn("line line-a vertex 3", self.errors()[0][2])
-        _close(recovered)
 
     def test_unconvertible_point_store_vertex_costs_only_that_vertex(self):
         # Codex #1: one bad marker-2 vertex must not truncate the segment and
@@ -981,3 +851,163 @@ class LegacyValuePolicyTests(_LegacyStoreCase):
         again = tracking.Tracker(self.path)
         self.assertEqual(self.summary(again), self.summary(recovered))
         _close(again)
+
+
+class _StopMain(Exception):
+    """Ends main.main() right after its safe-mode branch was skipped."""
+
+
+class MainStorageResetTests(unittest.TestCase):
+    """#138 batch 2a: main() reports a storage restart, enters safe mode after five in
+    a row and wires the production trip; it reads no drill file (§3.2, §9)."""
+
+    def setUp(self):
+        import cfg_logging
+        from support import main, cfg
+        self.main, self.cfg, self.logging = main, cfg, cfg_logging
+        for name in ("STREAK", "PREVIOUS_TRIP"):
+            value = getattr(cfg_logging, name)
+            self.addCleanup(value.__setitem__, slice(None), list(value))
+        errors = list(state.app.errors)
+        self.addCleanup(lambda: state.app.errors.__setitem__(slice(None), errors))
+
+    def run_main(self, boots=0, streak=0, previous=None, safe=None):
+        """main.main() up to the start of its tasks; returns (stats, log calls, trip mock)."""
+        self.logging.STREAK[0], self.logging.PREVIOUS_TRIP[0] = streak, previous
+        main = self.main
+        log = mock.Mock()
+        trip = mock.Mock()
+
+        async def idle():
+            pass
+
+        def fake_supervise(name, factory, restart_delay=2):
+            return idle()
+        patches = [mock.patch.dict(state._instances, {}, clear=True),
+                   mock.patch.dict(state.app.stats),
+                   mock.patch.object(main, "bump_boot_count", return_value=boots),
+                   mock.patch.object(main, "log_boot"), mock.patch.object(main, "log", log),
+                   mock.patch.object(main, "check_access_button",
+                                     mock.AsyncMock(return_value=None)),
+                   mock.patch.object(main, "previous_flight_recorder", return_value=False),
+                   mock.patch.object(main, "field_recorder", mock.Mock()),
+                   mock.patch.object(main, "NetworkManager", return_value=mock.Mock()),
+                   mock.patch.object(main, "supervise", fake_supervise),
+                   mock.patch.object(main, "SimpleQueue", side_effect=_StopMain),
+                   mock.patch.object(main.tracker, "set_storage_trip", trip)]
+        if safe is not None:
+            patches.append(mock.patch.object(main, "safe_mode_active", return_value=safe))
+        for patch in patches:
+            patch.start()
+        try:
+            try:
+                asyncio.run(main.main())
+                ended = "safe mode"
+            except _StopMain:
+                ended = "normal start"
+            return dict(state.app.stats), log.call_args_list, trip, ended
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+
+    def test_the_record_sets_status_notice_and_error_line(self):
+        state.app.errors[:] = []
+        stats, logged, _trip, ended = self.run_main(previous=(1, 28, 1), streak=1)
+        self.assertEqual(ended, "normal start")
+        self.assertEqual(stats["storage_reset"], {"op": "point_write", "errno": 28, "streak": 1})
+        errors = [call for call in logged if call.args[0] == "ERROR"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("point_write", errors[0].args[2])
+        self.assertIn("errno 28", errors[0].args[2])
+        notices = [entry for entry in state.app.errors if entry["source"] == "STORAGE"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("flash was full", notices[0]["error"])
+        self.assertIn("check the last point", notices[0]["error"])
+        # Another cause names its call; a boot without a record reports nothing.
+        state.app.errors[:] = []
+        stats, logged, _trip, _ended = self.run_main(previous=(6, 5, 2), streak=2)
+        self.assertEqual(stats["storage_reset"], {"op": "journal_close", "errno": 5, "streak": 2})
+        self.assertIn("journal_close", state.app.errors[-1]["error"])
+        self.assertIn("check the last point", state.app.errors[-1]["error"].lower())
+        state.app.errors[:] = []
+        stats, logged, _trip, _ended = self.run_main()
+        self.assertNotIn("storage_reset", stats)
+        self.assertEqual([call for call in logged if call.args[0] == "ERROR"], [])
+        self.assertEqual(state.app.errors, [])
+
+    def test_the_ops_in_use_have_names_and_others_fall_back(self):
+        """rc21 C1: the restart reasons rc20 uses (7, 11, 12) are named in /status, the
+        ERROR line and the notice; 0, 8, 9, 10 and 13 fall back to op_<n> as before."""
+        named = {1: "point_write", 2: "point_flush", 3: "point_close", 4: "journal_write",
+                 5: "journal_flush", 6: "journal_close", 7: "rewrite_publication",
+                 11: "restore_commit", 12: "reactivation_commit"}
+        for op in range(14):
+            with self.subTest(op=op):
+                state.app.errors[:] = []
+                stats, logged, _trip, _ended = self.run_main(previous=(op, 5, 1), streak=1)
+                name = named.get(op, "op_%d" % op)
+                self.assertEqual(stats["storage_reset"], {"op": name, "errno": 5, "streak": 1})
+                errors = [call for call in logged if call.args[0] == "ERROR"]
+                self.assertIn("Restarted after a storage error: %s, errno 5." % name,
+                              errors[0].args[2])
+                self.assertIn("(%s)" % name, state.app.errors[-1]["error"])
+        # The slots of the codes that do not exist in rc21 (8, 9) and of B5 (10) are empty.
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(self.main.main).lstrip())
+        tables = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign) and
+                  [getattr(target, "id", None) for target in node.targets] == ["names"]]
+        self.assertEqual(len(tables), 1)
+        names = ast.literal_eval(tables[0])
+        self.assertEqual((names[0], names[8], names[9], names[10]), ("", "", "", ""))
+        self.assertEqual(len(names), 13)
+
+    def test_streak_of_five_enters_safe_mode(self):
+        boots = self.cfg.SAFE_MODE_BOOTS
+        for streak, expected in ((4, False), (boots, True), (boots + 1, True)):
+            with self.subTest(streak=streak):
+                stats, _logged, _trip, ended = self.run_main(boots=0, streak=streak,
+                                                            previous=(1, 28, streak))
+                self.assertEqual(stats["safe_mode"], expected)
+                self.assertEqual(ended, "safe mode" if expected else "normal start")
+        # The boot counter alone still decides as before.
+        stats, _logged, _trip, ended = self.run_main(boots=boots, streak=0)
+        self.assertEqual((stats["safe_mode"], ended), (True, "safe mode"))
+
+    def test_set_storage_trip_is_called_once_with_cfg_storage_trip(self):
+        for streak in (0, 5):
+            with self.subTest(streak=streak):
+                _stats, _logged, trip, _ended = self.run_main(streak=streak)
+                self.assertEqual(trip.call_count, 1)
+                self.assertIs(trip.call_args.args[0], self.logging.storage_trip)
+        import inspect
+        source = inspect.getsource(self.main.main)
+        self.assertEqual(source.count("set_storage_trip("), 1)
+        self.assertIn("tracker.set_storage_trip(cfg.storage_trip)", source)
+        self.assertLess(source.index("safe = "), source.index("set_storage_trip("))
+        self.assertLess(source.index("set_storage_trip("), source.index("tracking_startup_task"))
+
+    def test_main_py_contains_no_reference_to_a_drill_file(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "main.py")) as source:
+            text = source.read()
+        self.assertNotIn("drill", text.lower())
+        self.assertNotIn("faultram", text.lower())
+        with open(os.path.join(root, "boot.py")) as source:
+            self.assertNotIn("drill", source.read().lower())
+        if not has_internal_sources(root):
+            return
+        # No new reset path: as many machine.reset() calls as rc17's main.py.
+        import subprocess
+        rc17 = subprocess.run(["git", "-C", root, "show", "cf3eb8a:main.py"],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertEqual(text.count("machine.reset()"), rc17.count("machine.reset()"))
+        # main.py's diff against rc17 lies inside main() only.
+        import ast
+        def outside_main(code):
+            tree = ast.parse(code)
+            return [ast.dump(node) for node in tree.body
+                    if not (isinstance(node, ast.AsyncFunctionDef) and node.name == "main")
+                    and not (isinstance(node, ast.Import) and
+                             [alias.name for alias in node.names] == ["cfg"])]
+        self.assertEqual(outside_main(text), outside_main(rc17))

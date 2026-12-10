@@ -1,158 +1,44 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The journal event model: every kind applies the same live, on replay and from a checkpoint."""
+
+from tracking_model_fixtures import (
+    CLOCK_START,
+    HeldGenerators,
+    ModelFixture,
+    damage_checkpoint,
+    files,
+    persistent,
+    record_every_kind
+)
 import asyncio
 import contextlib
 import json
 import os
 import shutil
-import tempfile
 import unittest
-import warnings
 from unittest import mock
 
 import support
 from support import state  # noqa: F401 - MicroPython compatibility
-import cfg
 import pointstore
 from pointstore import FlashPointStore
 import tracking
-from test_restore_entry import fix, rich_survey  # noqa: F401 - shared fixtures
-
-CLOCK_START = 1_800_000_000
+from restore_entry_fixtures import fix, rich_survey
 
 
-def record_every_kind(tracker, clock):
-    """Every kind a live survey writes, a profile change and a capacity pause."""
-    def at(): clock[0] += 1
-    alpha = tracker.create_project("Alpha", "first")["id"]; at()
-    tracker.start_line("A1", .2, {"k": "v"}, fix(0, 1)); at()
-    for index in range(1, 4): tracker.add_vertex(fix(index, 1)); at()
-    with mock.patch.dict(cfg.CONFIG, {"reference_frame": "ETRS89"}):
-        tracker.add_asset("control", "K1", "", fix(50, 2)); at()
-    tracker.set_line_state("pause"); at(); tracker.set_line_state("resume"); at()
-    with mock.patch.dict(cfg.CONFIG, {"measurement_max_hdop": 1.4, "reference_frame": "ETRS89"}):
-        tracker.add_vertex(fix(4, 1)); at()
-    tracker.undo_last(); at()
-    tracker.set_line_state("finish", {"note": "d"}); at()
-    beta = tracker.create_project("Beta")["id"]; at()
-    tracker.add_asset("tap", "", "", fix(60, 5), link_to_active_line=False); at()
-    tracker.add_asset("tree", "", "", fix(61, 5), link_to_active_line=False); at()
-    tracker.undo_last(); at()
-    tracker.rename_project(beta, "Beta 2"); at()
-    tracker.select_project(alpha); at()
-    gamma = tracker.create_project("Gamma")["id"]; tracker.delete_project(gamma); at()
-    tracker.select_project(beta); at()
-    tracker.start_line("B1", .2, recording_mode="route"); at()
-    for index in range(3): tracker.add_vertex(fix(20 + index, 4), source="automatic"); at()
-    tracker._pause_for_capacity()
-    return alpha, beta
 
 
-def _without_volatile(value):
-    """Drop the cached line summary and the activity time (both rebuilt on load)."""
-    if isinstance(value, dict):
-        return dict((key, _without_volatile(item)) for key, item in value.items()
-                    if key not in ("_summary", "updated_at"))
-    if isinstance(value, list): return [_without_volatile(item) for item in value]
-    return value
 
 
-def persistent(tracker):
-    """What a reload must reproduce: backup, profiles, summaries and line lengths."""
-    s = tracker.status()
-    return _without_volatile(json.loads(json.dumps({
-        "backup": tracker.backup(), "profiles": tracker.profiles,
-        "projects": s["projects"], "active_project_lines": s["active_project_lines"],
-        "active_line": dict(s["active_line"] or {}, recording_sec=None),
-        "lengths": dict((key, round(value, 6)) for key, value in tracker._line_lengths.items())})))
 
 
-def damage_checkpoint(path, variant):
-    """Point a checkpoint record at a parent that does not exist.
-
-    "line"/"asset": the first record of that kind names "project-nowhere";
-    "vertex": a vertex for "line-nowhere" goes in before the footer.
-    """
-    with open(path) as source: rows = source.read().splitlines(True)
-    if variant == "vertex":
-        rows.insert(len(rows) - 1, json.dumps(
-            {"record": "vertex", "line_id": "line-nowhere",
-             "coordinate": [800000000, 5000000000, 1000], "measurement": {}}) + "\n")
-    else:
-        index = [json.loads(raw)["record"] for raw in rows].index(variant)
-        record = json.loads(rows[index]); record["project_id"] = "project-nowhere"
-        rows[index] = json.dumps(record) + "\n"
-    with open(path, "w") as target: target.write("".join(rows))
 
 
-def files(folder):
-    """Relative path -> content of every file below folder."""
-    found = {}
-    for root, _, names in os.walk(folder):
-        for name in names:
-            full = os.path.join(root, name)
-            with open(full, "rb") as source:
-                found[os.path.relpath(full, folder)] = source.read()
-    return found
 
 
-class ModelFixture:
-    def setUp(self):
-        super().setUp()
-        self.tmp = tempfile.TemporaryDirectory(prefix="esp-rtk-tracking-model-")
-        self.addCleanup(self.tmp.cleanup)
-        catcher = warnings.catch_warnings()
-        catcher.__enter__(); self.addCleanup(catcher.__exit__, None, None, None)
-        warnings.simplefilter("ignore", ResourceWarning)
-        self.clock = [CLOCK_START]
-        for patch in (mock.patch.object(tracking.Tracker, "storage_capacity",
-                                        return_value={"writable": True}),
-                      support.patch_module_global("tracking", "log"),
-                      mock.patch.object(tracking.time, "time", lambda: self.clock[0]),
-                      mock.patch("uasyncio.sleep_ms", lambda ms: asyncio.sleep(0))):
-            patch.start(); self.addCleanup(patch.stop)
-
-    def tracker(self, name, **options):
-        tracker = tracking.Tracker(os.path.join(self.tmp.name, name), **options)
-        self.addCleanup(self.close, tracker)
-        return tracker
-
-    @staticmethod
-    def close(tracker):
-        try: tracker._sync_journal(close=True); tracker.point_store.close()
-        except Exception: pass
-
-    def reload(self, tracker):
-        tracker._sync_journal(close=True); tracker.point_store.close()
-        reloaded = tracking.Tracker(tracker.path)
-        self.addCleanup(self.close, reloaded)
-        return reloaded
 
 
-class HeldGenerators:
-    """Holds every generator of a chain so CPython cannot close it by reference counting.
 
-    MicroPython has no reference counting: a generator dropped without close()
-    keeps its file handles and finally blocks pending.
-    """
-    def setUp(self):
-        super().setUp()
-        self.held = []
-
-    def hold(self, owner, names):
-        for name in names:
-            patch = mock.patch.object(owner, name, self._holding(name, getattr(owner, name)))
-            patch.start(); self.addCleanup(patch.stop)
-
-    def _holding(self, name, function):
-        def wrapper(*args, **kwargs):
-            generator = function(*args, **kwargs)
-            self.held.append((name, generator))
-            return generator
-        return wrapper
-
-    def open_generators(self):
-        return [name for name, generator in self.held if generator.gi_frame is not None]
 
 
 class EventModelTests(ModelFixture, unittest.TestCase):
@@ -301,10 +187,13 @@ class EventModelTests(ModelFixture, unittest.TestCase):
         self.assertEqual(t.active_line_id, second)
         t._apply({"event": "line_selected", "project_id": project_id, "line_id": first})
         self.assertEqual(t.active_line_id, second)
+
+    def test_pre_public_snapshot_event_cannot_replace_the_survey(self):
+        t = self.tracker("survey")
+        t.create_project("Kept")
+        before = t.backup()
         t._apply({"event": "snapshot", "projects": [], "active_project_id": None})
-        self.assertEqual(t.projects, [])
-        self.assertEqual(t._project_frames, {})
-        self.assertEqual(t._project_activity, {})
+        self.assertEqual(t.backup(), before)
 
     def test_a_registered_handler_runs_for_its_kind(self):
         t = self.tracker("survey")
@@ -405,7 +294,7 @@ class SyncWrapperTests(ModelFixture, unittest.TestCase):
 
 class ReactivationCloseTests(ModelFixture, HeldGenerators, unittest.TestCase):
     CHAIN = ("_reactivate_archive_steps", "_verify_archive_steps", "_verify_archive_path_steps",
-             "_restore_steps", "_ndjson_records", "_merged_archive_stream")
+             "_events_for_backup", "_ndjson_records")
 
     def copy(self, template, name):
         folder = os.path.join(self.tmp.name, name)
@@ -438,11 +327,11 @@ class ReactivationCloseTests(ModelFixture, HeldGenerators, unittest.TestCase):
                 self.assertEqual(self.open_generators(), [])
                 self.assertEqual([name for name in os.listdir(os.path.dirname(path))
                                   if ".restore" in name], [])
-                state = t.backup()
+                if t.is_loaded(): self.assertIn(t.backup(), (old, new))
+                self.close(t)
+                state = self.tracker(path).backup()
                 self.assertIn(state, (old, new))
                 outcomes.append(int(state == new))
-                self.close(t)
-                self.assertEqual(self.tracker(path).backup(), state)
         self.assertEqual((outcomes[0], outcomes[-1]), (0, 1))
         self.assertEqual(outcomes, sorted(outcomes))
         self.assertEqual(names, set(self.CHAIN))
@@ -557,13 +446,18 @@ class UnloadedCompactionTests(ModelFixture, unittest.TestCase):
                                     path + ".checkpoint.json.previous")
                 damage_checkpoint(path + ".checkpoint.json", variant)
                 before = files(folder)
-                # 1. The start-up stops as before.
-                with self.assertRaises(KeyError) as caught:
+                # Removed embedded vertices fail format validation before parent lookup.
+                failure_type = ValueError if variant == "vertex" else KeyError
+                # 1. The start-up stops and retains the original files.
+                with self.assertRaises(failure_type) as caught:
                     tracking.Tracker(path)
-                self.assertEqual(caught.exception.args, (key,))
+                if failure_type is KeyError:
+                    self.assertEqual(caught.exception.args, (key,))
+                else:
+                    self.assertIn("complete journal history is not proven", str(caught.exception))
                 failed = tracking.Tracker(path, autoload=False, point_store_autoload=False)
                 self.addCleanup(self.close, failed)
-                with self.assertRaises(KeyError):
+                with self.assertRaises(failure_type):
                     asyncio.run(failed.initialize_async())
                 self.assertIs(failed.is_loaded(), False)
                 # 2. Neither entry compacts the partial state.
@@ -574,7 +468,7 @@ class UnloadedCompactionTests(ModelFixture, unittest.TestCase):
                 failed.point_store.close()
                 self.assertEqual(files(folder), before)
                 # 3. A second start-up and the verification reader see the same files.
-                with self.assertRaises(KeyError):
+                with self.assertRaises(failure_type):
                     tracking.Tracker(path)
                 reader = tracking.Tracker(path, autoload=False)
                 self.addCleanup(self.close, reader)
@@ -585,6 +479,203 @@ class UnloadedCompactionTests(ModelFixture, unittest.TestCase):
                     self.assertEqual(reader._load_checkpoint(readonly=True), readonly_result)
                 reader.point_store.close()
                 self.assertEqual(files(folder), before)
+
+
+class CheckpointRecoverySafetyTests(ModelFixture, unittest.TestCase):
+    template = UnloadedCompactionTests.template
+    copy = UnloadedCompactionTests.copy
+
+    def assert_unavailable_without_writes(self, folder, path):
+        before = files(folder)
+        for asynchronous in (False, True):
+            failed = tracking.Tracker(path, autoload=False, point_store_autoload=False)
+            try:
+                with self.assertRaisesRegex(ValueError, "complete journal history is not proven"):
+                    if asynchronous:
+                        asyncio.run(failed.initialize_async())
+                    else:
+                        failed.initialize()
+                self.assertFalse(failed.is_loaded())
+                self.assertEqual(failed.projects, [])
+                self.assertEqual(failed.profiles, {})
+                with self.assertRaisesRegex(ValueError, "not loaded"):
+                    failed.compact()
+                with self.assertRaisesRegex(ValueError, "not loaded"):
+                    asyncio.run(failed.compact_async())
+            finally:
+                self.close(failed)
+            self.assertEqual(files(folder), before)
+
+    def test_damaged_only_checkpoint_after_compaction_preserves_all_files(self):
+        template = self.template("original", compact=True)
+        for variant in ("json", "footer", "schema", "order", "summary", "deficit", "missing"):
+            with self.subTest(variant=variant):
+                folder, path = self.copy(template, variant)
+                checkpoint = path + ".checkpoint.json"
+                with open(checkpoint) as source:
+                    rows = [json.loads(raw) for raw in source]
+                if variant == "missing":
+                    os.remove(checkpoint)
+                else:
+                    if variant == "footer": rows.pop()
+                    if variant == "schema": rows[0]["schema_version"] = 999
+                    if variant == "order": rows[0]["order"] = "broken"
+                    if variant in ("summary", "deficit"):
+                        line = next(row["line"] for row in rows if row["record"] == "line")
+                        if variant == "summary": line["_summary"]["length_m"] = "broken"
+                        else: line["point_count"] += 100
+                    with open(checkpoint, "w") as target:
+                        target.write("{broken" if variant == "json" else
+                                     "".join(json.dumps(row) + "\n" for row in rows))
+                self.assert_unavailable_without_writes(folder, path)
+
+    def test_unreadable_only_checkpoint_preserves_files(self):
+        folder = self.template("unreadable", compact=True)
+        path = os.path.join(folder, "survey")
+        original = open
+        def unreadable(name, *args, **kwargs):
+            if name == path + ".checkpoint.json":
+                raise OSError(5, "read failure")
+            return original(name, *args, **kwargs)
+        with support.patch_module_global("tracking", "open", unreadable, create=True):
+            self.assert_unavailable_without_writes(folder, path)
+
+    def test_verified_complete_journal_recovers_without_candidate_state(self):
+        for failure in ("footer", "summary", "order"):
+            with self.subTest(failure=failure):
+                folder = self.template("complete-" + failure, compact=False)
+                path = os.path.join(folder, "survey")
+                reference = self.tracker(path).backup()
+                checkpoint = path + ".checkpoint.json"
+                with open(checkpoint) as source:
+                    rows = [json.loads(raw) for raw in source]
+                rows[0]["profiles"] = [{"id": "poison", "limits": {}}]
+                next(row["project"] for row in rows if row["record"] == "project")["name"] = "Poison"
+                if failure == "footer": rows.pop()
+                elif failure == "order": rows[0]["order"] = "bad"
+                else:
+                    line = next(row["line"] for row in rows if row["record"] == "line")
+                    line["_summary"]["length_m"] = "bad"
+                with open(checkpoint, "w") as target:
+                    target.write("".join(json.dumps(row) + "\n" for row in rows))
+                recovered = self.tracker(path)
+                self.assertEqual(recovered.backup(), reference)
+                self.assertNotIn("poison", recovered.profiles)
+                recovered.compact()
+                self.assertEqual(self.reload(recovered).backup(), reference)
+
+    def test_replay_requires_unchanged_complete_prefix(self):
+        template = self.template("proof", compact=False)
+        for failure in ("changed", "missing", "marker_missing"):
+            with self.subTest(failure=failure):
+                folder, path = self.copy(template, "proof-" + failure)
+                with open(path + ".checkpoint.json", "w") as target: target.write("{broken")
+                if failure == "marker_missing":
+                    os.remove(path + ".journal-history.json")
+                else:
+                    segment = next(os.path.join(folder, name) for name in os.listdir(folder)
+                                   if ".segment-" in name)
+                    if failure == "missing": os.remove(segment)
+                    else:
+                        with open(segment, "rb") as source: raw = source.read()
+                        with open(segment, "wb") as target: target.write(raw.replace(b"project", b"Project", 1))
+                self.assert_unavailable_without_writes(folder, path)
+
+    def test_obsolete_previous_checkpoint_cannot_cross_pruning_fence(self):
+        t = self.tracker("stale")
+        t.create_project("First")
+        t.compact()
+        with open(t.checkpoint_path) as source: old = source.read()
+        t.create_project("Second")
+        t.compact()
+        self.close(t)
+        with open(t.checkpoint_path + ".previous", "w") as target: target.write(old)
+        with open(t.checkpoint_path, "w") as target: target.write("{broken")
+        self.assert_unavailable_without_writes(self.tmp.name, t.path)
+
+    def test_old_valid_checkpoint_upgrades_before_pruning(self):
+        folder = self.template("old", compact=True)
+        path = os.path.join(folder, "survey")
+        os.remove(path + ".journal-history.json")
+        upgraded = self.tracker(path)
+        reference = upgraded.backup()
+        upgraded.compact()
+        self.assertEqual(self.reload(upgraded).backup(), reference)
+        self.close(upgraded)
+        os.remove(path + ".checkpoint.json")
+        self.assert_unavailable_without_writes(folder, path)
+
+    def test_failed_embedded_candidate_never_appends_partial_points(self):
+        for schema, failure in ((3, "quality"), (5, "quality"), (5, "coordinate")):
+            with self.subTest(schema=schema, failure=failure):
+                folder = os.path.join(self.tmp.name, "%s-%s" % (schema, failure))
+                os.mkdir(folder)
+                path = os.path.join(folder, "survey")
+                coordinates = ([[8.0, 50.0, 100.0], [8.01, 50.0, 100.0]] if schema == 3 else
+                               [[800000000, 5000000000, 100000], [801000000, 5000000000, 100000]])
+                measurements = [{"record_order": 2}, {"record_order": 3}]
+                if failure == "quality": measurements[1]["quality"] = ["bad"]
+                else: coordinates[1][0] = "bad"
+                value = {"kind": "survey_checkpoint", "schema_version": schema, "order": 4,
+                         "projects": [{"id": "p", "lines": [{"id": "l", "coordinates": coordinates,
+                                       "measurements": measurements}], "points": []}]}
+                with open(path + ".checkpoint.json", "w") as target: json.dump(value, target)
+                self.assert_unavailable_without_writes(folder, path)
+
+    def test_unhashable_legacy_ids_never_append_points(self):
+        for key in ("project", "second_line"):
+            with self.subTest(key=key):
+                folder = os.path.join(self.tmp.name, key); os.mkdir(folder)
+                path = os.path.join(folder, "survey")
+                line = {"id": "l", "coordinates": [[8.0, 50.0, 100.0]],
+                        "measurements": [{"record_order": 2}]}
+                project = {"id": "p", "lines": [line], "points": []}
+                if key == "project": project["id"] = []
+                else:
+                    project["lines"].append({"id": [], "coordinates": [[8.01, 50.0, 100.0]],
+                                             "measurements": [{"record_order": 3}]})
+                with open(path + ".checkpoint.json", "w") as target:
+                    json.dump({"kind": "survey_checkpoint", "schema_version": 3,
+                               "order": 4, "projects": [project]}, target)
+                self.assert_unavailable_without_writes(folder, path)
+
+    def test_current_stream_cannot_embed_new_point_records(self):
+        folder = self.template("embedded", compact=True)
+        path = os.path.join(folder, "survey")
+        checkpoint = path + ".checkpoint.json"
+        with open(checkpoint) as source: rows = [json.loads(raw) for raw in source]
+        line_id = next(row["line"]["id"] for row in rows if row["record"] == "line")
+        for order, lon in ((1000, 800000000), (1001, "bad")):
+            rows.insert(-1, {"record": "vertex", "line_id": line_id,
+                            "coordinate": [lon, 5000000000, 1000],
+                            "measurement": {"record_order": order}})
+        with open(checkpoint, "w") as target:
+            target.write("".join(json.dumps(row) + "\n" for row in rows))
+        self.assert_unavailable_without_writes(folder, path)
+
+    def test_unmarked_modern_journal_upgrade_proves_point_and_metadata_orders(self):
+        template = os.path.join(self.tmp.name, "modern"); os.mkdir(template)
+        t = rich_survey(tracking.Tracker(os.path.join(template, "survey")))
+        reference = t.backup()
+        self.close(t)
+        os.remove(t.journal_history_path)
+        recovered = self.tracker(t.path)
+        self.assertEqual(recovered.backup(), reference)
+        self.close(recovered)
+        for failure in ("gap", "pruned_index"):
+            folder, path = self.copy(template, "modern-" + failure)
+            os.remove(path + ".journal-history.json")
+            if failure == "gap":
+                segment = next(os.path.join(folder, name) for name in os.listdir(folder)
+                               if ".segment-" in name)
+                with open(segment) as source: rows = source.readlines()
+                with open(segment, "w") as target: target.write("".join(rows[1:]))
+            else:
+                index = path + ".index.json"
+                with open(index) as source: value = json.load(source)
+                value["checkpoint_order"] = 1
+                with open(index, "w") as target: json.dump(value, target)
+            self.assert_unavailable_without_writes(folder, path)
 
 
 class BootCloseTests(ModelFixture, HeldGenerators, unittest.TestCase):

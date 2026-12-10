@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Automatic Wi-Fi driver reconnection. Observed in the field: after a demolition, the ESP32 reconnected on its own, but NTRIP remained silent for three hours. The maintenance loop saw isconnected()==True and kept everything in order - without setting wifi_connected_event for the NTRIP task.
 """
+
+from support import FakeStreamWriter
+from support import FakeWLAN
+from host_fakes import REPO
+from host_fakes import temporary_directory
 import asyncio
 import json
 import os
 import sys
-import tempfile
 import types
 import unittest
 from unittest import mock
@@ -14,22 +18,6 @@ from support import cfg, net, state, web
 import cfg_store
 
 
-class FakeWLAN:
-    def __init__(self, connected=True, ip="203.0.113.195"):
-        self._verbunden = connected
-        self._ip = ip
-
-    def isconnected(self):
-        return self._verbunden
-
-    def ifconfig(self, cfg=None):
-        return (self._ip, "255.255.255.0", "203.0.113.225", "203.0.113.225")
-
-    def active(self, v=None):
-        return True
-
-    def config(self, *a, **kw):
-        return b"\xa1\xb2\xc3\xd4\xe5\xf6"
 
 
 class TestRecordingProbe(unittest.TestCase):
@@ -56,7 +44,7 @@ class TestRecordingProbe(unittest.TestCase):
 class TestAdoptConnection(unittest.TestCase):
     def setUp(self):
         self.nm = net.NetworkManager.__new__(net.NetworkManager)
-        self.nm.wlan_sta = FakeWLAN()
+        self.nm.wlan_sta = FakeWLAN(connected=True, ip="203.0.113.195", active=True)
         state.app.wifi_connected_event.clear()
         state.app.stats["sta_ip"] = "Failed"
         self.saved = dict(cfg.CONFIG)
@@ -92,7 +80,7 @@ class TestAdoptConnection(unittest.TestCase):
 
     def test_do_not_take_over_without_ip(self):
         # ifconfig can still deliver 0.0.0.0 immediately after the association.
-        self.nm.wlan_sta = FakeWLAN(ip="0.0.0.0")
+        self.nm.wlan_sta = FakeWLAN(connected=True, ip="0.0.0.0", active=True)
         self.assertFalse(self.nm._adopt_restored_connection())
         self.assertFalse(state.app.wifi_connected_event.is_set())
 
@@ -100,8 +88,7 @@ class TestAdoptConnection(unittest.TestCase):
 class TestWifiDiagnostics(unittest.TestCase):
     def test_last_link_values_survive_a_disconnect(self):
         nm = net.NetworkManager.__new__(net.NetworkManager)
-        nm.wlan_sta = FakeWLAN()
-        nm._last_sta_ssid = ""
+        nm.wlan_sta = FakeWLAN(connected=True, ip="203.0.113.195", active=True)
         nm._last_sta_rssi = None
         nm._last_sta_channel = None
         nm._remember_sta_link("Field hotspot")
@@ -110,7 +97,7 @@ class TestWifiDiagnostics(unittest.TestCase):
         self.assertNotIn("Field hotspot", text)
 
     def test_smartphone_hotspots_receive_a_longer_connection_window(self):
-        with open("net.py") as source:
+        with open(os.path.join(REPO, 'net.py')) as source:
             text = source.read()
         self.assertIn("seconds = 15 if len(networks) == 1 else 12", text)
         self.assertIn('"access_point_not_found"', text)
@@ -118,9 +105,9 @@ class TestWifiDiagnostics(unittest.TestCase):
         self.assertNotIn("STA connection to %s timed out", text)
 
 
-class TestLoopRuftEsAuf(unittest.TestCase):
+class TestLoopInvokesMaintenance(unittest.TestCase):
     def test_maintenance_loop_takes_over_the_connection(self):
-        with open("net.py") as fh:
+        with open(os.path.join(REPO, 'net.py')) as fh:
             source = fh.read()
         location = source[source.find("# 3. MAINTENANCE LOOP"):]
         location = location[:location.find("Network Manager task stopped")]
@@ -132,7 +119,7 @@ class TestLoopRuftEsAuf(unittest.TestCase):
         self.assertIn("_adopt_restored_connection", block)
 
     def test_maintenance_loop_catches_up_ntp_only_on_a_connected_station(self):
-        with open("net.py") as fh:
+        with open(os.path.join(REPO, 'net.py')) as fh:
             source = fh.read()
         location = source[source.find("# 3. MAINTENANCE LOOP"):]
         location = location[:location.find("Network Manager task stopped")]
@@ -165,11 +152,11 @@ class TestNtpWhileRecording(unittest.TestCase):
         self.event = event_patch.start()
         self.addCleanup(event_patch.stop)
         self.nm = net.NetworkManager.__new__(net.NetworkManager)
-        self.nm.wlan_sta = FakeWLAN(connected=True)
+        self.nm.wlan_sta = FakeWLAN(connected=True, ip="203.0.113.195", active=True)
 
     def test_no_settime_while_recording(self):
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.settime.assert_not_called()
         self.assertTrue(net._ntp_deferred)
         self.event.assert_called_once_with("ntp", {"result": "deferred"})
@@ -184,11 +171,11 @@ class TestNtpWhileRecording(unittest.TestCase):
     def test_successful_attempt_during_a_recording_defers_the_sync(self):
         # real path: the end of a successful _single_attempt
         self.recording = True
-        wlan = FakeWLAN(connected=True)
+        wlan = FakeWLAN(connected=True, ip="203.0.113.195", active=True)
         wlan.connect = lambda ssid, password: None
         wlan.disconnect = lambda: None
         self.nm.wlan_sta = wlan
-        self.nm._hostname_setzen = mock.Mock()
+        self.nm._set_hostname = mock.Mock()
         self.nm._remember_sta_link = mock.Mock()
         self.nm._last_sta_rssi = self.nm._last_sta_channel = None
         with mock.patch.object(net, "configured_networks",
@@ -198,18 +185,18 @@ class TestNtpWhileRecording(unittest.TestCase):
         self.settime.assert_not_called()
         self.assertTrue(net._ntp_deferred)
         self.assertEqual(net.app.stats["wifi_ssid_active"], "Field")
-        self.assertEqual(net.app.stats["wifi_ssid_aktiv"], net.app.stats["wifi_ssid_active"])
+        self.assertNotIn("wifi_ssid_aktiv", net.app.stats)
 
     def test_deferral_is_recorded_once(self):
         self.recording = True
-        net._zeit_holen()
-        net._zeit_holen()
+        net._sync_ntp_time()
+        net._sync_ntp_time()
         self.assertEqual([c.args for c in self.event.call_args_list],
                          [("ntp", {"result": "deferred"})])
 
     def test_deferred_sync_runs_once_the_recording_ends(self):
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.recording = False
         net.app.wifi_connected_event.set()
         self.assertTrue(self.nm._ntp_catch_up())
@@ -220,7 +207,7 @@ class TestNtpWhileRecording(unittest.TestCase):
 
     def test_catch_up_waits_while_recording_or_offline(self):
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         net.app.wifi_connected_event.set()
         self.assertFalse(self.nm._ntp_catch_up())      # still recording
         self.recording = False
@@ -233,10 +220,10 @@ class TestNtpWhileRecording(unittest.TestCase):
         # recording ended between two passes, the link is gone, the loop has not
         # cleared the event yet
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.recording = False
         net.app.wifi_connected_event.set()
-        self.nm.wlan_sta = FakeWLAN(connected=False)
+        self.nm.wlan_sta = FakeWLAN(connected=False, ip="203.0.113.195", active=True)
         self.assertFalse(self.nm._ntp_catch_up())
         self.settime.assert_not_called()
         self.assertTrue(net._ntp_deferred)
@@ -244,13 +231,13 @@ class TestNtpWhileRecording(unittest.TestCase):
     def test_ntp_sync_off_never_defers(self):
         self.recording = True
         with mock.patch.dict(net.CONFIG, {"ntp_sync": False}):
-            net._zeit_holen()
+            net._sync_ntp_time()
         self.assertFalse(net._ntp_deferred)
         self.event.assert_not_called()
 
     def test_disabling_ntp_drops_a_pending_deferral(self):
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.recording = False
         net.app.wifi_connected_event.set()
         with mock.patch.dict(net.CONFIG, {"ntp_sync": False}):
@@ -262,7 +249,7 @@ class TestNtpWhileRecording(unittest.TestCase):
     def test_failed_catch_up_is_not_retried(self):
         self.settime.side_effect = OSError("timeout")
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.recording = False
         net.app.wifi_connected_event.set()
         self.assertTrue(self.nm._ntp_catch_up())
@@ -274,7 +261,7 @@ class TestNtpWhileRecording(unittest.TestCase):
     def test_caught_up_step_of_a_valid_clock_is_still_a_resync(self):
         before = state.app.clock_steps
         self.recording = True
-        net._zeit_holen()
+        net._sync_ntp_time()
         self.recording = False
         net.app.wifi_connected_event.set()
         with mock.patch.object(net, "_clock_valid", return_value=True), \
@@ -289,25 +276,25 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestTreiberZurRuheBringen(unittest.TestCase):
+class TestDriverShutdown(unittest.TestCase):
     """wlan.connect() turns on the automatic reconnection. After a failed lap, the driver in the background tries on endlessly and jumps over the canal - STA, AP and BLE share a radio part, so everything becomes unattainable."""
 
     def test_failed_round_separates_the_station(self):
-        with open("net.py") as fh:
+        with open(os.path.join(REPO, 'net.py')) as fh:
             source = fh.read()
-        location = source[source.find("app.stats[\"wifi_ssid_aktiv\"] = \"\""):]
+        location = source[source.find("app.stats[\"wifi_ssid_active\"] = \"\""):]
         location = location[:location.find("return False")]
         self.assertIn("disconnect()", location)
         self.assertIn("app.stats[\"wifi_ssid_active\"] = \"\"", source)
         failed = source[source.find("app.stats[\"wifi_ssid_active\"] = \"\""):]
         failed = failed[:failed.find("return False")]
-        self.assertIn("app.stats[\"wifi_ssid_aktiv\"] = \"\"", failed)
+        self.assertIn("app.stats[\"wifi_ssid_active\"] = \"\"", failed)
         self.assertIn("disconnect()", failed)
 
     def test_switching_off_the_ap_is_logged(self):
         # Otherwise, you only see "AP started" in the log and hold the get_element in between
         # for a failure.
-        with open("net.py") as fh:
+        with open(os.path.join(REPO, 'net.py')) as fh:
             source = fh.read()
         i = source.find("disable_ap = self.wlan_ap.active()")
         self.assertIn("AP stopped for the connection attempt",
@@ -328,12 +315,12 @@ class FakeAP:
         raise ValueError(field)
 
 
-class TestApNichtUnterLaufendemClient(unittest.TestCase):
+class TestApPreservesActiveClient(unittest.TestCase):
     """An active configuration client must not lose the AP mid-form."""
 
     def setUp(self):
         self.nm = net.NetworkManager.__new__(net.NetworkManager)
-        self.nm._sta_versuche = 5              # Not the first attempt
+        self.nm._sta_attempts = 5              # Not the first attempt
         self.nm._last_channel_switch = -10 ** 9   # interval expired long ago
         self.saved = dict(cfg.CONFIG)
 
@@ -351,7 +338,7 @@ class TestApNichtUnterLaufendemClient(unittest.TestCase):
 
     def test_even_on_the_first_attempt(self):
         # Even the first attempt must not throw anyone out.
-        self.nm._sta_versuche = 0
+        self.nm._sta_attempts = 0
         self.nm.wlan_ap = FakeAP(stations=1)
         self.assertFalse(self.nm._may_disable_ap())
 
@@ -363,14 +350,14 @@ class TestApNichtUnterLaufendemClient(unittest.TestCase):
         self.assertTrue(self.nm._may_disable_ap())
 
 
-class TestApHatVorrang(unittest.TestCase):
+class TestApPriority(unittest.TestCase):
     """A zero channel-switch interval means the AP is never stopped. Previously, 0 caused the opposite - the interval had expired immediately, the AP was switched off on EVERY attempt.
     """
 
     def setUp(self):
         self.nm = net.NetworkManager.__new__(net.NetworkManager)
         self.nm.wlan_ap = FakeAP(stations=0)
-        self.nm._sta_versuche = 5
+        self.nm._sta_attempts = 5
         self.nm._last_channel_switch = -10 ** 9
         self.saved = dict(cfg.CONFIG)
 
@@ -384,10 +371,10 @@ class TestApHatVorrang(unittest.TestCase):
 
     def test_zero_also_applies_on_the_first_attempt(self):
         cfg.CONFIG["ap_channel_switch_interval_sec"] = 0
-        self.nm._sta_versuche = 0
+        self.nm._sta_attempts = 0
         self.assertFalse(self.nm._may_disable_ap())
 
-    def test_positiver_wert_erlaubt_es_weiterhin(self):
+    def test_positive_value_still_allowed(self):
         cfg.CONFIG["ap_channel_switch_interval_sec"] = 60
         self.assertTrue(self.nm._may_disable_ap())
 
@@ -438,8 +425,8 @@ class TestNoScanWhileRecording(unittest.TestCase):
 
     def setUp(self):
         self.nm = net.NetworkManager.__new__(net.NetworkManager)
-        self.nm.wlan_sta = FakeWLAN(connected=False)
-        self.nm._sta_versuche = 0
+        self.nm.wlan_sta = FakeWLAN(connected=False, ip="203.0.113.195", active=True)
+        self.nm._sta_attempts = 0
         self.nm.scan_requested = False
         self.nm.scan_results = self.nm.scan_error = self.nm.scan_completed_ms = None
         self.nm._scan = mock.AsyncMock(return_value=[(b"B", b"m", 1, -50, 3, False)])
@@ -459,14 +446,14 @@ class TestNoScanWhileRecording(unittest.TestCase):
     def test_reconnect_round_skips_the_scan_while_recording(self):
         self._recording(True)
         self.nm._single_attempt = mock.AsyncMock(side_effect=[False, True])
-        self.assertTrue(asyncio.run(self.nm._connect_sta_versuch()))
+        self.assertTrue(asyncio.run(self.nm._connect_sta_attempt()))
         self.nm._scan.assert_not_awaited()
         self.assertEqual([c.args[0] for c in self.nm._single_attempt.await_args_list],
                          ["A", "B"])
 
     def test_reconnect_round_scans_when_not_recording(self):
         self._recording(False)
-        self.assertTrue(asyncio.run(self.nm._connect_sta_versuch()))
+        self.assertTrue(asyncio.run(self.nm._connect_sta_attempt()))
         self.nm._scan.assert_awaited_once_with()
         self.assertEqual([c.args[0] for c in self.nm._single_attempt.await_args_list],
                          ["B"])
@@ -739,7 +726,7 @@ class TestSetupHold(unittest.TestCase):
     def _armed_candidate(self):
         # Working directory with a confirmed "Old" network and an armed "Invalid" candidate.
         cwd, saved = os.getcwd(), dict(cfg.CONFIG)
-        os.chdir(tempfile.mkdtemp(prefix="esp-rtk-guard-"))
+        os.chdir(temporary_directory(self, prefix="esp-rtk-guard-"))
 
         def restore():
             os.chdir(cwd)
@@ -758,16 +745,9 @@ class TestSetupHold(unittest.TestCase):
 
     def _apply_over_http(self, access_state):
         # POST /api/config/apply through the config handler, signed in, without a real reboot.
-        class Writer:
-            def __init__(self):
-                self.data = bytearray()
-
-            def write(self, data):
-                self.data.extend(data)
-
-            def get_extra_info(self, _key):
-                return None
-        writer, reboots = Writer(), []
+        def ResponseWriter():
+            return FakeStreamWriter(peer=None, local=None)
+        writer, reboots = ResponseWriter(), []
 
         async def fake_reboot():
             reboots.append("/api/config/apply")
@@ -946,7 +926,7 @@ class TestSetupHold(unittest.TestCase):
 
     def test_unrecoverable_result_file_without_a_change_never_blocks_the_station(self):
         cwd, saved = os.getcwd(), dict(cfg.CONFIG)
-        os.chdir(tempfile.mkdtemp(prefix="esp-rtk-guard-"))
+        os.chdir(temporary_directory(self, prefix="esp-rtk-guard-"))
 
         def restore():
             os.chdir(cwd)
@@ -1040,7 +1020,7 @@ class TestSetupHold(unittest.TestCase):
 
     def test_apply_while_the_verdict_connect_runs_is_refused(self):           # r1-3
         cwd, saved = os.getcwd(), dict(cfg.CONFIG)
-        os.chdir(tempfile.mkdtemp(prefix="esp-rtk-guard-"))
+        os.chdir(temporary_directory(self, prefix="esp-rtk-guard-"))
 
         def restore():
             os.chdir(cwd)
@@ -1056,12 +1036,8 @@ class TestSetupHold(unittest.TestCase):
         cfg.stage_config({"wifi_ssid": "Fixed"})                 # the user's correction, RAM only
         seen = []
 
-        class Writer:
-            def __init__(self):
-                self.data = bytearray()
-
-            def write(self, data):
-                self.data.extend(data)
+        def ResponseWriter():
+            return FakeStreamWriter(peer=None, local=None)
 
         async def fake_reboot():
             seen.append("reboot")
@@ -1072,7 +1048,7 @@ class TestSetupHold(unittest.TestCase):
             def append(self, item):
                 super().append(item)
                 if len(self) == 1:
-                    writer = Writer()
+                    writer = ResponseWriter()
                     with mock.patch.object(web, "do_soft_reboot_deferred", fake_reboot):
                         web._handle_config_apply(writer, b"{}")
                     head, _, payload = bytes(writer.data).partition(b"\r\n\r\n")

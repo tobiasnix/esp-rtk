@@ -7,7 +7,6 @@ memory from 172 KB to 70 KB on hardware without PSRAM. The modular structure is
 still retained for maintainability and compatibility with constrained builds.
 The survey store is a package `tracking/` for the same reason.
 """
-import ujson  # compatibility: host tests and support tools patch cfg.ujson
 import cfg_validation as _validation
 import cfg_boot as _boot
 import cfg_factory as _factory
@@ -22,7 +21,7 @@ validate_wifi_networks = _validation.validate_wifi_networks
 # ---------------------------------------------------------------------------
 
 CONFIG = {
-    "version": "ESP-RTK V16.0.0",
+    "version": "ESP-RTK V17.0.0",
     "config_schema_version": 3,
 
     "config_file": "config.json",
@@ -97,7 +96,7 @@ CONFIG = {
     "gps_utc_offset_sec": 18,
 
     # Field measurement acceptance gate. These defaults preserve the established
-    # RTK-only behaviour and may be changed from the authenticated V2 settings page.
+    # RTK-only behaviour and may be changed from the authenticated settings page.
     "measurement_required_fix": "RTK_FIXED",
     "measurement_min_satellites": 10,
     "measurement_max_hdop": 1.5,
@@ -115,7 +114,7 @@ CONFIG = {
     # configured" and is stored as null. antenna_height_m is the distance from the
     # ground point up to the antenna phase centre (pole length plus the antenna's
     # ARP-to-phase-centre offset); the Field setup card in the settings sets it.
-    # The reference_frame keys are not exposed in the UI until issue #8.
+    # Reference-frame metadata identifies the coordinates used by the field setup.
     "reference_frame": "",
     "reference_frame_epoch": "",
     "antenna_height_m": 0.0,
@@ -133,10 +132,10 @@ CONFIG = {
     # disabled after activation and resets the board about 15 seconds after Ctrl-C.
     "wdt_enabled": True,
     "wdt_timeout": 15000, "gc_interval_ms": 10000, "fix_update_interval_ms": 950, "fix_stale_after_ms": 3000,
-    # 0 = only monitor the event loop (behavior up to V9.3). Otherwise, each long-running
-    # long-running task must report a heartbeat within this period.
+    # 0 = only monitor the event loop. Otherwise, each long-running task must
+    # report a heartbeat within this period.
     "heartbeat_timeout_sec": 60,
-    # log_level filtert nach Schwere (DEBUG/INFO/WARN/ERROR), log_mute nach
+    # log_level filters by severity (DEBUG/INFO/WARN/ERROR), log_mute by
     # subsystem. GC is muted by default because its ten-second message is not useful in
     # normal operation.
     "log_level": "INFO",
@@ -144,10 +143,6 @@ CONFIG = {
     # Network name of the device: reachable as <hostname>.local, then you do not have to
     # search for the IP.
     "hostname": "",
-    # Obsolete field, only emptied, never used for authorization, so an old config.json
-    # remains bootable. (status_token is gone: an old key is ignored on load and
-    # dropped by the next save.)
-    "config_token": "",
     # Without them, time.time() counts from the year 2000 and log lines can not be
     # classified.
     "ntp_sync": True,
@@ -178,11 +173,9 @@ CONFIG_RESULT_FILE = "config.apply.result.json"
 # Random per boot, RAM only: tells clients whether the device restarted and
 # which boot wrote a configuration result (boot_count is no identity, #19b).
 BOOT_ID = _factory.new_boot_id()
-LANGUAGE_MIGRATION_MARKER = ".v11-english-history-migrated"
 
-# Until V9.3, the entire DEFAULT_CONFIG applied: a self-made POST could thus adjust
-# tx_pin, uart_id or http_port and configure the board unbootable - recovery only via
-# the REPL.
+# Restrict HTTP updates so a crafted POST cannot change tx_pin, uart_id or
+# http_port and leave the board requiring REPL recovery.
 SETTABLE_KEYS = ("wifi_ssid", "wifi_pass", "ntrip_enabled",
                  "ntrip_host", "ntrip_port", "ntrip_mount", "ntrip_user",
                  "ntrip_pass", "ntrip_fallback_host", "ntrip_fallback_port",
@@ -199,7 +192,8 @@ SECRET_KEYS = ("wifi_pass", "ntrip_pass", "ntrip_fallback_pass")
 #                     after the next restart.
 #   verified_reboot - changes an access path or a boot-time resource; held back until the
 #                     user applies it, then confirmed by a reboot and rolled back if the
-#                     device does not come back. Only these keys are ever rolled back.
+#                     device does not come back. This rollback touches only these keys;
+#                     the separate NTRIP trial protects changed caster values.
 APPLY_LIVE = "live"
 APPLY_TASK_RESTART = "task_restart"
 APPLY_VERIFIED_REBOOT = "verified_reboot"
@@ -218,13 +212,49 @@ _LIVE_KEYS = (
     "measurement_samples", "reference_frame", "reference_frame_epoch", "antenna_height_m",
     "stakeout_tolerance_m", "stakeout_fine_radius_m", "ntrip_version", "gc_interval_ms",
     "fix_update_interval_ms", "fix_stale_after_ms",
-    "log_level", "log_mute", "config_token", "ntp_sync", "gsv_limit_per_sec",
+    "log_level", "log_mute", "ntp_sync", "gsv_limit_per_sec",
     "telemetry_interval_sec", "ble_commands_enabled")
 
 _TASK_RESTART_KEYS = (
     "ntrip_enabled", "ntrip_host", "ntrip_port", "ntrip_mount", "ntrip_user",
     "ntrip_pass", "ntrip_fallback_host", "ntrip_fallback_port",
     "ntrip_fallback_mount", "ntrip_fallback_user", "ntrip_fallback_pass")
+
+# Boot-scoped effective source identity, separate from task loads and CRC proof.
+# Values are references to CONFIG strings; no credential copies or persistence.
+_NTRIP_REVISION_SERIAL = 0
+_NTRIP_REVISION_VALUES = None
+
+
+def _sync_ntrip_revision():
+    global _NTRIP_REVISION_SERIAL, _NTRIP_REVISION_VALUES
+    if _NTRIP_REVISION_SERIAL is None:
+        return
+    try:
+        values = tuple(CONFIG.get(key) for key in _TASK_RESTART_KEYS)
+        if _NTRIP_REVISION_VALUES is not None and values != _NTRIP_REVISION_VALUES:
+            if _NTRIP_REVISION_SERIAL >= 536870910:
+                _NTRIP_REVISION_SERIAL, _NTRIP_REVISION_VALUES = None, None
+                return
+            _NTRIP_REVISION_SERIAL += 1
+        _NTRIP_REVISION_VALUES = values
+    except MemoryError:
+        # Lost binding cannot become authoritative again during this boot.
+        _NTRIP_REVISION_SERIAL, _NTRIP_REVISION_VALUES = None, None
+
+
+def ntrip_revision():
+    """Identity of the effective full source tuple; never evidence of reception."""
+    global _NTRIP_REVISION_SERIAL, _NTRIP_REVISION_VALUES
+    _sync_ntrip_revision()
+    if _NTRIP_REVISION_SERIAL is None:
+        return None
+    try:
+        return "%s:%d" % (BOOT_ID, _NTRIP_REVISION_SERIAL)
+    except MemoryError:
+        _NTRIP_REVISION_SERIAL, _NTRIP_REVISION_VALUES = None, None
+        return None
+
 
 _VERIFIED_REBOOT_KEYS = (
     "config_schema_version", "wifi_ssid", "wifi_pass", "wifi_networks", "uart_id",
@@ -274,7 +304,6 @@ PLANNED_RESET_FILE = "planned.reset"
 #
 # The button has to be pressed AFTER it is switched on: if you hold it when the voltage
 # is applied, the chip starts in the ROM bootloader and MicroPython does not even run.
-FACTORY_AP_SSID = "ESP-RTK-Setup"
 FACTORY_AP_PASS = "12345678"
 FACTORY_RESET_PIN = 0
 SETUP_MODE_HOLD_MS = 3000
@@ -285,8 +314,7 @@ FACTORY_RESET_WINDOW_MS = 12000
 # wrong pin makes the device unusable.
 FACTORY_CLEAR_KEYS = ("wifi_ssid", "wifi_pass", "wifi_networks",
                       "ntrip_user", "ntrip_pass", "ntrip_fallback_user",
-                      "ntrip_fallback_pass",
-                      "config_token")
+                      "ntrip_fallback_pass")
 
 # Only these tasks are allowed to be monitored by the watchdog, they have a loop with
 # limited waiting time and therefore reliably give a sign of life, whereas the BLE
@@ -307,12 +335,10 @@ FIX_STATUS = {
 # receiver's error estimates; gnss.py enables GST and tracking evaluates it.
 NMEA_WHITELIST = ("GGA", "RMC", "VTG", "GSA", "GSV", "GST")
 
-# Severity and subsystem are separate. Until V9.3, both were in ONE table: "GC" was on
-# the same rank as INFO, so the 10-second spam could only be switched off by losing all
-# INFO messages.
+# Keep severity and subsystem separate so GC messages can be muted without
+# suppressing all INFO messages.
 SEVERITIES = {"DEBUG": 0, "INFO": 1, "WARN": 2, "ERROR": 3}
 
-TAGS = ("SYS", "WIFI", "NTRIP", "GNSS", "RTCM", "BLE", "HTTP", "GC")
 
 # Persistent error log: only WARN and ERROR, large-scale. The RAM ring buffer in
 # AppState does not survive a reset - and exactly after a reset, you want to know what
@@ -327,14 +353,11 @@ ERRORLOG_MAX_BYTES = 8192
 # before, instead of just the last error message.
 RTC_LOG_MAX_BYTES = 1900    # remain among the 2048 of the RTC memory
 
-# Separator between two sessions in the RTC buffer.
-RTC_TRENNER = "----- Restart -----"
-
 _logger = _logging.Logger(CONFIG, SEVERITIES, ERRORLOG_FILE,
                           ERRORLOG_MAX_BYTES, RTC_LOG_MAX_BYTES)
 
 # ---------------------------------------------------------------------------
-# ZENTRALE LOGGING FUNKTION
+# CENTRAL LOGGING FUNCTION
 # ---------------------------------------------------------------------------
 
 def flight_recorder_reset():
@@ -342,6 +365,7 @@ def flight_recorder_reset():
     _logger.reset()
 
 
+# test helper
 def flight_recorder_adopt():
     """Adopt the RTC contents and begin a new logical session."""
     _logger.adopt()
@@ -359,11 +383,22 @@ def save_flight_recorder():
     _logger.save_previous()
 
 
-def flight_recorder_start_new():
-    """Discard the recorder prefix (test and migration helper)."""
-    _logger.start_new()
+# #138 batch 2a: the survey writers' trip (pointstore.fence_leaf) is this very
+# function, not a wrapper: it writes the RTC slot in place and hard-resets.
+storage_trip = _logging.storage_trip
 
 
+def storage_reset_previous():
+    """(op, errno, streak) of the storage reset that ended the previous boot, or None."""
+    return _logging.PREVIOUS_TRIP[0]
+
+
+def storage_reset_streak():
+    """Consecutive boots before this one that ended in a storage reset."""
+    return _logging.STREAK[0]
+
+
+# test helper
 def errorlog_reset_state():
     """Reset persistent-log repetition throttling (test helper)."""
     _logger.reset_error_state()
@@ -384,10 +419,17 @@ def error_log_entries():
     return _logger.count_entries()
 
 
+def error_log_counts():
+    return _logger.count_levels()
+
+
 def incremental_error_log(cursor=None, limit=200, level=None):
     return _logger.read_entries(cursor, limit, level)
+
+
+# test helper
 def _coerce(key, value):
-    """Cast a value (possibly present as a string) to the type of default value. Required, because HTTP-POST delivers everything as a string and can contain older config.json files (V9.0) string ports."""
+    """Cast to the default value's type for HTTP POST and config.json string values."""
     return _store.coerce(DEFAULT_CONFIG, key, value)
 
 # config.json existed at load but could not be read: CONFIG holds defaults, so
@@ -417,9 +459,12 @@ def load_config():
     """Loads the configuration from config.json and merges it into CONFIG."""
     global _CONFIG_FILE_PROTECTED, _CONFIG_DEFAULTS_ONLY
     del CONFIG_WARNINGS[:]
-    _CONFIG_FILE_PROTECTED = False         # a migration save inside the load may write
-    loaded = _store.load(CONFIG, DEFAULT_CONFIG, PERSIST_EXCLUDE, save_config, log,
-                         _validation.LOAD_VALIDATORS, CONFIG_WARNINGS, _check_stakeout_pair)
+    _CONFIG_FILE_PROTECTED = False
+    try:
+        loaded = _store.load(CONFIG, DEFAULT_CONFIG, PERSIST_EXCLUDE, save_config, log,
+                             _validation.LOAD_VALIDATORS, CONFIG_WARNINGS, _check_stakeout_pair)
+    finally:
+        _sync_ntrip_revision()
     _CONFIG_DEFAULTS_ONLY = loaded is False
     if not loaded:
         _protect_config_file()
@@ -587,7 +632,308 @@ def _request_task_reload():
     return True
 
 
-def apply_live(changes, deliberate=False):
+# NTRIP trial authority is separate from the verified-reboot transaction. Only
+# these eleven values are restored; Wi-Fi, measurement and staging stay untouched.
+NTRIP_TRIAL_FILE = "config.ntrip-trial.json"
+_NTRIP_TRIAL = None
+_NTRIP_TRIAL_BLOCKED = False
+_NTRIP_TRIAL_SOURCE = None
+_NTRIP_TRIAL_AT = None
+_NTRIP_TRIAL_SAVED = 60000
+_NTRIP_TRIAL_WIFI = False
+_NTRIP_TRIAL_NOTIFIED = False
+_NTRIP_TRIAL_CONFIRMED = False
+_NTRIP_TRIAL_REASONS = ("auth_error", "mount_error", "network_error", "timeout",
+                        "unexpected_error", "idle_timeout", "eof", "stale_backlog", "retries_exhausted",
+                        "no_valid_epoch")
+
+
+def set_ntrip_trial_source(source):
+    global _NTRIP_TRIAL_SOURCE
+    _NTRIP_TRIAL_SOURCE = source
+
+
+def _ntrip_values(changes=None):
+    changes = changes or {}
+    return {key: changes.get(key, CONFIG[key]) for key in _TASK_RESTART_KEYS}
+
+
+def _trial_matches(values):
+    return all(CONFIG.get(key) == values.get(key) for key in _TASK_RESTART_KEYS)
+
+
+def ntrip_trial_active():
+    return bool(_NTRIP_TRIAL and _NTRIP_TRIAL["state"] in ("running", "reverting"))
+
+
+def ntrip_trial_refusal(changes):
+    """Identical retries and unrelated live edits leave the current timer alone."""
+    changed = any(key in changes and CONFIG[key] != changes[key] for key in _TASK_RESTART_KEYS)
+    if not changed:
+        return None
+    if _NTRIP_TRIAL_BLOCKED:
+        return "ntrip_trial_storage"
+    if ntrip_trial_active() and changes.get("ntrip_enabled") is not False:
+        return "ntrip_trial_pending"
+    return None
+
+
+def ntrip_trial_view():
+    """Bounded public wire value; never expose endpoint addresses or credentials."""
+    trial = _NTRIP_TRIAL
+    if not trial or trial["state"] == "none":
+        return None
+    state = trial["state"]
+    return {"s": "running" if state == "reverting" else state,
+            "r": (trial["remaining"] + 999) // 1000 if state == "running" else 0,
+            "p": trial["label"], "e": trial.get("reason")}
+
+
+def _trial_write(trial):
+    return _atomic_dump(NTRIP_TRIAL_FILE, trial)
+
+
+def _trial_label(values):
+    text = values.get("ntrip_mount") or values.get("ntrip_fallback_mount") or ""
+    # MicroPython 1.28's str has no isalnum(); below 128 it is isalpha() or isdigit().
+    return "".join(c if (c.isalpha() or c.isdigit()) and ord(c) < 128 or c in "_- ." else "?"
+                   for c in text[:8])
+
+
+def _trial_valid(trial):
+    if (not isinstance(trial, dict) or type(trial.get("schema")) is not int or trial.get("schema") != 1
+            or trial.get("state") not in ("none", "running", "reverting", "confirmed",
+                                           "reverted", "cancelling")
+            or type(trial.get("remaining")) is not int
+            or not 0 <= trial["remaining"] <= 60000
+            or type(trial.get("started")) is not bool
+            or not isinstance(trial.get("label"), str)
+            or len(trial["label"]) > 8
+            or any(ord(c) >= 127 or c in '\\"' or ord(c) < 32 for c in trial["label"])
+            or trial.get("reason") not in (None,) + _NTRIP_TRIAL_REASONS):
+        return False
+    keys = {"schema", "state", "previous", "candidate", "remaining", "started", "label", "reason"}
+    if trial["state"] == "cancelling":
+        keys.update(("cancel", "cancel_state"))
+    if set(trial) != keys:
+        return False
+    if trial["state"] == "cancelling" and trial.get("cancel_state") not in (
+            "none", "running", "reverting", "confirmed", "reverted"):
+        return False
+    for name in ("previous", "candidate") + (("cancel",) if trial["state"] == "cancelling" else ()):
+        values = trial.get(name)
+        if not isinstance(values, dict):
+            return False
+        if name == "cancel":
+            if not values or any(key not in _TASK_RESTART_KEYS for key in values):
+                return False
+        elif set(values) != set(_TASK_RESTART_KEYS):
+            return False
+        for key, value in values.items():
+            if type(value) is not type(DEFAULT_CONFIG[key]):
+                return False
+            if isinstance(value, str):
+                if _validation.has_control_characters(value):
+                    return False
+            if key in _validation.PORT_KEYS and not 1 <= value <= 65535:
+                return False
+    return True
+
+
+def recover_ntrip_trial():
+    """Load fixed-schema authority; config comparison settles prepare/cancel cuts.
+
+    No state/recorder import here: this also runs before AppState exists at boot.
+    A recovery/storage/schema error keeps the file and refuses endpoint changes.
+    """
+    global _NTRIP_TRIAL, _NTRIP_TRIAL_BLOCKED, _NTRIP_TRIAL_AT
+    global _NTRIP_TRIAL_SAVED, _NTRIP_TRIAL_WIFI, _NTRIP_TRIAL_NOTIFIED, _NTRIP_TRIAL_CONFIRMED
+    _NTRIP_TRIAL_AT = None
+    _NTRIP_TRIAL_WIFI = False
+    _NTRIP_TRIAL_NOTIFIED = False
+    _NTRIP_TRIAL_CONFIRMED = False
+    _NTRIP_TRIAL = None
+    _NTRIP_TRIAL_BLOCKED = False
+    try:
+        _store.recover_atomic(NTRIP_TRIAL_FILE)
+        if not _store.staging_trace(NTRIP_TRIAL_FILE):
+            return
+        trial = _store._read_dict(NTRIP_TRIAL_FILE)
+        if not _trial_valid(trial):
+            raise ValueError("invalid trial journal")
+        if trial["state"] == "cancelling":
+            landed = all(CONFIG.get(key) == value for key, value in trial["cancel"].items())
+            trial["state"] = "none" if landed else trial["cancel_state"]
+            trial.pop("cancel", None)
+            trial.pop("cancel_state", None)
+        readable = not (_CONFIG_FILE_PROTECTED and _CONFIG_DEFAULTS_ONLY)
+        if readable and trial["state"] == "running" and not _trial_matches(trial["candidate"]):
+            # Preparation never landed, or a deliberate recovery superseded it.
+            trial["state"] = "none"
+        if readable and trial["state"] in ("reverting", "reverted"):
+            if not (_trial_matches(trial["candidate"]) or _trial_matches(trial["previous"])):
+                trial["state"] = "none"
+            elif trial["state"] == "reverted" and _trial_matches(trial["candidate"]):
+                trial["state"] = "reverting"
+        # Reuse loaded CONFIG strings when identical; recovery must not keep
+        # duplicate copies of unchanged canonical credentials resident.
+        for name in ("previous", "candidate"):
+            for key, value in trial[name].items():
+                if CONFIG.get(key) == value:
+                    trial[name][key] = CONFIG[key]
+        _NTRIP_TRIAL = trial
+        _NTRIP_TRIAL_SAVED = trial["remaining"]
+    except Exception:
+        _NTRIP_TRIAL_BLOCKED = True
+        log("ERROR", "NTRIP", "Trial journal unavailable; caster changes remain blocked.")
+
+
+def _trial_prepare(changes):
+    """Write rollback authority before the candidate, or a cancellable tombstone.
+
+    Returns (ok, previous RAM journal). A failed config save restores this journal;
+    a persisted cancelling record independently resolves against config on boot.
+    """
+    global _NTRIP_TRIAL
+    previous = _NTRIP_TRIAL
+    if ntrip_trial_refusal(changes):
+        return False, previous
+    candidate = _ntrip_values(changes)
+    eligible = (candidate["ntrip_enabled"] and _NTRIP_TRIAL_SOURCE is not None
+                and _NTRIP_TRIAL_SOURCE())
+    if ntrip_trial_active() and not candidate["ntrip_enabled"]:
+        trial = dict(previous)
+        trial["cancel_state"] = trial["state"]
+        trial["state"] = "cancelling"
+        trial["cancel"] = {key: value for key, value in candidate.items() if CONFIG[key] != value}
+    elif eligible:
+        trial = {"schema": 1, "state": "running", "previous": _ntrip_values(),
+                 "candidate": candidate, "remaining": 60000, "started": False,
+                 "label": _trial_label(CONFIG), "reason": None}
+    elif previous is not None:
+        trial = dict(previous)
+        trial["cancel_state"] = trial["state"]
+        trial["state"] = "cancelling"
+        trial["cancel"] = {key: value for key, value in candidate.items() if CONFIG[key] != value}
+    else:
+        return True, previous
+    if not _trial_valid(trial) or not _trial_write(trial):
+        return False, previous
+    _NTRIP_TRIAL = trial
+    return True, previous
+
+
+def _trial_applied(previous, ok):
+    global _NTRIP_TRIAL, _NTRIP_TRIAL_AT, _NTRIP_TRIAL_SAVED
+    global _NTRIP_TRIAL_WIFI, _NTRIP_TRIAL_NOTIFIED, _NTRIP_TRIAL_CONFIRMED
+    if not ok:
+        if _NTRIP_TRIAL is not previous:
+            if previous is not None:
+                _trial_write(previous)
+            # A prepared running journal against old config is harmless on boot.
+            _NTRIP_TRIAL = previous
+        return
+    if _NTRIP_TRIAL and _NTRIP_TRIAL["state"] == "cancelling":
+        _NTRIP_TRIAL["state"] = "none"
+        _NTRIP_TRIAL.pop("cancel", None)
+        _NTRIP_TRIAL.pop("cancel_state", None)
+        _trial_write(_NTRIP_TRIAL)
+    _NTRIP_TRIAL_AT = None
+    _NTRIP_TRIAL_WIFI = False
+    _NTRIP_TRIAL_SAVED = 60000
+    _NTRIP_TRIAL_NOTIFIED = False
+    _NTRIP_TRIAL_CONFIRMED = False
+
+
+def _reconcile_ntrip_trial():
+    """A full Wi-Fi recovery may supersede a later candidate; release stale authority.
+
+    Called only after readback and CONFIG update, before transaction-file cleanup.
+    The existing clock is untouched when the candidate still matches.
+    """
+    global _NTRIP_TRIAL_CONFIRMED
+    if (_NTRIP_TRIAL and _NTRIP_TRIAL["state"] == "running"
+            and not _trial_matches(_NTRIP_TRIAL["candidate"])):
+        _NTRIP_TRIAL["state"] = "none"
+        _NTRIP_TRIAL_CONFIRMED = False
+        _trial_write(_NTRIP_TRIAL)
+
+
+def _trial_notify(result, reason):
+    global _NTRIP_TRIAL_NOTIFIED
+    if _NTRIP_TRIAL_NOTIFIED:
+        return
+    _NTRIP_TRIAL_NOTIFIED = True
+    from field_diagnostics import recorder
+    recorder.event("ntrip_trial", {"result": result, "reason": reason})
+    if result == "reverted":
+        log("WARN", "NTRIP", "Caster trial failed; previous caster restored (%s)." % reason)
+
+
+def ntrip_trial_tick(now, wifi, start=False, valid=False, reason=None, valid_ms=None):
+    """One client-owned monitor tick, using wrap-safe integer milliseconds only."""
+    global _NTRIP_TRIAL_AT, _NTRIP_TRIAL_SAVED, _NTRIP_TRIAL_WIFI, _NTRIP_TRIAL_CONFIRMED
+    if not ntrip_trial_active():
+        return
+    trial = _NTRIP_TRIAL
+    if trial["state"] == "reverting":
+        if not _trial_matches(trial["previous"]):
+            if not apply_live(trial["previous"], trial=False):
+                return
+        terminal = dict(trial)
+        terminal["state"] = "reverted"
+        if _trial_write(terminal):
+            trial.update(terminal)
+            _trial_notify("reverted", trial["reason"])
+        return
+    if not _trial_matches(trial["candidate"]):
+        return
+    if not trial["started"]:
+        if not start or not wifi:
+            return
+        # Candidate authority is already durable. Remember the actual first
+        # attempt in RAM even if its checkpoint cannot be written this turn.
+        trial["started"] = True
+        _trial_write(trial)
+        _NTRIP_TRIAL_AT, _NTRIP_TRIAL_WIFI = now, wifi
+    remaining_before = trial["remaining"]
+    elapsed = 0
+    if _NTRIP_TRIAL_AT is not None and _NTRIP_TRIAL_WIFI and wifi:
+        # Pausing is conservative within the one-second polling interval.
+        from time import ticks_diff
+        elapsed = max(0, ticks_diff(now, _NTRIP_TRIAL_AT))
+        trial["remaining"] = max(0, remaining_before - elapsed)
+    _NTRIP_TRIAL_AT = now
+    paused = _NTRIP_TRIAL_WIFI and not wifi
+    _NTRIP_TRIAL_WIFI = wifi
+    in_time = trial["remaining"] > 0
+    if valid and not in_time and remaining_before > 0 and valid_ms is not None:
+        from time import ticks_diff
+        age = ticks_diff(now, valid_ms)
+        in_time = 0 <= age <= elapsed and age > elapsed - remaining_before
+    if valid and in_time:
+        _NTRIP_TRIAL_CONFIRMED = True
+    if _NTRIP_TRIAL_CONFIRMED:
+        terminal = dict(trial)
+        terminal["state"], terminal["reason"] = "confirmed", None
+        if _trial_write(terminal):
+            trial.update(terminal)
+            _trial_notify("confirmed", None)
+        return
+    if not trial["remaining"]:
+        decision = dict(trial)
+        decision["state"] = "reverting"
+        decision["reason"] = reason if reason in _NTRIP_TRIAL_REASONS else "no_valid_epoch"
+        if _trial_write(decision):
+            trial.update(decision)
+            ntrip_trial_tick(now, wifi)
+        return
+    if paused or _NTRIP_TRIAL_SAVED - trial["remaining"] >= 10000:
+        if _trial_write(trial):
+            _NTRIP_TRIAL_SAVED = trial["remaining"]
+
+
+def apply_live(changes, deliberate=False, trial=True):
     """Save live and task_restart keys now; True once they are in config.json.
 
     A key with any other policy (or none) is a programming error and raises
@@ -612,7 +958,21 @@ def apply_live(changes, deliberate=False):
         released = _release_config_file()
     restart = any(APPLY_POLICY[key] == APPLY_TASK_RESTART and CONFIG.get(key) != value
                   for key, value in changes.items())
-    if not save_config(changes):
+    previous_trial = _NTRIP_TRIAL
+    if restart and trial:
+        prepared, previous_trial = _trial_prepare(changes)
+        if not prepared:
+            if released:
+                _protect_config_file()
+            return False
+    _sync_ntrip_revision()
+    try:
+        saved = save_config(changes)
+    finally:
+        _sync_ntrip_revision()
+    if restart and trial:
+        _trial_applied(previous_trial, saved)
+    if not saved:
         if released:
             _protect_config_file()              # the file is still the unreadable one
         return False
@@ -683,6 +1043,7 @@ def staged_config():
     return dict(_STAGED)
 
 
+# test helper
 def discard_staged_config():
     """Drop the staged keys and the restart flag."""
     global _RESTART_REQUIRED
@@ -809,12 +1170,19 @@ def complete_rollback():
             written.append(target)
         return ok
     before = dict((key, CONFIG.get(key)) for key in _TASK_RESTART_KEYS)
+    _sync_ntrip_revision()
     try:
-        ok = _store.complete_rollback(CONFIG, DEFAULT_CONFIG, PERSIST_EXCLUDE,
-                                      VERIFIED_REBOOT_KEYS, LAST_GOOD_CONFIG_FILE,
-                                      PENDING_CONFIG_FILE,
-                                      dump if _CONFIG_FILE_PROTECTED else _atomic_dump,
-                                      log, full=full)
+        try:
+            ok = _store.complete_rollback(CONFIG, DEFAULT_CONFIG, PERSIST_EXCLUDE,
+                                          VERIFIED_REBOOT_KEYS, LAST_GOOD_CONFIG_FILE,
+                                          PENDING_CONFIG_FILE,
+                                          dump if _CONFIG_FILE_PROTECTED else _atomic_dump,
+                                          log, full=full,
+                                          overrides=(_NTRIP_TRIAL["previous"] if _NTRIP_TRIAL and
+                                              _NTRIP_TRIAL["state"] in ("reverting", "reverted") else None),
+                                          on_restored=_reconcile_ntrip_trial if full else None)
+        finally:
+            _sync_ntrip_revision()
     except Exception as exc:
         log("ERROR", "SYS", "Completing the configuration rollback failed: %s" % exc)
         _hand_over_rollback(before)
@@ -970,9 +1338,8 @@ def html_escape(value):
     """
     return _validation.html_escape(value)
 
-def _has_control_characters(text):
-    return _validation.has_control_characters(text)
 
+# test helper
 def validate_settings(raw):
     """Validate and normalize values accepted by the setup endpoint."""
     return _validation.validate_settings(raw, SETTABLE_KEYS, SECRET_KEYS)
@@ -994,17 +1361,6 @@ def configured_networks():
     return _validation.configured_networks(CONFIG)
 
 
-def configured_networks_text(networks):
-    """The config page basically does not give passwords back; whoever wants to change one writes 'ssid:password', who only leaves the name, keeps the stored one.
-    """
-    return _validation.configured_networks_text(networks)
-
-
-def parse_configured_networks(text, bestehend):
-    """Text field -> List. One line per network, 'ssid' or 'ssid:password'."""
-    return _validation.parse_configured_networks(text, bestehend)
-
-
 def is_factory_password(password):
     """True, if the AP password is the publicly known factory password."""
     return bool(password) and password == FACTORY_AP_PASS
@@ -1020,7 +1376,14 @@ def factory_reset():
     """Deletes operational data, but retains identity and code, so that the physical QR label remains valid even after a factory reset. The runtime then sets AP name and password again from the unchangeable identity.
     """
     released = _release_config_file()
-    if _factory.factory_reset(CONFIG, DEFAULT_CONFIG, FACTORY_CLEAR_KEYS, save_config, log):
+    _sync_ntrip_revision()
+    try:
+        reset = _factory.factory_reset(CONFIG, DEFAULT_CONFIG, FACTORY_CLEAR_KEYS, save_config, log)
+    finally:
+        _sync_ntrip_revision()
+    if reset:
+        recover_ntrip_trial()
+        set_ntrip_trial_source(None)
         return True
     if released:
         _protect_config_file()
@@ -1028,24 +1391,12 @@ def factory_reset():
 
 
 def generate_ap_password():
-    """Generates an AP password. 12 hex characters from os.urandom, 48 bits. The preefix makes it recognizable in config.json and on the console. Why not derive it from the MAC (see derive_ap_password): the AP-MAC is the BSSID and is in every Wi-Fi beacon. Since the procedure is described in the public repository, anyone could calculate the password in radio range. A random value costs nothing in retrieval - it is on the serial console at the first start anyway and then in config.json.
-    """
+    """Generate a random 48-bit AP password, independent of the public Wi-Fi MAC."""
     return _factory.generate_ap_password()
 
 
-def derive_ap_password(mac):
-    """The old password derived from the MAC. Only there to recognize and convert existing devices - see is_derived_password() for new password generate_ap_password() use.
-    """
-    return _factory.derive_ap_password(mac)
+# test helper
 
-
-def is_derived_password(password, mac):
-    """Return whether a password was derived by the deprecated MAC-based scheme.
-
-    Such passwords can be reconstructed from the broadcast BSSID and are
-    replaced with a random password on the next boot.
-    """
-    return _factory.is_derived(password, mac)
 
 # ---------------------------------------------------------------------------
 # SELBSTHEILUNG: BACKOFF, BOOT-COUNTER, RESET-URSACHE
@@ -1064,10 +1415,10 @@ def mark_planned_reset():
     _boot.mark_planned_reset(PLANNED_RESET_FILE)
 
 
-def bump_boot_count(ursache=None):
+def bump_boot_count(reason=None):
     """In the event of a harmless cause (plugging in, planned reset), the numerator is deleted and 0 is returned - a series of crashes is thus considered interrupted.
     """
-    return _boot.bump_boot_count(ursache, BOOTCOUNT_FILE,
+    return _boot.bump_boot_count(reason, BOOTCOUNT_FILE,
                                  PLANNED_RESET_FILE, CRASH_RESET_CAUSES,
                                  _atomic_dump)
 
@@ -1090,22 +1441,10 @@ def _same_subnet(a, b):
     return _validation.same_subnet(a, b)
 
 
-def migrate_v11_runtime_history():
-    """Delete pre-V11 localized history exactly once.
-
-    The marker is created only after the cleanup attempts. A failed marker
-    write therefore safely retries on the next boot instead of silently
-    preserving mixed-language runtime history.
-    """
-    return _store.migrate_runtime_history(
-        LANGUAGE_MIGRATION_MARKER,
-        (ERRORLOG_FILE, ERRORLOG_FILE + ".1", CONFIG_RESULT_FILE), _logger)
-
-
-# In V9.0, load_config() only ran in the NetworkManager task and all hardware parameters
-# from config.json were ignored.
+# Load configuration before hardware initialization so configured hardware parameters apply.
 flight_recorder_reset()
-migrate_v11_runtime_history()
 load_config()
+# Trial authority must precede a full verified-reboot rollback at import time.
+recover_ntrip_trial()
 # Completes a recorded rollback before the network manager starts.
 resolve_interrupted_apply()

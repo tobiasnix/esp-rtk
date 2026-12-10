@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Configuration: Type-casting, loading, saving."""
+
+from config_fixtures import (
+    record_file_events
+)
+from support import TempCwdTestCase
+from host_fakes import temporary_directory
 import json
 import os
-import tempfile
 import unittest
 from unittest import mock
 
@@ -11,60 +16,8 @@ import cfg_store
 from source_checks import called_names, source_tree
 
 
-class _RecordedFile:
-    """Proxy around a real file that records write, flush and close."""
-
-    def __init__(self, fh, path, events, fail_flush):
-        self._fh, self._path, self._events = fh, path, events
-        self._fail_flush = fail_flush
-
-    def write(self, data):
-        self._events.append(("write", self._path))
-        return self._fh.write(data)
-
-    def flush(self):
-        self._events.append(("flush", self._path))
-        self._fh.flush()
-        if self._fail_flush is not None:
-            raise self._fail_flush
-
-    def read(self, *args):
-        return self._fh.read(*args)
-
-    def close(self):
-        self._events.append(("close", self._path))
-        self._fh.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
 
 
-def record_file_events(test_case, fail_flush=None):
-    """Record cfg_store's file writes, flushes, closes and renames in call order.
-
-    Patches cfg_store.open and cfg_store.os.rename for the rest of the test.
-    With fail_flush, the proxy's flush() raises that exception after the data
-    has been handed to the real file."""
-    events = []
-    real_open = open
-    real_rename = cfg_store.os.rename
-
-    def recording_open(path, *args, **kwargs):
-        return _RecordedFile(real_open(path, *args, **kwargs), path, events, fail_flush)
-
-    def recording_rename(source, target):
-        events.append(("rename", source, target))
-        return real_rename(source, target)
-
-    for patcher in (mock.patch.object(cfg_store, "open", recording_open, create=True),
-                    mock.patch.object(cfg_store.os, "rename", recording_rename)):
-        patcher.start()
-        test_case.addCleanup(patcher.stop)
-    return events
 
 
 class TestCoerce(unittest.TestCase):
@@ -88,12 +41,12 @@ class TestCoerce(unittest.TestCase):
                          cfg.DEFAULT_CONFIG["ntrip_port"])
 
     def test_bool_from_truth_word(self):
-        for wort in ("1", "true", "True", "on", "yes", "YES"):
-            self.assertIs(cfg._coerce("wdt_enabled", wort), True, wort)
+        for word in ("1", "true", "True", "on", "yes", "YES"):
+            self.assertIs(cfg._coerce("wdt_enabled", word), True, word)
 
     def test_bool_from_wrong_word(self):
-        for wort in ("0", "false", "off", "no", ""):
-            self.assertIs(cfg._coerce("wdt_enabled", wort), False, wort)
+        for word in ("0", "false", "off", "no", ""):
+            self.assertIs(cfg._coerce("wdt_enabled", word), False, word)
 
     def test_string_remains_string(self):
         self.assertEqual(cfg._coerce("wifi_ssid", "Home"), "Home")
@@ -102,12 +55,9 @@ class TestCoerce(unittest.TestCase):
         self.assertEqual(cfg._coerce("nonexistent", "value"), "value")
 
 
-class TestPersistence(unittest.TestCase):
+class TestPersistence(TempCwdTestCase):
     def setUp(self):
-        self.saved = dict(cfg.CONFIG)
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-cfg-")
-        self.cwd = os.getcwd()
-        os.chdir(self.tmp)
+        super().setUp()
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -279,13 +229,13 @@ class TestPersistence(unittest.TestCase):
         cfg.CONFIG_WARNINGS[:] = [w for w in cfg.CONFIG_WARNINGS if w["key"] != "antenna_height_m"]
         self.assertEqual(tracking._setup_stamps()["antenna_height_mm"], 0)
 
-    def test_invalid_value_in_pre_v3_file_warns_and_is_overwritten_by_the_migration(self):
+    def test_missing_schema_load_warns_without_rewriting(self):
         with open("config.json", "w") as fh:
-            json.dump({"antenna_height_m": "abc"}, fh)       # no schema version: migrates
+            json.dump({"antenna_height_m": "abc"}, fh)       # missing schema is treated as current
         cfg.load_config()
         self.assertEqual([w["key"] for w in cfg.CONFIG_WARNINGS], ["antenna_height_m"])
         with open("config.json") as fh:
-            self.assertEqual(json.load(fh)["antenna_height_m"], 0.0)
+            self.assertEqual(json.load(fh)["antenna_height_m"], "abc")
 
     def test_stakeout_settings_survive_save_and_reload(self):
         self.assertEqual((cfg.DEFAULT_CONFIG["stakeout_tolerance_m"],
@@ -329,13 +279,14 @@ class TestPersistence(unittest.TestCase):
         self.assertIn(cfg_validation.stakeout_pair_error(2.0, 1.0),
                       [w["message"] for w in cfg.CONFIG_WARNINGS])
 
-    def test_migration_saves_a_valid_stakeout_pair(self):
-        with open("config.json", "w") as fh:        # no schema version: migrates to 3
+    def test_missing_schema_validates_pair_without_automatic_save(self):
+        with open("config.json", "w") as fh:        # missing schema is treated as current to 3
             json.dump({"stakeout_tolerance_m": 2.0, "stakeout_fine_radius_m": 1.0,
                        "wifi_ssid": "Kept"}, fh)
         with mock.patch.object(cfg, "save_config", wraps=cfg.save_config) as save:
             cfg.load_config()
-            self.assertEqual(save.call_count, 1)
+            self.assertEqual(save.call_count, 0)
+            self.assertTrue(cfg.save_config())
             with open("config.json") as fh:
                 stored = json.load(fh)
             self.assertEqual((stored["config_schema_version"], stored["stakeout_tolerance_m"],
@@ -344,7 +295,7 @@ class TestPersistence(unittest.TestCase):
             cfg.load_config()
             self.assertEqual(cfg.CONFIG_WARNINGS, [])
             self.assertEqual(save.call_count, 1)
-        with open("config.json", "w") as fh:        # a valid pair survives the migration
+        with open("config.json", "w") as fh:        # a valid pair survives load
             json.dump({"stakeout_tolerance_m": 0.03, "stakeout_fine_radius_m": 8.0}, fh)
         cfg.load_config()
         with open("config.json") as fh:
@@ -353,7 +304,7 @@ class TestPersistence(unittest.TestCase):
                          (0.03, 8.0))
         self.assertEqual(cfg.CONFIG_WARNINGS, [])
 
-    def test_pair_check_runs_before_the_migration_save(self):
+    def test_pair_check_runs_without_rewriting_configuration(self):
         calls, held, logs = [], [], []
         config = dict(cfg.DEFAULT_CONFIG, config_file="config.json")
 
@@ -373,7 +324,7 @@ class TestPersistence(unittest.TestCase):
 
         invalid = '{"stakeout_tolerance_m": 2.0, "stakeout_fine_radius_m": 1.0%s}'
         self.assertTrue(run(invalid % "", pair_check))
-        self.assertEqual((calls, held), (["pair", "save"], [(0.1, 5.0)]))
+        self.assertEqual((calls, held), (["pair"], []))
         del calls[:]
         self.assertTrue(run(invalid % ', "config_schema_version": 3', pair_check))
         self.assertEqual(calls, ["pair"])
@@ -408,6 +359,17 @@ class TestPersistence(unittest.TestCase):
         self.assertTrue(cfg.save_config())
         with open("config.json") as fh:
             self.assertNotIn("status_token", json.load(fh))
+
+    def test_obsolete_config_token_is_ignored_and_dropped(self):
+        with open("config.json", "w") as fh:
+            json.dump({"config_token": "old", "wifi_ssid": "New"}, fh)
+        cfg.load_config()
+        self.assertNotIn("config_token", cfg.CONFIG)
+        self.assertNotIn("config_token", cfg.DEFAULT_CONFIG)
+        self.assertEqual(cfg.CONFIG["wifi_ssid"], "New")
+        self.assertTrue(cfg.save_config())
+        with open("config.json") as fh:
+            self.assertNotIn("config_token", json.load(fh))
 
     def test_failed_save_keeps_the_previous_config_values(self):
         cfg.CONFIG["nmea_tcp_auth_required"] = True
@@ -701,46 +663,13 @@ class TestPersistence(unittest.TestCase):
         with open("config.json") as fh:
             self.assertEqual(json.load(fh)["wifi_ssid"], "Original")
 
-    def test_schema_two_migrates_key_and_preserves_credentials(self):
-        old = {"config_schema_version": 2,
-               "ap_kanalwechsel_intervall_sec": 17,
-               "wifi_ssid": "Field network", "wifi_pass": "secret123",
-               "ntrip_user": "rover", "ntrip_pass": "caster-secret",
-               "ntrip_mount": "SYNTH", "gsv_limit_per_sec": 4}
-        with open("config.json", "w") as fh:
-            json.dump(old, fh)
-        cfg.load_config()
-        self.assertEqual(cfg.CONFIG["config_schema_version"], 3)
-        self.assertEqual(cfg.CONFIG["ap_channel_switch_interval_sec"], 17)
-        self.assertEqual(cfg.CONFIG["wifi_pass"], "secret123")
-        self.assertEqual(cfg.CONFIG["ntrip_pass"], "caster-secret")
-        self.assertEqual(cfg.CONFIG["gsv_limit_per_sec"], 4)
-        with open("config.json") as fh:
-            migrated = json.load(fh)
-        self.assertNotIn("ap_kanalwechsel_intervall_sec", migrated)
-
-    def test_runtime_history_migration_is_one_time(self):
-        for path in (cfg.ERRORLOG_FILE, cfg.ERRORLOG_FILE + ".1",
-                     cfg.CONFIG_RESULT_FILE):
-            with open(path, "w") as fh:
-                fh.write("localized history")
-        self.assertTrue(cfg.migrate_v11_runtime_history())
-        self.assertTrue(os.path.exists(cfg.LANGUAGE_MIGRATION_MARKER))
-        for path in (cfg.ERRORLOG_FILE, cfg.ERRORLOG_FILE + ".1",
-                     cfg.CONFIG_RESULT_FILE):
-            self.assertFalse(os.path.exists(path))
-        with open(cfg.ERRORLOG_FILE, "w") as fh:
-            fh.write("new English history")
-        self.assertFalse(cfg.migrate_v11_runtime_history())
-        self.assertTrue(os.path.exists(cfg.ERRORLOG_FILE))
-
 
 class TestAtomicDumpDurability(unittest.TestCase):
     """The temporary file is flushed before it is closed and renamed; failures
     while dumping or flushing leave the predecessor untouched."""
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-cfg-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-cfg-")
         self.cwd = os.getcwd()
         os.chdir(self.tmp)
         with open("x.json", "w") as fh:
@@ -830,7 +759,7 @@ class TestApplyPolicy(unittest.TestCase):
         sizes = {}
         for policy in cfg.APPLY_POLICY.values():
             sizes[policy] = sizes.get(policy, 0) + 1
-        self.assertEqual(sizes, {"live": 40, "task_restart": 11, "verified_reboot": 23})
+        self.assertEqual(sizes, {"live": 39, "task_restart": 11, "verified_reboot": 23})
         self.assertEqual(len(cfg.VERIFIED_REBOOT_KEYS), 23)
 
     def test_access_paths_are_verified_and_casters_restart_the_task(self):

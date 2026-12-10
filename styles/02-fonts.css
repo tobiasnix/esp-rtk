@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* OFL derivatives of Fira Sans 4.301 and Fira Code 6.002; see fonts/OFL-Sans.txt and fonts/OFL-Code.txt. */
+@font-face{font-family:"RTK Sans";font-style:normal;font-weight:400;font-display:swap;src:url("/fonts/fira-sans-400.woff2?v=ASSET_VERSION") format("woff2")}
+@font-face{font-family:"RTK Sans";font-style:normal;font-weight:600;font-display:swap;src:url("/fonts/fira-sans-600.woff2?v=ASSET_VERSION") format("woff2")}
+@font-face{font-family:"RTK Mono";font-style:normal;font-weight:600;font-display:swap;src:url("/fonts/fira-code-600.woff2?v=ASSET_VERSION") format("woff2");unicode-range:U+0020,U+0022,U+0025,U+0027,U+002B-003A,U+0042,U+0048,U+004B,U+004D,U+0064,U+0068,U+006B,U+006D,U+0073,U+007A,U+00B0,U+2212}
+:root{--font:"RTK Sans",system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--mono:"RTK Mono",ui-monospace,SFMono-Regular,Consolas,monospace;font-synthesis:none;font-variant-numeric:tabular-nums}

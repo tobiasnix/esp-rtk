@@ -6,7 +6,7 @@ Tracker.iter_geojson(); parse_backup_ndjson() reads a whole NDJSON backup at
 once, the oracle for the streamed restore. Not a test module itself (no test_
 prefix); test modules import it with `import tracking_reference`.
 """
-import support  # noqa: F401; MicroPython modules on the host.
+import support  # noqa: F401 - MicroPython modules on the host.
 import tracking
 
 

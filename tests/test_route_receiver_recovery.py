@@ -8,7 +8,7 @@ from unittest import mock
 
 from support import gnss, state, sentence
 import tracking
-from test_gnss_startup import position
+from fakes import position
 
 
 def exact(fix):
@@ -121,7 +121,7 @@ class TestRouteRecovery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.app.stats["gst_output_state"], "receiving")
                 self.assertEqual(self.app.stats["crc_errors"], 0)
                 self.assertEqual(self.app.stats["gga_parsed"], 1)
-                self.assertEqual(self.app.stats["gnss_msgs"], self.app.stats["gga_parsed"])
+                self.assertNotIn("gnss_msgs", self.app.stats)
 
     def test_two_power_cycles_preserve_route_and_block_cold_start_points(self):
         self.tracker.add_vertex(exact(position(0)), source="automatic")

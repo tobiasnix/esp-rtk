@@ -12,6 +12,10 @@ import json
 import sys
 
 from rawrepl import with_retry
+from hostlib import cleanup_function, run_benchmark
+
+WDT_TIMEOUT_MS = 3600000  # Long append/checkpoint runs feed this watchdog while working.
+OUTPUT_TIMEOUT_S = 7200  # Allow final checkpoint and export after the recording phase.
 
 PREFIX = "export-benchmark-v1"
 # case -> (lines, vertices per line, object points); same sizes as tests/export_case.py
@@ -24,15 +28,11 @@ BYTES_PER_FEATURE = 1500
 
 def program(case, cleanup, sample_every=1):
     lines, per_line, points = CASES[case]
-    return """import gc,os,time,tracking,ujson
+    source = """import gc,os,time,tracking,ujson
 from machine import WDT
-wdt=WDT(0,3600000)
+wdt=WDT(0,%d)
 p=%r
-def clean():
- for n in list(os.listdir()):
-  if n.startswith(%r):
-   try: os.remove(n)
-   except OSError: pass
+@CLEANUP@
 if %r: clean()
 s=os.statvfs('/')
 if s[0]*s[3]<%d+s[0]*s[2]//5+262144: print(ujson.dumps({'insufficient_space':True}))
@@ -79,8 +79,9 @@ else:
  print(ujson.dumps(out))
  r.point_store.close()
  if %r: clean()
-""" % (PREFIX + "-" + case, PREFIX, cleanup, (lines * per_line + points) * BYTES_PER_FEATURE,
+""" % (WDT_TIMEOUT_MS, PREFIX + "-" + case, cleanup, (lines * per_line + points) * BYTES_PER_FEATURE,
        lines, per_line, points, case, lines * per_line, per_line, sample_every, cleanup)
+    return source.replace("@CLEANUP@", cleanup_function(PREFIX).rstrip())
 
 
 def _sample_every(text):
@@ -90,7 +91,7 @@ def _sample_every(text):
     return value
 
 
-def main(argv=None):
+def _main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=sorted(CASES),
                         help="large = device case (4 lines of 850 vertices + 131 points), "
@@ -100,25 +101,24 @@ def main(argv=None):
     parser.add_argument("--sample-every", type=_sample_every, default=1,
                         help="heap probe after every Nth chunk (1-100)")
     args = parser.parse_args(argv)
-    try:
-        output = with_retry(lambda repl: repl.ex(program(
-            args.case, not args.keep_data, args.sample_every), 7200), port=args.port,
-            versuche=1, name="export benchmark", wdt_timeout_ms=3600000)
-    except Exception:
-        if not args.keep_data:
-            cleanup = ("import os\nfor n in list(os.listdir()):\n"
-                " if n.startswith(%r):\n  try: os.remove(n)\n  except OSError: pass\n" % PREFIX)
-            try:
-                with_retry(lambda repl: repl.ex(cleanup, 60), port=args.port,
-                           versuche=3, name="export benchmark cleanup")
-            except Exception:
-                pass
-        raise
-    result = json.loads(output.decode().strip().splitlines()[-1])
+    result = run_benchmark(program(args.case, not args.keep_data, args.sample_every),
+        port=args.port, prefix=PREFIX, keep_data=args.keep_data, timeout=OUTPUT_TIMEOUT_S,
+        wdt_timeout_ms=WDT_TIMEOUT_MS, name="export benchmark",
+        cleanup_name="export benchmark cleanup", runner=with_retry)
     print(json.dumps(result, sort_keys=True))
     if result.get("insufficient_space"):
+        print("Insufficient flash space for the export benchmark.", file=sys.stderr)
         sys.exit(1)
 
 
+def main(argv=None):
+    try:
+        result = _main(argv)
+        return 0 if result is None else result
+    except (RuntimeError, OSError, ValueError, IndexError) as exc:
+        print("device_export_benchmark failed: %s" % exc, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

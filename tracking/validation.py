@@ -272,16 +272,13 @@ def validate_backup(payload, copy_result=True):
 
 
 def upgrade_restore_backup(payload, copy_result=True):
-    """Convert an explicitly selected schema 1-4 backup to the current schema.
+    """Convert an explicitly selected public schema-4 backup to the current schema.
 
-    Schema 1 stored projected asset coordinates as longitude/latitude pairs;
-    the measured MSL altitude is the only lossless altitude for them. Schemas
-    1-4 stored float degrees and metres: the coordinates become the integer
+    Schema 4 stored float degrees and metres: the coordinates become the integer
     triple and the measurements are tagged "legacy_float32", value by value
     (see _upgrade_projects). A schema-5 payload is returned unchanged.
     """
-    if not isinstance(payload, dict) or payload.get("schema_version") not in (
-            (1,) + LEGACY_SCHEMA_VERSIONS):
+    if not isinstance(payload, dict) or payload.get("schema_version") not in LEGACY_SCHEMA_VERSIONS:
         return payload
     if payload.get("kind") != "survey_backup" or not isinstance(payload.get("projects"), list):
         raise ValueError("Legacy survey backup is invalid.")
@@ -294,7 +291,6 @@ def upgrade_restore_backup(payload, copy_result=True):
         # HTTP restore payloads already came from ujson.loads and are private to
         # this request. Avoid two full encode/decode copies on the small MCU heap.
         upgraded = payload
-    source_schema = upgraded.get("schema_version")
     upgraded["schema_version"] = SCHEMA_VERSION
     supplied = upgraded.get("profiles")
     if supplied is None:
@@ -313,14 +309,6 @@ def upgrade_restore_backup(payload, copy_result=True):
     for project in upgraded["projects"]:
         if not isinstance(project, dict):
             continue
-        for point in project.get("points", []):
-            if not isinstance(point, dict):
-                continue
-            projected = point.get("projected_coordinate")
-            measured = point.get("coordinate")
-            if (source_schema == 1 and isinstance(projected, list) and len(projected) == 2 and
-                    isinstance(measured, list) and len(measured) == 3):
-                point["projected_coordinate"] = projected + [measured[2]]
         _upgrade_projects([project])
         measurements = [m for line in project.get("lines", [])
                         for m in line.get("measurements", [])]
@@ -530,7 +518,7 @@ def _upgrade_legacy_point(point):
 def _upgrade_projects(projects):
     """Convert a schema <= 4 projects list in place and return it.
 
-    Used for monolithic legacy checkpoints and snapshot events: embedded line
+    Used for public schema-4 JSON backups and embedded journal data: line
     coordinates and measurements, point coordinate, projected_coordinate and
     measurement. Invalid values are handled one by one (see above).
     """
@@ -570,8 +558,6 @@ def _upgrade_event(event):
             return None
     elif kind == "line_started":
         _upgrade_legacy_line(event.get("line"))
-    elif kind == "snapshot":
-        _upgrade_projects(event.get("projects"))
     elif kind == "project_created":
         # Projects are created empty; convert anything embedded all the same.
         _upgrade_projects([event.get("project")])

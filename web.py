@@ -9,29 +9,33 @@ import uasyncio as asyncio
 import ubinascii
 import ujson
 
-from access import authenticate, login, logout, session_active
+from net import ntrip_error_age_sec
+from access import authenticate, login, logout, session_active, portal_summary
 from assets import version_html
 from cfg import (CONFIG, BOOT_ID, CONFIG_WARNINGS, SETTABLE_KEYS, _same_subnet, _subnet_prefix,
                  DEFAULT_CONFIG, read_error_log,
-                 error_log_entries,
+                 error_log_entries, error_log_counts,
                  incremental_error_log,
                  config_result_read,
-                 read_flight_recorder, previous_flight_recorder, html_escape, log,
-                 mark_planned_reset, parse_configured_networks, configured_networks_text,
+                 read_flight_recorder, previous_flight_recorder, log,
+                 mark_planned_reset,
                  prepare_config_change, prepare_restore_change, apply_live, stage_config,
+                 ntrip_trial_view, ntrip_trial_active, ntrip_trial_refusal,
                  apply_config_change, apply_staged_config, config_restart_required,
                  pending_config_active, rollback_open, staged_config, config_file_protected,
-                 staging_revision)
+                 staging_revision, ntrip_revision)
 from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle, throttle_note
+from fsutil import note_storage_step
 from cfg_validation import (FIELD_SETUP_KEYS, STAKEOUT_SETTINGS_KEYS,
                             validate_measurement_samples, validate_stakeout_settings)
-from field_diagnostics import recorder as field_recorder
+from field_diagnostics import recorder as field_recorder, DELETE_PAUSE_MS
 from fanout import clients as fanout_clients, disconnect_all_clients, nmea_tcp_ports
 from identity import rotate_stream_token
 from pointstore import _elapsed as _elapsed_us, _ticks_us
-from ui import APP_V2, APP_V2_LOGIN
-from gnss import COMMAND_BUSY, COMMAND_QUEUE_FULL, replies as gnss_replies
-from measurement import measurement_session
+from ui import APP_V2, sign_in_page
+from gnss import COMMAND_BUSY, COMMAND_PROHIBITED, COMMAND_QUEUE_FULL, replies as gnss_replies
+from measurement import CaptureTargetChanged, MeasurementBusy, measurement_session
+import capture
 import events
 import geo
 import stakeout
@@ -39,12 +43,16 @@ import stakeout_session
 import stakeout_progress
 from stakeout import StakeoutError
 from state import _instances, app, corrections_health, shutdown_event
-from tracking import (average_fixes, field_setup, FrameAssignmentError, measurement_gate,
+from tracking import (ArchiveIndexUnavailable, ArchiveNotFound, average_fixes, field_setup,
+                      FrameAssignmentError, measurement_gate,
                       measurement_gate_deviations, MEASUREMENT_GATE_KEYS, SCHEMA_VERSION,
                       MeasurementRejected, StorageBusy, StorageReserveError, tracker,
                       UNDO_UNCHECKED, UndoCandidateChanged, validate_field_setup,
                       validate_measurement_gate)
-from web_routing import (CAPTIVE_PROBES, ROUTES as ROUTE_POLICIES,
+from tracking.common import _ENOENT
+from tracking.exports import RAW_NOTICE
+from tracking.frames import _effective_frame, _frame_assignment
+from web_routing import (CAPTIVE_PROBES,
                          body_limit as _route_body_limit,
                          method_error as _policy_method_error)
 
@@ -54,42 +62,34 @@ HTTP_MAX_CONNECTIONS = 6
 # bounded header deadline within the same ten-second service budget as bodies.
 HTTP_HEADER_DEADLINE_SEC = 10
 HTTP_BODY_DEADLINE_SEC = 10
+# The longest a POST /api/tracking answer may wait for the client to take it
+# (#128 D45); then the connection closes. A stored capture stays stored.
+CAPTURE_DRAIN_SEC = 10
 # After this much work the GeoJSON export yields at the next chunk boundary.
 EXPORT_PACE_MS = 20
 EXPORT_HEAP_SAMPLE_MS = 1000
 # Bounds one blocked drain to a vanished client; no total deadline.
 EXPORT_DRAIN_TIMEOUT_SEC = 120
+# The raw store export after a failed load (#138 D8): each chunk's drain is
+# bounded, then the export ends and frees its single slot.
+RAW_EXPORT_DRAIN_SEC = 10
+_raw_export_active = False
 _http_connections = 0
 
 
 CONTENT_SECURITY_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; "
-                           "img-src 'self' data:; connect-src 'self'; "
+                           "img-src 'self' data: https:; connect-src 'self'; font-src 'self'; "
                            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 STATIC_ASSETS = {
-    "/base.css": ("base.css", "text/css; charset=utf-8"),
-    "/pages.css": ("pages.css", "text/css; charset=utf-8"),
-    "/pages.js": ("pages.js", "application/javascript; charset=utf-8"),
+    "/fonts/fira-sans-400.woff2": ("fonts/fira-sans-400.woff2", "font/woff2"),
+    "/fonts/fira-sans-600.woff2": ("fonts/fira-sans-600.woff2", "font/woff2"),
+    "/fonts/fira-code-600.woff2": ("fonts/fira-code-600.woff2", "font/woff2"),
+    "/changelog.txt": ("changelog.txt", "text/plain; charset=utf-8"),
     "/i18n.js": ("i18n.js", "application/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/qr.js": ("qr.js", "application/javascript; charset=utf-8"),
 }
-
-
-DIAGNOSTICS_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>RTK diagnostics</title>
-<link rel="stylesheet" href="/base.css?v=ASSET_VERSION">
-<link rel="stylesheet" href="/pages.css?v=ASSET_VERSION"><script defer src="/i18n.js?v=ASSET_VERSION"></script>
-<script defer src="/pages.js?v=ASSET_VERSION"></script></head><body class="page-diagnostics" data-page="diagnostics">
-<header class="product-header"><div class="product-identity"><b class="product-name">ESP-RTK</b><span data-i18n="ui.diagnostics_title">Device diagnostics</span></div><div class="product-actions"><button class="primary page-logout" type="button" data-i18n="ui.logout">Sign out</button></div></header>
-<nav class="product-nav app-navigation"><a data-i18n="app.status" href="/#status">Status</a><a data-i18n="app.projects" href="/#projects">Projects</a><a class="portal-parent" data-i18n="app.device" href="/#device">Device</a><a data-i18n="ui.configuration" href="/setup">Configuration</a><a data-i18n="nav.diagnostics" aria-current="page" href="/diagnostics">Diagnostics</a><a data-i18n="nav.label" href="/label">Label</a></nav>
-<div class="device-status-bar" role="status" aria-live="polite" data-i18n="ui.loading_device_status">Loading device status …</div>
-<main class="page-content panel"><h1 data-i18n="ui.diagnostics_title">Device diagnostics</h1>
-<p data-i18n="ui.diagnostics_warning">Contains no Wi-Fi or NTRIP passwords. Position data and technical identifiers are sensitive; share them only when necessary.</p>
-<div class="diagnostics-actions"><button id="refresh" data-i18n="action.refresh">Refresh</button>
-<a href="/api/diagnostics?download=1" data-i18n="ui.download_diagnostics">Download diagnostics package</a>
-<span class="muted" id="state" role="status" aria-live="polite"></span></div>
-<p><a href="/#device/diagnostics" data-i18n="diag.field_link">Open field diagnostics</a></p><pre id="data">loading ...</pre></main></body></html>"""
 
 
 def current_fix_view(now_ms=None):
@@ -111,6 +111,9 @@ def current_fix_view(now_ms=None):
         # The accuracy the held verdict was judged on, so that the browser keeps
         # showing it while this epoch's GST is still on its way.
         current["held_receiver_accuracy"] = gate["held_receiver_accuracy"]
+    previous = app.previous_receiver_accuracy(now_ms)
+    if previous is not None:
+        current["previous_receiver_accuracy"] = previous
     return current, gate["quality"]
 
 
@@ -134,6 +137,12 @@ def frame_suggestion_view():
     return ntrip.rtcm.frame_suggestion(field_setup()) if ntrip else None
 
 
+def ntrip_msm_age_sec():
+    client = _instances.get("ntrip")
+    machine = getattr(client, "machine", None)
+    return machine.msm_age_sec() if machine else None
+
+
 def network_view():
     """The network block of the live state: codes and numbers only (about 250 bytes).
 
@@ -144,40 +153,60 @@ def network_view():
             "ntrip_state": app.stats.get("ntrip_state"),
             "ntrip_substate": app.stats.get("ntrip_substate"),
             "ntrip_config": app.stats.get("ntrip_config"),
+            "ntrip_config_loads": app.stats.get("ntrip_config_loads", 0),
+            "msm_age_sec": ntrip_msm_age_sec(),
             "last_ntrip_error_code": app.stats.get("last_ntrip_error_code"),
             "net_mode": app.stats.get("net_mode"),
             "last_wifi_error": app.stats.get("last_wifi_error"),
             "wifi_status_code": app.stats.get("wifi_status_code"),
-            "reconnects": app.stats.get("wifi_reconnects", 0)}
+            "reconnects": app.stats.get("wifi_reconnects", 0),
+            "ntrip_trial": ntrip_trial_view(),
+            "ntrip_error_age_sec": ntrip_error_age_sec(),
+            "ntrip_attempt": (None if app.stats.get("ntrip_state") == "streaming"
+                              else app.stats.get("ntrip_attempt"))}
 
 
-def ui_live_snapshot(now_ms=None):
+# The start-up fields of the live frames; anything the load reports beyond
+# them (cause, yield_ms; #134) is in /status only, so the wire stays as it is.
+_LIVE_STARTUP_KEYS = ("state", "code", "message", "duration_ms")
+
+
+def _live_startup():
+    startup = (app.stats.get("tracking_startup") or
+               {"state": "ready" if tracker.is_loaded() else "loading"})
+    return dict((key, startup[key]) for key in _LIVE_STARTUP_KEYS if key in startup)
+
+
+def ui_live_snapshot(now_ms=None, sse=False):
     """The compact, allocation-conscious live state: the one source of /api/ui/live.
 
     Pure: no writer, no log line, no stats write. Serialise the result at once and
     do not hold it across an await; nested dicts are shallow copies of live state.
-    Also the frame body of the planned live event stream (#27).
+    sse=True builds the bounded wire-v2 projection for the live event stream.
     """
     if now_ms is None:
         now_ms = time.ticks_ms()
     ntrip = _instances.get("ntrip")
-    rtcm = dict(ntrip.rtcm.summary() if ntrip else {})
+    rtcm = dict(ntrip.rtcm.summary(compact=True) if ntrip and sse else
+                ntrip.rtcm.summary() if ntrip else {})
     rtcm["mount"] = CONFIG.get("ntrip_mount")
-    live = tracker.live_status()
+    live = tracker.live_status(compact=True) if sse else tracker.live_status()
     current_fix, current_quality = current_fix_view(now_ms)
     live.update({
         "schema_version": 1,
-        "tracking_startup": dict(app.stats.get("tracking_startup") or
-                                 {"state": "ready" if tracker.is_loaded() else "loading"}),
+        "tracking_startup": _live_startup(),
         "current_fix": current_fix,
         "current_quality": current_quality,
-        "field_diagnostics": field_recorder.status(),
+        "field_diagnostics": ({"enabled": field_recorder.enabled, "error": field_recorder.error}
+                              if sse else field_recorder.status()),
         "quality_streak": app.quality_streaks(now_ms),
         "gate_deviations": measurement_gate_deviations(),
         "measurement_defaults": dict(field_setup(),
                                      samples=CONFIG.get("measurement_samples", 5)),
         "frame_suggestion": frame_suggestion_view(),
-        "config_warnings": list(CONFIG_WARNINGS),
+        "config_warnings": ([{"key": "config_file"}] if any(
+            item.get("key") == "config_file" for item in CONFIG_WARNINGS) else [])
+            if sse else list(CONFIG_WARNINGS),
         "route_startup": app.stats.get("route_startup"),
         "gnss_accuracy": {"state": app.stats.get("gst_output_state", "waiting"),
                           "attempts": app.stats.get("gst_enable_attempts", 0),
@@ -193,7 +222,7 @@ def ui_live_snapshot(now_ms=None):
                    "display_name": (app.identity or {}).get("display_name"),
                    "boot_id": BOOT_ID},
     })
-    return live
+    return events.live_wire(live) if sse else live
 
 
 def link_health(now_ms, rtcm_report):
@@ -212,111 +241,15 @@ def link_health(now_ms, rtcm_report):
 
 
 # Setup HTML uses explicit placeholder replacement to keep escaping explicit.
-SETUP_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta charset="utf-8">
-<title>ESP-RTK Config</title>
-<link rel="stylesheet" href="/base.css?v=ASSET_VERSION">
-<link rel="stylesheet" href="/pages.css?v=ASSET_VERSION">
-<script defer src="/i18n.js?v=ASSET_VERSION"></script><script defer src="/pages.js?v=ASSET_VERSION"></script></head>
-<body class="page-setup" data-page="setup" data-hostname="{hostname}">
-<header class="product-header"><div class="product-identity"><b class="product-name">{display_name}</b><span>{version}</span></div><div class="product-actions"><button class="primary page-logout" type="button" data-i18n="ui.logout">Sign out</button></div></header>
-<nav class="product-nav app-navigation"><a data-i18n="app.status" href="/#status">Status</a><a data-i18n="app.projects" href="/#projects">Projects</a><a class="portal-parent" data-i18n="app.device" href="/#device">Device</a><a data-i18n="ui.configuration" aria-current="page" href="/setup">Configuration</a><a data-i18n="nav.diagnostics" href="/diagnostics">Diagnostics</a><a data-i18n="nav.label" href="/label{token_query}">Label</a></nav>
-<div class="device-status-bar" role="status" aria-live="polite" data-i18n="ui.loading_device_status">Loading device status …</div>
-<main class="page-content"><h1 data-i18n="ui.configuration">Configuration</h1>
-<p class="notice fallback-notice"><span data-i18n="ui.legacy_setup_notice">This is the basic fallback page. The field app offers the full setup under Device &gt; Configuration.</span> <a href="{field_app_setup}" data-i18n="ui.open_field_app_setup">Open the field app setup</a></p>
-<form id="setup-form" class="setup-form panel" action="/save{token_query}" method="post">
-    {config_token_field}
-    {csrf_field}
+class RequestEncodingError(Exception):
+    """A header field or a percent-encoded parameter that is not UTF-8 (#143);
+    the dispatcher answers it as a malformed request (400, args[0] is the reason)."""
 
-    <div class="group">
-        <h3 data-i18n="ui.device_access">Device access</h3>
-        <p><b>{display_name}</b> &middot; <code>{hostname}.local</code></p>
-        <label for="device-code" data-i18n="ui.device_code">Device code:</label>
-        <div class="secret-row"><input id="device-code" type="password"
-        value="{device_code}" readonly autocomplete="off">
-        <button type="button" data-secret-toggle aria-controls="device-code" aria-pressed="false" data-i18n="ui.show">Show</button></div>
-        <p data-i18n="ui.device_code_retained">This code belongs on the physical label and is retained after a factory reset.</p>
-        <p><a href="/label{token_query}" data-i18n="ui.label_codes">Show label and direct-access QR codes</a></p>
-    </div>
-
-    <div class="group">
-        <h3 data-i18n="ui.wifi_connection">Wi-Fi connection (STA)</h3>
-        <p data-i18n="ui.wifi_ntrip_description">Wi-Fi network used to obtain NTRIP corrections (must have Internet access).</p>
-        <button type="button" id="wifi-scan" data-i18n="ui.scan_wifi">Scan visible Wi-Fi networks</button>
-        <select id="wifi-results" hidden><option value="" data-i18n="ui.choose_wifi_dots">Choose Wi-Fi network ...</option></select>
-        <span class="muted" id="wifi-scan-state" role="status"></span>
-        <label for="ssid">SSID:</label><input type="text" id="ssid" name="wifi_ssid" value="{wifi_ssid}" required>
-        <label for="pass" data-i18n="ui.password">Password:</label><input type="password" id="pass" name="wifi_pass" placeholder="empty = unchanged" data-i18n-placeholder="ui.empty_password">
-        <label for="wifi-networks" data-i18n="ui.fallbacks">Fallback networks (one network per line):</label>
-        <textarea id="wifi-networks" name="wifi_networks" placeholder="Auto-Hotspot:Password&#10;Field-Wi-Fi">{wifi_networks}</textarea>
-        <p class="network-help" data-i18n="ui.network_format_help">Format: Name:Password. If only the name is provided, the saved password is retained. The device tries the networks in the order entered: the Wi-Fi network above first, then these lines from top to bottom. A scan only skips networks that are not visible; if it sees none of them, the device tries all of them. Enter the Wi-Fi network normally used above as SSID and password; this field is only for additional alternatives.</p>
-    </div>
-
-    <div class="group">
-        <h3 data-i18n="ui.backup_restore">Backup and restore</h3>
-        <p data-i18n="ui.backup_secret_warning">The backup contains Wi-Fi and NTRIP passwords in clear text. Store the file securely.</p>
-        <p><a href="/api/config/backup" download data-i18n="ui.download_config">Download configuration</a> &middot;
-        <a href="/diagnostics" data-i18n="ui.open_diagnostics">Open device diagnostics</a></p>
-        <input id="restore-file" type="file" accept="application/json,.json">
-        <button type="button" id="restore-submit" data-i18n="ui.restore">Restore backup</button>
-        <span class="muted" id="restore-state" role="status"></span>
-    </div>
-
-    <div class="group">
-        <h3 data-i18n="ui.ntrip_caster">NTRIP Caster</h3>
-        <label for="ntrip-enabled">NTRIP:</label><select id="ntrip-enabled" name="ntrip_enabled"><option value="1"{ntrip_enabled_on}>Enabled</option><option value="0"{ntrip_enabled_off}>Disabled</option></select>
-        <label for="host">Host:</label><input type="text" id="host" name="ntrip_host" value="{ntrip_host}" required>
-        <label for="port">Port:</label><input type="number" id="port" name="ntrip_port" value="{ntrip_port}" required>
-        <label for="mount">Mountpoint:</label><input type="text" id="mount" name="ntrip_mount" value="{ntrip_mount}" required>
-        <label for="user" data-i18n="ui.username">Username:</label><input type="text" id="user" name="ntrip_user" value="{ntrip_user}" required>
-        <label for="ntrip_pass" data-i18n="ui.password">Password:</label><input type="password" id="ntrip_pass" name="ntrip_pass" placeholder="empty = unchanged" data-i18n-placeholder="ui.empty_password">
-        <h4>Fallback caster (optional)</h4>
-        <label for="fallback-host">Host:</label><input type="text" id="fallback-host" name="ntrip_fallback_host" value="{ntrip_fallback_host}">
-        <label for="fallback-port">Port:</label><input type="number" id="fallback-port" name="ntrip_fallback_port" value="{ntrip_fallback_port}">
-        <label for="fallback-mount">Mountpoint:</label><input type="text" id="fallback-mount" name="ntrip_fallback_mount" value="{ntrip_fallback_mount}">
-        <label for="fallback-user" data-i18n="ui.username">Username:</label><input type="text" id="fallback-user" name="ntrip_fallback_user" value="{ntrip_fallback_user}">
-        <label for="fallback-pass" data-i18n="ui.password">Password:</label><input type="password" id="fallback-pass" name="ntrip_fallback_pass" placeholder="empty = unchanged" data-i18n-placeholder="ui.empty_password">
-    </div>
-
-    <input id="save-submit" class="primary" type="submit" value="Save and check connection" data-i18n-value="action.save">
-    <p class="muted" id="save-status" role="status" aria-live="polite"></p>
-</form>
-<p class="setup-hotspot"><span data-i18n="ui.current_hotspot">Current hotspot:</span> <b>{ap_ssid}</b> ({ap_ip})</p></main>
-</body></html>
-"""
-
-def render_setup(token=None, csrf=None):
-    """Render setup without disclosing stored passwords."""
-    html = SETUP_HTML
-    html = html.replace("{config_token_field}", "")
-    csrf_field = ('<input type="hidden" name="csrf_token" value="%s">'
-                  % html_escape(csrf)) if csrf else ""
-    html = html.replace("{csrf_field}", csrf_field)
-    html = html.replace("{token_query}", "")
-    html = html.replace("{field_app_setup}", html_escape(CAPTIVE_PORTAL_PATH))
-    enabled = bool(CONFIG.get("ntrip_enabled", True))
-    html = html.replace("{ntrip_enabled_on}", " selected" if enabled else "")
-    html = html.replace("{ntrip_enabled_off}", "" if enabled else " selected")
-    # Render fallback networks separately and never return stored passwords.
-    html = html.replace("{wifi_networks}",
-                        html_escape(configured_networks_text(CONFIG.get("wifi_networks"))))
-
-    ident = app.identity or {}
-    for key in ("display_name", "hostname", "device_code"):
-        html = html.replace("{%s}" % key, html_escape(ident.get(key, "-")))
-
-    for key in ("version", "wifi_ssid", "ntrip_host", "ntrip_port",
-                "ntrip_mount", "ntrip_user", "ntrip_fallback_host",
-                "ntrip_fallback_port", "ntrip_fallback_mount",
-                "ntrip_fallback_user", "ap_ssid", "ap_ip"):
-        # SSIDs and mountpoints enter value attributes and must be escaped.
-        html = html.replace("{%s}" % key, html_escape(CONFIG.get(key, "")))
-    return version_html(html)
 
 def url_decode(s):
-    """Decode application/x-www-form-urlencoded data."""
+    """Decode application/x-www-form-urlencoded data. Percent-encoded bytes that
+    are not UTF-8 raise RequestEncodingError (#143: on the device rc16 raised a
+    UnicodeError here, a 500); no byte is dropped from a key or a value."""
     s = s.replace("+", " ")
     b = s.encode()
     res = bytearray()
@@ -333,10 +266,13 @@ def url_decode(s):
                 pass
         res.append(c)
         i += 1
-    return res.decode("utf-8", "ignore")
+    try:
+        return res.decode()
+    except UnicodeError:
+        raise RequestEncodingError("parameter_encoding_invalid")
 
 # RFC 3986 unreserved characters; unlike form data, queries do not use '+'.
-_URL_SICHER = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_URL_SAFE = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                "0123456789-_.~")
 
 
@@ -345,7 +281,7 @@ def url_encode(s):
     out = []
     for b in s.encode("utf-8"):
         c = chr(b)
-        out.append(c if c in _URL_SICHER else "%%%02X" % b)
+        out.append(c if c in _URL_SAFE else "%%%02X" % b)
     return "".join(out)
 
 
@@ -369,19 +305,8 @@ def parse_query(query):
     """Parse a query string with the same encoding rules as form data."""
     return parse_post_data(query.encode()) if query else {}
 
-def _config_allowed(is_ap_request, query, body):
-    """Return whether a request may view or change configuration."""
-    if is_ap_request:
-        return True
-    expected = CONFIG.get("config_token", "")
-    if not expected:
-        return False
-    if parse_query(query).get("token") == expected:
-        return True
-    return parse_post_data(body).get("config_token") == expected
 
-
-def _read_allowed(is_ap_request, headers, query=""):
+def _read_allowed(is_ap_request, headers):
     """Require a device-code session on both AP and STA interfaces."""
     return _admin_session(headers) is not None
 
@@ -414,15 +339,6 @@ async def _read_body(reader, body, content_length):
 
 
 MAX_HEADER_BYTES = 4096
-MAX_BODY_BYTES = 4096
-MAX_TRACKING_BODY_BYTES = 262144
-
-# Keep transport policy next to the HTTP parser instead of repeating it in
-# every handler. This first routing slice deliberately covers only endpoints
-# with the same GET/HEAD contract and the same error response. Authentication
-# and endpoint behaviour remain in their existing handlers.
-READ_ONLY_ROUTES = frozenset(path for path, policy in ROUTE_POLICIES.items()
-                             if policy[0] == ("GET", "HEAD"))
 
 
 def _route_method_error(path, method):
@@ -483,12 +399,12 @@ def _request_line_valid(line):
 _REQUEST_REJECT_LOG = LogThrottle(HOT_PATH_LOG_INTERVAL_MS)
 
 
-def _log_request_rejected(reason):
+def _log_request_rejected(reason, severity="WARN"):
     # Throttled per reason: a scan can reject many requests; the total is /status stats.http_rejected_requests.
     app.stats["http_rejected_requests"] = app.stats.get("http_rejected_requests", 0) + 1
     n = _REQUEST_REJECT_LOG.hit(reason)
     if n:
-        log("WARN", "HTTP", "Request rejected: %s.%s" % (reason, throttle_note(n)))
+        log(severity, "HTTP", "Request rejected: %s.%s" % (reason, throttle_note(n)))
 
 def _http_send(writer, status_line, content_type, payload, extra_headers=None):
     """Writes a full HTTP response. Content length is calculated from the BYTE length (len(str) was incorrect for umlauts)."""
@@ -519,7 +435,7 @@ async def _http_send_file(writer, filename, content_type, method="GET",
     try:
         served_name = filename
         encoding = ""
-        if accept_gzip:
+        if accept_gzip and content_type != "font/woff2":
             try:
                 os.stat(filename + ".gz")
                 served_name = filename + ".gz"
@@ -557,16 +473,27 @@ async def _http_send_file(writer, filename, content_type, method="GET",
 async def _send_tracking_json_stream(writer, chunks, method="GET",
                                       content_type="application/json", filename=None,
                                       first=None, pace_ms=None, report=None,
-                                      drain_timeout_sec=None):
+                                      drain_timeout_sec=None, drain_handoff=False,
+                                      aggregate_bytes=1024, fast_empty_drain=False):
     """Stream chunks as one 200 answer.
 
     pace_ms None yields every fourth chunk (map, line detail); otherwise the
     stream yields at the next chunk boundary once more than pace_ms passed
-    since its last own yield (a drain is no yield). drain_timeout_sec bounds
-    each drain. report, if given, is filled in place, also on an abort (#42 E5).
+    since its last credited handoff. By default only its own yields reset
+    that clock. drain_timeout_sec bounds each drain. Maps may count wait_for's
+    guaranteed task handoff toward time
+    pacing with drain_handoff; a direct drain never resets that work deadline.
+    aggregate_bytes caps aggregation at 1–2 KiB; large individual chunks retain
+    their direct-send path. fast_empty_drain permits a single explicit yield
+    only for the exact native StreamWriter (also inside our exact HTTP wrapper)
+    with no bytes left after write.
+    report is filled also on an abort (#42 E5).
     """
     # Validate the project/line before committing a success response. Iterators
     # emit their metadata first, before reading any large coordinate population.
+    aggregate_bytes = max(1024, min(2048, int(aggregate_bytes)))
+    stream_type = getattr(asyncio, "StreamWriter", None) if fast_empty_drain else None
+    stream_writer = writer.writer if fast_empty_drain and type(writer) is _HttpAnswer else writer
     if first is None:
         first = next(chunks)
     disposition = ("Content-Disposition: attachment; filename=%s\r\n" % filename
@@ -577,20 +504,45 @@ async def _send_tracking_json_stream(writer, chunks, method="GET",
               "Cache-Control: no-store\r\n%s\r\n" % (
                   content_type, CONTENT_SECURITY_POLICY, disposition))
     writer.write(header.encode("ascii"))
-    # Body bytes, own yields, largest slice in ms; microseconds in next(), drain(), yields.
-    tally, spent = [0, 0, 0], [0, 0, 0]
+    # Bytes, own yields, maximum slice, empty/total drains; next/drain/yield us.
+    tally, spent = [0, 0, 0, 0, 0], [0, 0, 0]
     last = sampled = time.ticks_ms()
     ram_free = gc.mem_free() if report is not None else None
 
     async def send(data):
+        nonlocal last, sampled, ram_free
+        handed_off = (drain_handoff and pace_ms is not None and
+                      drain_timeout_sec is not None)
         writer.write(data)
         tally[0] += len(data)
+        if handed_off:
+            tally[2] = max(tally[2], time.ticks_diff(time.ticks_ms(), last))
         started = _ticks_us()
+        tally[4] += 1
         if drain_timeout_sec is None:
             await writer.drain()
+        elif (stream_type is not None and type(stream_writer) is stream_type and
+              type(getattr(stream_writer, "out_buf", None)) is bytes and
+              not stream_writer.out_buf):
+            # Native StreamWriter.write already accepted every byte. Its empty
+            # drain performs no I/O, so one explicit handoff needs no timeout
+            # task. Writes still pass through _HttpAnswer; unknown wrappers,
+            # stream subclasses and pending bytes keep the deadline below.
+            tally[3] += 1
+            await asyncio.sleep_ms(0)
+        elif handed_off:
+            # Explicitly schedule the fresh coroutine. MicroPython wait_for
+            # already promotes it to a task; passing that task adds none.
+            await asyncio.wait_for(asyncio.create_task(writer.drain()), drain_timeout_sec)
         else:
             await asyncio.wait_for(writer.drain(), drain_timeout_sec)
         spent[1] += _elapsed_us(started)
+        if handed_off:
+            # Either the empty-buffer yield or the scheduled drain suspended
+            # this task, including when the socket was immediately writable.
+            last = time.ticks_ms()
+            if report is not None and time.ticks_diff(last, sampled) >= EXPORT_HEAP_SAMPLE_MS:
+                ram_free, sampled = min(ram_free, gc.mem_free()), last
 
     try:
         if method == "HEAD":
@@ -606,10 +558,10 @@ async def _send_tracking_json_stream(writer, chunks, method="GET",
                 break
             spent[0] += _elapsed_us(started)
             encoded = chunk.encode("utf-8")
-            if len(pending) + len(encoded) > 1024 and pending:
+            if len(pending) + len(encoded) > aggregate_bytes and pending:
                 await send(pending)
                 pending = bytearray()
-            if len(encoded) >= 1024:
+            if len(encoded) >= aggregate_bytes:
                 await send(encoded)
             else:
                 pending.extend(encoded)
@@ -635,7 +587,7 @@ async def _send_tracking_json_stream(writer, chunks, method="GET",
             report.update(bytes=tally[0], yields=tally[1], ram_free_min=ram_free,
                           slice_max_ms=max(tally[2], time.ticks_diff(time.ticks_ms(), last)),
                           produce_ms=spent[0] // 1000, drain_ms=spent[1] // 1000,
-                          yield_ms=spent[2] // 1000)
+                          yield_ms=spent[2] // 1000, drains=tally[4], fast_drains=tally[3])
 
 
 async def _send_geojson_export(writer, chunks, method, first, store=None, label="geojson",
@@ -693,7 +645,7 @@ async def _send_tracking_archive(writer, archive_id, method="GET"):
     metadata = next((item for item in tracker.archives
                      if item.get("id") == archive_id), None)
     if not metadata:
-        raise ValueError("Archive not found.")
+        raise ArchiveNotFound("Archive not found.")
     path = tracker.archive_dir + "/" + archive_id + ".ndjson"
     # The file is sent byte for byte, so its name carries the schema it was
     # archived with (older firmware wrote schema 4); only an int is trusted.
@@ -702,7 +654,13 @@ async def _send_tracking_archive(writer, archive_id, method="GET"):
         schema = SCHEMA_VERSION
     source = None
     try:
-        source = open(path, "rb")
+        try:
+            source = open(path, "rb")
+        except OSError as error:
+            # An index entry whose file is gone (a cut during delete_archive).
+            if error.args and error.args[0] == _ENOENT:
+                raise ArchiveNotFound("Archive file is missing.")
+            raise
         header = ("HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n"
                   "Connection: close\r\nX-Content-Type-Options: nosniff\r\n"
                   "Cache-Control: no-store\r\nContent-Disposition: attachment; "
@@ -761,6 +719,21 @@ _DEVICE_BUSY_ANSWER = _prebuilt_api_error("503 Service Unavailable", "device_bus
                                           "Not enough memory on the device; try again.")
 
 
+def _prebuilt_saved_answer():
+    collector = _AnswerCollector()
+    _send_json(collector, {"request_id": None, "saved": True, "degraded": True,
+                           "feature": None})
+    return b"".join(collector.parts)
+
+
+# The last resort of a stored waiting capture when nothing else can be built (#128 D35):
+# a complete 200 answer, written as it is, without formatting or concatenation.
+_SAVED_DEGRADED_ANSWER = _prebuilt_saved_answer()
+# The outcome of a waiting capture that failed after its storage call returned;
+# shared and never changed, so the recovery allocates nothing.
+_STORED_OUTCOME = {"duplicate": False, "tagged": False}
+
+
 def _answer_started(writer):
     """True once a dispatcher writer has begun the answer; a plain writer never says so."""
     return getattr(writer, "started", False)
@@ -772,15 +745,19 @@ def _headers(header_lines):
         if b":" not in line:
             continue
         key, value = line.split(b":", 1)
-        result[key.decode("ascii", "ignore").lower()] = value.strip().decode(
-            "utf-8", "ignore")
+        # One strict decode per name and value (#143); rc16's "ascii" decode of
+        # the name was the same UTF-8 decode on the device.
+        try:
+            name = key.decode()
+            text = value.strip().decode()
+        except UnicodeError:
+            raise RequestEncodingError("header_encoding_invalid")
+        result[name.lower()] = text
     return result
 
 
 def _admin_session(headers, require_csrf=False, body=b""):
     csrf = headers.get("x-csrf-token")
-    if require_csrf and not csrf and body:
-        csrf = parse_post_data(body).get("csrf_token")
     return authenticate(headers.get("cookie", ""),
                         csrf, require_csrf)
 
@@ -854,7 +831,7 @@ def _send_auth_refusal(writer, is_ap_request, headers, method="GET"):
     _send_api_error(writer, status, code, message)
 
 
-CAPTIVE_PORTAL_PATH = "/#device/configuration"
+CAPTIVE_PORTAL_PATH = "/#device/connections/edit"
 
 
 def captive_portal_url():
@@ -862,63 +839,23 @@ def captive_portal_url():
     return "http://%s%s" % (CONFIG["ap_ip"], CAPTIVE_PORTAL_PATH)
 
 
-LOGIN_HTML = """<!DOCTYPE html><html lang="en"><head><meta name="viewport"
-content="width=device-width,initial-scale=1"><meta charset="utf-8">
-<title>RTK sign-in</title><link rel="stylesheet" href="/base.css?v=ASSET_VERSION">
-<link rel="stylesheet" href="/pages.css?v=ASSET_VERSION">
-<script defer src="/i18n.js?v=ASSET_VERSION"></script><script defer src="/pages.js?v=ASSET_VERSION"></script></head>
-<body class="page-login" data-page="login"><header class="product-header login-brand"><div class="product-identity"><b class="product-name">ESP-RTK</b><span data-i18n="ui.secure_field_receiver">Secure field receiver</span></div></header><main class="page-content login-card panel"><h1 data-i18n="ui.device_access">Device access</h1>
-<p data-i18n="ui.enter_code">Enter the device code from the label.</p><form id="login-form" method="post" action="/api/session">
-<input type="hidden" id="login-next" name="next" value="{next_path}">
-<div class="login-row"><input id="login-device-code" type="password" class="login-code"
-name="device_code" required autocomplete="current-password"
-><button type="button" data-secret-toggle
-aria-controls="login-device-code" aria-pressed="false"
- data-i18n="ui.show">Show</button></div><button class="login-submit primary" type="submit" data-i18n="action.login">Sign in</button></form>
-<p class="muted" id="login-status" role="status" aria-live="polite"></p></main>
-</body></html>"""
-
-
-def _safe_return_path(value, fallback="/setup"):
+def _safe_return_path(value, fallback="/"):
     """Accept only known local UI destinations after administrator login."""
     value = str(value or "")
     if (len(value) > 256 or not value.startswith("/") or value.startswith("//")
             or any(char in value for char in ("\r", "\n", "\\"))):
         return fallback
     path = value.split("?", 1)[0].split("#", 1)[0]
-    return value if path in ("/", "/ui", "/ui-v2", "/setup", "/diagnostics", "/label") else fallback
+    return value if path == "/" else fallback
 
 
-def render_login(next_path="/setup"):
-    return version_html(LOGIN_HTML.replace("{next_path}", html_escape(
-        _safe_return_path(next_path))))
+def wifi_view():
+    manager = _instances.get("network")
+    return (manager.wifi_view() if manager else
+            {"profile": None, "role": None, "unseen": None, "scan_age_sec": None})
 
 
-LABEL_HTML = """<!DOCTYPE html><html lang="en"><head><meta name="viewport"
-content="width=device-width,initial-scale=1"><meta charset="utf-8">
-<title>{display_name} QR-Codes</title><link rel="stylesheet" href="/base.css?v=ASSET_VERSION">
-<link rel="stylesheet" href="/pages.css?v=ASSET_VERSION">
-<script defer src="/i18n.js?v=ASSET_VERSION"></script><script defer src="/qr.js?v=ASSET_VERSION"></script>
-<script defer src="/pages.js?v=ASSET_VERSION"></script></head><body class="page-label" data-page="label">
-<header class="product-header"><div class="product-identity"><b class="product-name">{display_name}</b><span data-i18n="ui.device_label">Device label</span></div><div class="product-actions"><button class="primary page-logout" type="button" data-i18n="ui.logout">Sign out</button></div></header>
-<nav class="product-nav app-navigation"><a data-i18n="app.status" href="/#status">Status</a><a data-i18n="app.projects" href="/#projects">Projects</a><a class="portal-parent" data-i18n="app.device" href="/#device">Device</a><a data-i18n="ui.configuration" href="/setup{token_query}">Configuration</a><a data-i18n="nav.diagnostics" href="/diagnostics">Diagnostics</a><a data-i18n="nav.label" aria-current="page" href="/label">Label</a></nav>
-<div class="device-status-bar" role="status" aria-live="polite" data-i18n="ui.loading_device_status">Loading device status …</div>
-<main class="page-content"><h1 data-i18n="ui.device_label_access">Device label and access</h1>
-<p data-i18n="ui.qr_local">The QR codes are generated entirely on this device.</p><div class="codes">
-<section class="card"><h2 data-i18n="ui.device_label">Device label</h2><div class="qr" id="wifi-qr"
-data-value="{wifi_qr}"></div><p><span data-i18n="ui.setup_network">Connects to</span> <b>{ap_ssid}</b>.
-<span data-i18n="ui.setup_after">The captive portal then opens setup.</span>
-<span data-i18n="ui.boot_wifi_hint">If the Wi-Fi network is not visible, hold BOOT for three seconds.</span></p><p class="qr-payload">{wifi_qr}</p></section>
-<section class="card"><h2 data-i18n="ui.direct_portal">Direct web portal</h2><div class="qr" id="portal-qr"
-data-value="{portal_qr}"></div><p data-i18n="ui.direct_portal_detail">For devices already on the same Wi-Fi network. The access code remains in the URL fragment and is then removed.</p>
-<p class="qr-payload">{portal_qr}</p></section>
-<section class="card"><h2>Bluetooth LE</h2><p data-i18n="ui.bluetooth_pairing_pin">Bluetooth pairing PIN</p>
-<p class="pairing-pin">{ble_pin}</p>
-<p data-i18n="ui.bluetooth_pairing_detail">Enter this PIN when Android requests Bluetooth pairing.</p></section></div></main>
-</body></html>"""
-
-
-def access_info():
+def access_info(private=False):
     ident = app.identity or {}
     canonical = int(CONFIG.get("nmea_tcp_port", 0))
     snapshot = {
@@ -948,6 +885,8 @@ def access_info():
             "mitm_protection": "passkey",
         },
     }
+    if private:
+        snapshot["portal"] = portal_summary()
     return snapshot
 
 
@@ -973,22 +912,6 @@ def portal_qr_payload(identity_data=None):
     hostname = ident.get("hostname") or "rtk"
     return "http://%s.local/#code=%s" % (
         hostname, url_encode(ident.get("device_code") or ""))
-
-
-def render_label(token=None):
-    ident = app.identity or {}
-    values = {
-        "display_name": ident.get("display_name", "RTK device"),
-        "ap_ssid": CONFIG.get("ap_ssid") or ident.get("ap_ssid", ""),
-        "wifi_qr": wifi_qr_payload(ident),
-        "portal_qr": portal_qr_payload(ident),
-        "ble_pin": ident.get("ble_pin", ""),
-        "token_query": "",
-    }
-    html = LABEL_HTML
-    for key, value in values.items():
-        html = html.replace("{%s}" % key, html_escape(value))
-    return version_html(html)
 
 
 def masked_wifi_networks(networks=None):
@@ -1022,29 +945,17 @@ def merge_masked_wifi_networks(networks, current=None):
     return result
 
 
-def wifi_scan_results():
-    """Visible Wi-Fi networks without BSSID, deduplicated after SSID."""
-    result = {}
-    try:
-        wlan = network.WLAN(network.STA_IF)
-        if not wlan.active():
-            wlan.active(True)
-        for entry in wlan.scan():
-            try:
-                ssid = entry[0].decode("utf-8", "replace")
-                rssi = int(entry[3])
-                authmode = int(entry[4])
-            except (IndexError, TypeError, ValueError):
-                continue
-            if not ssid:
-                continue
-            previous = result.get(ssid)
-            if previous is None or rssi > previous["rssi"]:
-                result[ssid] = {"ssid": ssid, "rssi": rssi,
-                                "secured": authmode != 0}
-    except Exception as error:
-        return None, str(error)
-    return sorted(result.values(), key=lambda item: item["rssi"], reverse=True), None
+def _without_ap_password(text):
+    """text with the current AP password masked (#3).
+
+    Firmware before #3 logged a generated password in clear text, and the RTC
+    flight recorder and errors.log keep such lines across updates. The device
+    knows only its current password, so only that one is masked.
+    """
+    secret = CONFIG.get("ap_pass")
+    if isinstance(text, str) and isinstance(secret, str) and len(secret) >= 3:
+        return text.replace(secret, "[REDACTED]")
+    return text
 
 
 def diagnostics_snapshot():
@@ -1052,6 +963,10 @@ def diagnostics_snapshot():
     ntrip = _instances.get("ntrip")
     ble = _instances.get("ble")
     rtcm_report = ntrip.rtcm.summary() if ntrip else None
+    if rtcm_report is not None and hasattr(ntrip, "sourcetable_view"):
+        source = ntrip.sourcetable_view()
+        if source is not None:
+            rtcm_report["sourcetable"] = source
     now_ms = time.ticks_ms()
     fix, quality = current_fix_view(now_ms)
     snapshot = {
@@ -1065,10 +980,19 @@ def diagnostics_snapshot():
                     "ssid": app.stats.get("wifi_ssid_active"),
                     "sta_ip": app.stats.get("sta_ip"),
                     "ap_ip": app.stats.get("ap_ip"),
+                    "ntrip_config": app.stats.get("ntrip_config"),
+                    "ntrip_config_loads": app.stats.get("ntrip_config_loads", 0),
+                    "msm_age_sec": ntrip_msm_age_sec(),
+                    "ntrip_trial": ntrip_trial_view(),
+                    "ntrip_error_age_sec": ntrip_error_age_sec(),
+                    "ntrip_attempt": (None if app.stats.get("ntrip_state") == "streaming"
+                                      else app.stats.get("ntrip_attempt")),
+                    "last_ntrip_error_code": app.stats.get("last_ntrip_error_code"),
                     "configured": {"primary_ssid": CONFIG.get("wifi_ssid"),
                                    "fallbacks": masked_wifi_networks()}},
         "field_diagnostics": field_recorder.status(),
         "config_apply": config_result_for_clients(),
+        "wifi": wifi_view(), "portal": portal_summary(),
         "fix": fix,
         "current_quality": quality,
         "link": link_health(now_ms, rtcm_report),
@@ -1085,9 +1009,11 @@ def diagnostics_snapshot():
                  "previous": previous_flight_recorder(),
                  "flash": read_error_log()},
     }
+    # Reading the flash log may flush pending summaries; count that same retained view.
+    snapshot["log_counts"] = error_log_counts()
     secrets = [CONFIG.get(key) for key in
                ("wifi_pass", "ntrip_pass", "ntrip_user",
-                "ntrip_fallback_pass", "ntrip_fallback_user")]
+                "ntrip_fallback_pass", "ntrip_fallback_user", "ap_pass")]
     secrets += [(app.identity or {}).get(key) for key in ("device_code", "stream_token")]
     secrets = [value for value in secrets if isinstance(value, str) and len(value) >= 3]
 
@@ -1119,9 +1045,13 @@ def config_backup():
     field_setup mirrors /api/field-setup, stakeout the values of
     /api/stakeout/settings. Identity and uptime values remain outside; survey
     data is backed up by /api/tracking/export?format=backup.
+    The file carries the Wi-Fi, NTRIP and access credentials in plain text;
+    contains_plaintext_credentials says so (#3). A restore ignores that key
+    and the credentials section, so older backups restore unchanged.
     """
     keys = tuple(SETTABLE_KEYS) + ("wifi_networks",)
     return {"schema_version": CONFIG_BACKUP_SCHEMA, "kind": "esp-rtk-config-backup",
+            "contains_plaintext_credentials": True,
             "config": dict((key, CONFIG.get(key)) for key in keys),
             "credentials": {"ap_pass": CONFIG.get("ap_pass"),
                             "device_code": (app.identity or {}).get("device_code")},
@@ -1146,6 +1076,12 @@ def config_result_for_clients():
         result["boot_id"] = result["apply_id"] = None
     result.setdefault("boot_id", None)
     result.setdefault("apply_id", None)
+    # A failed verdict is recorded before restoration/cleanup finishes. Query the
+    # existing transaction authority, never infer completion from that verdict.
+    try:
+        result["open_change"] = _open_change_pending()
+    except Exception:
+        result["open_change"] = None
     return result
 
 
@@ -1269,7 +1205,9 @@ def board_metrics(fresh=False):
                 "fs_free_bytes": None, "idf_heap_free_bytes": None,
                 "idf_heap_largest_block_bytes": None,
                 "idf_heap_minimum_free_bytes": None}
+        step = time.ticks_ms()
         stat = _still(os.statvfs, "/")
+        note_storage_step("board_statvfs", step)
         if stat:
             slow["fs_total_bytes"] = stat[0] * stat[2]
             slow["fs_free_bytes"] = stat[0] * stat[3]
@@ -1282,7 +1220,7 @@ def board_metrics(fresh=False):
             import esp32
             regions = _still(esp32.idf_heap_info, esp32.HEAP_DATA)
             if regions:
-                slow["idf_heap_free_bytes"] = sum(r[0] for r in regions)
+                slow["idf_heap_free_bytes"] = sum(r[1] for r in regions)
                 slow["idf_heap_largest_block_bytes"] = max(r[2] for r in regions)
                 slow["idf_heap_minimum_free_bytes"] = sum(r[3] for r in regions)
         except Exception:
@@ -1425,24 +1363,192 @@ async def _handle_tracking_import(reader, writer, initial, length, is_ap_request
             except OSError: pass
 
 
+# Refusals of the raw store export: status line and message per refusal code.
+_RAW_REFUSALS = {
+    "survey_ready": ("409 Conflict", "The survey is loaded; use the survey backup instead."),
+    "restore_install_pending": ("409 Conflict", "A survey restore is published but not "
+                                "installed. Restart the device to complete it."),
+    "survey_loading": ("503 Service Unavailable",
+                       "Survey storage is loading or unavailable. Please wait."),
+    "storage_busy": ("409 Conflict", "Storage maintenance in progress. Please wait."),
+    "survey_writer_open": ("409 Conflict", "A survey file is still open for writing after "
+                           "the failed load; the raw export is not possible. Restart the "
+                           "device."),
+}
+
+
+async def _handle_tracking_raw(writer, method, query, is_ap_request, headers):
+    """GET /api/tracking/raw[?archives=1]: the raw survey store as ustar (#138 D8, R-70, R-72).
+
+    Every answer of this route, refusals and the 500 included, is written and
+    drained here, the drain bounded by RAW_EXPORT_DRAIN_SEC, and no failure
+    reaches a persistent log. The handler then always raises the dispatcher's
+    connection-ended signal (asyncio.TimeoutError): the dispatcher closes the
+    connection without its own, unbounded drain and logs it at DEBUG only."""
+    try:
+        await _raw_export_answer(writer, method, query, is_ap_request, headers)
+    except Exception:
+        raise asyncio.TimeoutError()       # ended: no further drain
+    try:
+        await asyncio.wait_for(writer.drain(), RAW_EXPORT_DRAIN_SEC)
+    except Exception:
+        pass
+    raise asyncio.TimeoutError()           # answered and drained
+
+
+async def _raw_export_answer(writer, method, query, is_ap_request, headers):
+    """Write the raw route's answer (see _handle_tracking_raw); drains only while streaming.
+
+    Admitted only while tracker.raw_export_refusal() is None (a final failed
+    start-up without a writer); asked before the listing and before every
+    chunk, so a start-up retry ends the download before its next read. A
+    second export is 409 export_busy; a listing failure 500 raw_export_failed.
+    Any failure after the header raises: the connection then ends without
+    the END member. The one log line is INFO (console and RTC memory only)."""
+    global _raw_export_active
+    if not _admin_allowed(is_ap_request, headers, method, query):
+        _send_auth_refusal(writer, is_ap_request, headers, method)
+        return
+    safe = bool(app.stats.get("safe_mode"))
+    refusal = tracker.raw_export_refusal(safe)
+    if refusal is not None:
+        status, message = _RAW_REFUSALS[refusal]
+        _send_api_error(writer, status, refusal, message)
+        return
+    if _raw_export_active:
+        _send_api_error(writer, "409 Conflict", "export_busy",
+                        "A raw survey export is already running.")
+        return
+    _raw_export_active = True
+    attempt, started, sent, outcome = tracker.final_load_failure, time.ticks_ms(), 0, "complete"
+    chunks = None
+    try:
+        startup = app.stats.get("tracking_startup") or {}
+        try:
+            chunks = tracker.iter_raw_store_tar(parse_query(query).get("archives") == "1", {
+                "boot_id": BOOT_ID,
+                "tracking_startup": {key: startup.get(key)
+                                     for key in ("state", "code", "cause", "message")}})
+        except RequestEncodingError as error:
+            # #143 (R-82): answered and counted like every encoding rejection; its
+            # INFO line reaches no persistent log; a failing diagnosis keeps the drain.
+            outcome = "rejected " + error.args[0]
+            _send_failure(writer, error)
+            try: _diagnose_failure(error)
+            except Exception: pass
+            return
+        except Exception as error:     # the listing: answered, never logged to flash
+            outcome = "failed " + type(error).__name__
+            _send_api_error(writer, "500 Internal Server Error", "raw_export_failed",
+                            "The survey files could not be listed.")
+            return
+        writer.write(("HTTP/1.0 200 OK\r\nContent-Type: application/x-tar\r\n"
+                      "Connection: close\r\nCache-Control: no-store\r\n"
+                      "X-Content-Type-Options: nosniff\r\n"
+                      "X-Content-Notice: %s\r\nContent-Disposition: attachment; "
+                      "filename=survey-raw-export.tar\r\n\r\n" % RAW_NOTICE).encode())
+        while True:
+            refusal = tracker.raw_export_refusal(safe, attempt)
+            if refusal is not None:
+                outcome = "stopped " + refusal
+                raise asyncio.TimeoutError()
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                break
+            writer.write(chunk)
+            sent += len(chunk)
+            await asyncio.wait_for(writer.drain(), RAW_EXPORT_DRAIN_SEC)
+            await asyncio.sleep_ms(1)
+    except Exception as error:
+        if outcome == "complete":
+            outcome = "interrupted " + type(error).__name__
+        raise
+    except BaseException:                 # cancellation
+        outcome = "cancelled"
+        raise
+    finally:
+        if chunks is not None:
+            chunks.close()                 # closes the file it was reading
+        _raw_export_active = False
+        try:
+            log("INFO", "EXPORT", "raw store %s bytes=%d ms=%d" % (
+                outcome, sent, time.ticks_diff(time.ticks_ms(), started)))
+        except Exception:
+            pass
+
+
+# The tracking POST body has not been parsed yet (see _dispatch_tracking_request).
+_UNPARSED = object()
+
+
 async def _handle_tracking_request(writer, path, method, query, body,
                                    is_ap_request, headers):
+    if path == "/api/tracking/raw":
+        # Its own domain (#138 D8): no reader guard, no capture attempt.
+        return await _handle_tracking_raw(writer, method, query, is_ap_request, headers)
+    route_ms = time.ticks_ms()
     if not _admin_allowed(is_ap_request, headers, method, query, body):
         _send_auth_refusal(writer, is_ap_request, headers, method)
         return
     changing = method == "POST" and path == "/api/tracking"
+    attempt, supplied = None, _UNPARSED
+    if changing:
+        # Parsed once, here; the dispatch takes this object or raises this error
+        # (#128 D48). A point capture opens its attempt before any other refusal.
+        try: supplied = ujson.loads(body.decode("utf-8"))
+        except ValueError as error: supplied = error
+        if field_recorder.enabled:
+            attempt = capture.open_capture_attempt(supplied, (
+                getattr(writer, "accepted_ms", None), getattr(writer, "handler_ms", None),
+                route_ms))
+    try:
+        await _handle_tracking_attempt(writer, path, method, query, body, is_ap_request,
+                                       headers, changing, supplied, attempt)
+    except BaseException as error:
+        if attempt is not None and attempt.error is None:
+            attempt.error = error
+        raise
+    finally:
+        # Exactly one capture_attempt, before handle_http_client drains (D39).
+        if attempt is not None:
+            _emit_capture_attempt(attempt)
+
+
+def _emit_capture_attempt(attempt):
+    """Queue the attempt's one capture_attempt record (#128 D22); never raises (D49).
+
+    emitted is set first, so a producer that queued and then raised is not
+    called again. A failure is counted in capture_event_errors, best-effort."""
+    if attempt.emitted:
+        return
+    attempt.emitted = True
+    try:
+        if field_recorder.enabled:
+            field_recorder.event("capture_attempt", capture.capture_event_data(
+                attempt, measurement_session.receiver(), tracker, time.ticks_ms()))
+    except Exception:
+        try:
+            app.stats["capture_event_errors"] = app.stats.get("capture_event_errors", 0) + 1
+        except Exception:
+            pass
+
+
+async def _handle_tracking_attempt(writer, path, method, query, body, is_ap_request,
+                                   headers, changing, supplied, attempt):
     # Every method on these paths reads the survey, POST export included.
     reading = path in ("/api/tracking/map", "/api/tracking/line", "/api/tracking/export")
     if (changing or reading) and tracker.maintenance_active():
+        if attempt is not None:
+            attempt.refuse("unavailable")
         _send_api_error(writer, "409 Conflict" if changing else "503 Service Unavailable",
                         "storage_busy", "Storage maintenance in progress. Please wait.")
         return
     maintenance = False
     if changing:
-        try: action = ujson.loads(body.decode("utf-8")).get("action")
-        except (ValueError, AttributeError): action = None
+        action = supplied.get("action") if isinstance(supplied, dict) else None
         maintenance = action in ("archive_project", "reactivate_archive", "verify_archive",
-                                 "compact", "restore")
+                                 "delete_archive", "compact", "restore")
         if maintenance and stakeout.store.busy:
             # A stakeout change (an undo among them) excludes maintenance (E26).
             _send_api_error(writer, "409 Conflict", "storage_busy",
@@ -1454,10 +1560,18 @@ async def _handle_tracking_request(writer, path, method, query, body,
             return
     # The checks above leave nothing for the guards to refuse; no await in between.
     if maintenance and tracker.is_loaded():
-        async with tracker.maintenance("tracking_storage", {
-                "operation": action, "state": "running", "error": None}) as job:
-            await _dispatch_tracking_request(writer, path, method, query, body,
-                                             is_ap_request, headers, maintenance=job)
+        job = tracker.maintenance("tracking_storage", {
+            "operation": action, "state": "running", "error": None})
+        try:
+            async with job:
+                await _dispatch_tracking_request(writer, path, method, query, body,
+                                                 is_ap_request, headers, maintenance=job,
+                                                 parsed=supplied)
+        finally:
+            # rc21 (C2): an action that reports no state of its own is over, also when
+            # the guard's entry was cancelled after it had published "running".
+            if job.published and action in ("compact", "verify_archive", "delete_archive"):
+                job.update(state="idle")
     elif reading:
         async with tracker.reader():
             await _dispatch_tracking_request(writer, path, method, query, body,
@@ -1466,7 +1580,8 @@ async def _handle_tracking_request(writer, path, method, query, body,
         # Includes maintenance while the survey is not loaded: the dispatch
         # answers benchmark_active or survey_loading before any action runs.
         await _dispatch_tracking_request(writer, path, method, query, body,
-                                         is_ap_request, headers)
+                                         is_ap_request, headers, attempt=attempt,
+                                         parsed=supplied)
 
 
 # Tracking actions that change the active project or replace the survey: each
@@ -1512,12 +1627,128 @@ def _request_id(supplied):
     return value
 
 
+def _wait_sec(supplied, action):
+    """The wait_sec of one tracking POST (#128 D1), checked right after the request_id.
+
+    0 when absent; 1 to 120 makes add_asset or add_vertex a waiting capture."""
+    return capture.wait_sec_value(supplied, action)
+
+
+async def _capture_action(action, supplied, request_id, wait_sec, attempt=None, stored=None):
+    """One measured point capture: add_asset, add_vertex or a survey start_line (#128).
+
+    Returns (result, outcome): outcome is None for a plain run, which keeps
+    today's order and answers; a waiting capture gets {"duplicate", "tagged"}.
+    Order (D29): same request id in flight (409), duplicate guard, session
+    reservation, target precheck, then
+    the run. The session is held until the storage call returned or raised
+    (D11, D39). Past the commit boundary no await follows (D13), and a waiting
+    capture's storage call that raised after storage entry is uncertain (D35).
+    stored, a one-element list, turns true the moment the storage call returned,
+    so the caller answers saved even if a later step here fails."""
+    if wait_sec:
+        # Its own id still in flight is busy before it can look like a duplicate (D12).
+        if measurement_session.holds_request(request_id):
+            raise MeasurementBusy(exclusive=True)
+        feature = capture.duplicate_feature(tracker, action, request_id)
+        if feature is not None:
+            if attempt is not None:
+                attempt.refuse("duplicate")
+            return {"already_saved": True, "feature": feature}, {"duplicate": True,
+                                                                   "tagged": True}
+    token = measurement_session.begin(wait_sec, request_id)
+    saved = False
+    try:
+        guard = None
+        if wait_sec:
+            guard = capture.admission_guard(tracker, action,
+                                            supplied.get("object_type", "other"))
+        started = time.ticks_ms()
+        run = (capture.admit(attempt, started) if attempt is not None
+               else capture.CaptureRun(action, wait_sec, None, started))
+        run.token = token
+        try:
+            # A plain run calls collect() exactly as before #128; begin() handed it the token.
+            fix = (await measurement_session.collect(supplied.get("samples", 1), wait_sec,
+                                                     guard, token) if wait_sec else
+                   await measurement_session.collect(supplied.get("samples", 1)))
+        finally:
+            # Request-local facts, frozen in the turn collect() ended (D44).
+            now = time.ticks_ms()
+            run.measured(now, measurement_session.progress, token.generation,
+                         measurement_session.started_generation(),
+                         measurement_session.waited_ms(token, now))
+        if action == "add_vertex":
+            # The generation of exactly this collect (no await in between): a
+            # cancel or a new measurement during the summary rebuild voids the fix.
+            generation = measurement_session.generation()
+            await tracker.prepare_append_async()
+            measurement_session.check_generation(generation)
+        elif wait_sec:
+            measurement_session.check_generation(measurement_session.generation())
+        if guard is not None:
+            guard()
+        # The commit boundary: no await until the answer body is built.
+        run.storing(tracker.event_sequence, time.ticks_ms())
+        try:
+            if action == "add_vertex":
+                result = tracker.add_vertex(fix)
+            elif action == "add_asset":
+                result = tracker.add_asset(supplied.get("object_type", "other"),
+                    supplied.get("name", ""), supplied.get("note", ""), fix,
+                    supplied.get("link_to_active_line", True))
+            else:
+                line = tracker.start_line(supplied.get("name"),
+                    supplied.get("auto_distance_m", 1), supplied.get("properties"), fix,
+                    supplied.get("recording_mode", "survey"))
+                result = line
+        except Exception:
+            run.raised(tracker.event_sequence, time.ticks_ms())
+            if wait_sec and run.entered():
+                # Anything from nothing written to a flushed point: never "refused".
+                raise capture.CaptureUncertain()
+            raise
+        if stored is not None:
+            stored[0] = True
+        run.stored(time.ticks_ms())
+        saved = True
+        if not wait_sec:
+            # Today's post-return steps; a ValueError here is still a 400 (D36).
+            if action == "start_line":
+                if request_id: tracker.tag_request(request_id, "vertex", line["id"])
+                # start_line() returns the canonical in-memory object. During the
+                # durable append its point arrays are replaced with FlashSequence
+                # views, which must never be handed to ujson. Return a detached,
+                # deliberately small transport representation instead.
+                result = {"id": line["id"], "name": line["name"],
+                          "state": line["state"],
+                          "recording_mode": line.get("recording_mode", "survey")}
+            elif action == "add_vertex":
+                if request_id: tracker.tag_request(request_id, "vertex")
+            elif request_id:
+                tracker.tag_request(request_id, "asset", result["id"])
+            return result, None
+        # Saved, whatever follows (D35 c): tagging is best-effort.
+        try:
+            tagged = bool(tracker.tag_request(
+                request_id, "asset" if action == "add_asset" else "vertex",
+                result["id"] if action == "add_asset" else None))
+        except Exception:
+            tagged = False
+        return result, {"duplicate": False, "tagged": tagged}
+    finally:
+        measurement_session.release(token, saved)
+
+
 async def _dispatch_tracking_request(writer, path, method, query, body,
-                                   is_ap_request, headers, maintenance=None):
+                                   is_ap_request, headers, maintenance=None, attempt=None,
+                                   parsed=_UNPARSED):
     """Handle the tracking API as one domain boundary.
 
     maintenance is the entered guard of the caller's storage maintenance, if
-    any; a restore nests below it."""
+    any; a restore nests below it. attempt is the capture attempt of a point
+    capture (#128), only for its field-log event. parsed is the POST body the
+    caller already parsed, or the ValueError of that parse."""
     if not _admin_allowed(is_ap_request, headers, method, query, body):
         _send_auth_refusal(writer, is_ap_request, headers, method)
         return
@@ -1525,16 +1756,22 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
     if (path == "/api/tracking" and method == "POST" and
             (_instances.get("parallel_tracker") or
              app.stats.get("parallel_benchmark_state") in ("armed", "stopping"))):
+        if attempt is not None:
+            attempt.refuse("unavailable")
         _send_api_error(writer, "409 Conflict", "benchmark_active",
                         "Stop the parallel benchmark before changing production projects.")
         return
     if path == "/api/tracking" and method == "POST" and tracker.is_install_pending():
         # Like the import: only a restart installs the published restore (#19a E8).
+        if attempt is not None:
+            attempt.refuse("unavailable")
         _send_api_error(writer, "409 Conflict", "restore_install_pending",
                         "A survey restore is published but not installed. "
                         "Restart the device to complete it.")
         return
     if not tracker.is_loaded():
+        if attempt is not None:
+            attempt.refuse("unavailable")
         _send_api_error(writer, "503 Service Unavailable", "survey_loading",
                         "Survey storage is loading or unavailable. Please wait.")
         return
@@ -1548,8 +1785,19 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
                               if "since_revision" in params else None)
         except (ValueError, TypeError):
             since_revision = None
-        await _send_tracking_json_stream(writer, tracker.iter_map_data(
-            limit, params.get("project_id"), since_revision), method)
+        try:
+            await _send_tracking_json_stream(writer, tracker.iter_map_data(
+                limit, params.get("project_id"), since_revision), method,
+                drain_timeout_sec=1, pace_ms=100, drain_handoff=True,
+                aggregate_bytes=1536, fast_empty_drain=True)
+        except Exception:
+            # The stream's finally already closed its nested flash reader. Do
+            # not resume this answer: the failure handler skips its drain and
+            # the HTTP client's finally also awaits the actual socket close.
+            close_writer = getattr(writer, "close", None)
+            if close_writer:
+                close_writer()
+            raise
         return
     if path == "/api/tracking/line":
         chunks = tracker.iter_line_detail(params.get("line_id"), params.get("offset", 0),
@@ -1586,7 +1834,9 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
                         "attachment; filename=tracking.%s" % suffix})
         except ValueError as error:
             if _answer_started(writer): raise
-            _send_api_error(writer, "404 Not Found", "project_not_found", str(error))
+            _send_api_error(writer, "404 Not Found", "archive_not_found"
+                            if isinstance(error, ArchiveNotFound) else "project_not_found",
+                            str(error))
         return
     if method in ("GET", "HEAD"):
         if params.get("view") == "name_check":
@@ -1600,8 +1850,10 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
         if params.get("view") == "progress":
             now_ms = time.ticks_ms()
             current_fix, current_quality = current_fix_view(now_ms)
-            _send_json(writer, {"measurement_progress": measurement_session.snapshot(),
+            _send_json(writer, {"measurement_progress": measurement_session.snapshot(full=True),
+                                "undo_candidate_detail": tracker.undo_candidate(detail=True),
                                 "storage_operation": tracker.operation_snapshot(),
+                                "storage_boot_id": tracker.boot_id,
                                 "current_fix": current_fix,
                                 "current_quality": current_quality,
                                 "quality_streak": app.quality_streaks(now_ms),
@@ -1624,32 +1876,44 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
         return
     refresh = False
     reset = False
+    captured = None
     try:
         action_started = time.ticks_ms()
-        supplied = ujson.loads(body.decode("utf-8"))
+        supplied = ujson.loads(body.decode("utf-8")) if parsed is _UNPARSED else parsed
+        if isinstance(supplied, ValueError):
+            raise supplied
         if not isinstance(supplied, dict):
             raise ValueError("The request body must be an object.")
         action = supplied.get("action")
         request_id = _request_id(supplied)
+        if attempt is not None:
+            attempt.request_id = request_id
+        wait_sec = _wait_sec(supplied, action)
+        if wait_sec and request_id is None:
+            raise ValueError("wait_sec requires a request_id.")
+        activate = True
+        if action == "create_project":
+            activate = supplied.get("activate", True)
+            if type(activate) is not bool:
+                raise ValueError("activate must be a boolean.")
         reset = isinstance(action, str) and action in _STAKEOUT_RESET_ACTIONS
+        if action == "create_project" and not activate:
+            reset = False
         if reset:
             _stakeout_reset()
         if action == "cancel_measurement":
             result = measurement_session.cancel()
         elif action == "create_project":
             result = tracker.create_project(supplied.get("name"),
-                                            supplied.get("description", ""))
+                                            supplied.get("description", ""), activate=activate)
         elif action == "select_project":
             tracker.select_project(supplied.get("project_id")); result = {}
-        elif action == "start_line":
-            recording_mode = supplied.get("recording_mode", "survey")
+        elif action == "start_line" and supplied.get("recording_mode", "survey") == "route":
             # A route must become durable immediately. Subsequent GNSS epochs
             # carry their complete accepted/rejected quality evidence.
-            fix = (None if recording_mode == "route" else
-                   await measurement_session.collect(supplied.get("samples", 1)))
             line = tracker.start_line(supplied.get("name"),
-                supplied.get("auto_distance_m", 1), supplied.get("properties"), fix,
-                recording_mode)
+                supplied.get("auto_distance_m", 1), supplied.get("properties"), None,
+                "route")
             if request_id: tracker.tag_request(request_id, "vertex", line["id"])
             # start_line() returns the canonical in-memory object. During the
             # durable append its point arrays are replaced with FlashSequence
@@ -1658,21 +1922,20 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
             result = {"id": line["id"], "name": line["name"],
                       "state": line["state"],
                       "recording_mode": line.get("recording_mode", "survey")}
-        elif action == "add_vertex":
-            fix = await measurement_session.collect(supplied.get("samples", 1))
-            # The generation of exactly this collect (no await in between): a
-            # cancel or a new measurement during the summary rebuild voids the fix.
-            generation = measurement_session.generation()
-            await tracker.prepare_append_async()
-            measurement_session.check_generation(generation)
-            result = tracker.add_vertex(fix)
-            if request_id: tracker.tag_request(request_id, "vertex")
-        elif action == "add_asset":
-            result = tracker.add_asset(supplied.get("object_type", "other"),
-                supplied.get("name", ""), supplied.get("note", ""),
-                await measurement_session.collect(supplied.get("samples", 1)),
-                supplied.get("link_to_active_line", True))
-            if request_id: tracker.tag_request(request_id, "asset", result["id"])
+        elif action in ("start_line", "add_vertex", "add_asset") and not wait_sec:
+            result, captured = await _capture_action(action, supplied, request_id, 0, attempt)
+        elif action in ("add_vertex", "add_asset"):
+            stored = [False]
+            try:
+                result, captured = await _capture_action(action, supplied, request_id,
+                                                         wait_sec, attempt, stored)
+            except Exception:
+                if not stored[0]:
+                    raise
+                # Stored: a failure after the storage call answers the degraded 200
+                # (D35 c). Plain assignments of objects that exist: nothing to allocate.
+                result = None
+                captured = _STORED_OUTCOME
         elif action == "undo":
             # Only a missing expect is the pre-#21c client; an explicit null is checked.
             await _stakeout_undo(supplied.get("expect", UNDO_UNCHECKED))
@@ -1700,7 +1963,12 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
             result = await tracker.verify_archive_async(supplied.get("archive_id"))
         elif action == "reactivate_archive":
             stakeout.store.refuse_blocked()
-            result = await tracker.reactivate_archive_async(supplied.get("archive_id"))
+            if request_id is None:
+                result = await tracker.reactivate_archive_async(supplied.get("archive_id"))
+            else:
+                result = await tracker.reactivate_archive_async(supplied.get("archive_id"), request_id=request_id)
+        elif action == "delete_archive":
+            result, refresh = await _delete_archive(supplied.get("archive_id"))
         elif action == "compact":
             await tracker.compact_async()
             await tracker.prepare_status_async(owner=maintenance)
@@ -1728,15 +1996,18 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
         else:
             raise ValueError("Unknown tracking action.")
     except StakeoutError as error:
+        if attempt is not None: attempt.error = error
         if _answer_started(writer): raise
         _send_stakeout_error(writer, error)
         return
     except FrameAssignmentError as error:
+        if attempt is not None: attempt.error = error
         # Refused by the survey's state (archive exports included), not a bad request.
         if _answer_started(writer): raise
         _send_api_error(writer, "409 Conflict", error.code, str(error))
         return
     except (ValueError, TypeError) as error:
+        if attempt is not None: attempt.error = error
         if _answer_started(writer): raise
         if 'action' in locals() and action == "restore":
             log("ERROR", "TRACK", "Survey restore rejected: %s" % error)
@@ -1747,21 +2018,53 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
             _send_api_error(writer, "507 Insufficient Storage", "storage_reserve", str(error))
         elif isinstance(error, UndoCandidateChanged):
             _send_api_error(writer, "409 Conflict", "undo_candidate_changed", str(error))
+        elif isinstance(error, MeasurementBusy) and error.exclusive:
+            _send_api_error(writer, "409 Conflict", "measurement_active", str(error))
+        elif isinstance(error, CaptureTargetChanged):
+            _send_api_error(writer, "409 Conflict", "capture_target_changed", str(error))
         elif isinstance(error, MeasurementRejected):
+            extra = {"reasons": list(error.reasons)}
+            refusal = getattr(error, "measurement_refusal", None)
+            if refusal is not None and request_id is not None and len(refusal) > 5:
+                # A waiting capture's facts name the window that ran out (D20).
+                extra["measurement_refusal"] = {
+                    "request_id": request_id, "cause": refusal[0], "phase": refusal[5],
+                    "limit_sec": refusal[1], "collected": refusal[2], "total": refusal[3],
+                    "last_rejected_reasons": list(refusal[4])}
+            elif refusal is not None and request_id is not None:
+                extra["measurement_refusal"] = {
+                    "request_id": request_id, "cause": refusal[0], "limit_sec": refusal[1],
+                    "collected": refusal[2], "total": refusal[3],
+                    "last_rejected_reasons": list(refusal[4])}
             _send_api_error(writer, "400 Bad Request", "invalid_tracking_request", str(error),
-                            {"reasons": list(error.reasons)})
+                            extra)
+        elif isinstance(error, ArchiveNotFound):
+            _send_api_error(writer, "404 Not Found", "archive_not_found", str(error))
         else:
             _send_api_error(writer, "400 Bad Request", "invalid_tracking_request", str(error))
         return
     except OSError as error:
+        if attempt is not None: attempt.error = error
         if _answer_started(writer): raise
-        log("ERROR", "TRACK", "Could not persist tracking data: %s" % error)
-        _send_api_error(writer, "507 Insufficient Storage", "tracking_storage_failed",
-                        "Could not store tracking data.")
+        if isinstance(error, ArchiveIndexUnavailable):
+            _send_api_error(writer, "503 Service Unavailable", "tracking_storage_failed",
+                            str(error))
+        else:
+            log("ERROR", "TRACK", "Could not persist tracking data: %s" % error)
+            _send_api_error(writer, "507 Insufficient Storage", "tracking_storage_failed",
+                            "Could not store tracking data.")
         return
     finally:
         if reset:
             _stakeout_reset()
+    if captured is not None:
+        try:
+            _send_capture_answer(writer, result, captured, action, request_id, action_started)
+        except Exception:
+            if _answer_started(writer):
+                raise                         # a raw write failed: no second answer
+            writer.write(_SAVED_DEGRADED_ANSWER)
+        return
     action_ms = max(0, time.ticks_diff(time.ticks_ms(), action_started))
     app.stats["last_tracking_action_ms"] = action_ms
     app.stats["max_tracking_action_ms"] = max(
@@ -1784,6 +2087,54 @@ async def _dispatch_tracking_request(writer, path, method, query, body,
     finally:
         if refresh:
             await _refresh_flash_sample()
+
+
+def _capture_body(result, captured, action, request_id, action_ms):
+    """Today's encoded 200 body of a waiting capture, stored or already saved (#128 D50)."""
+    body = dict(result)
+    body["request_id"] = request_id
+    if not captured["tagged"]:
+        body["request_tagged"] = False
+    body["tracking_live"] = tracker.live_status()
+    body["tracking_performance"] = {
+        "action": action, "action_ms": action_ms,
+        "append_ms": 0 if captured["duplicate"] else getattr(tracker, "last_append_ms", 0)}
+    return ujson.dumps(body)
+
+
+def _send_capture_answer(writer, result, captured, action, request_id, action_started):
+    """Answer a stored (or already saved) waiting capture with a 200, whatever fails (D35 c).
+
+    No await. The statistics are best-effort. A failure before the answer began
+    falls back to the degraded body {"request_id", "saved", "degraded",
+    "feature"} and, if even that cannot be built, to a prebuilt one; once the
+    answer began, a failure can only close the connection. result None: the
+    capture failed after its storage call returned; only the degraded body fits."""
+    try:
+        action_ms = max(0, time.ticks_diff(time.ticks_ms(), action_started))
+        try:
+            app.stats["last_tracking_action_ms"] = action_ms
+            app.stats["max_tracking_action_ms"] = max(
+                app.stats.get("max_tracking_action_ms", 0), action_ms)
+        except Exception:
+            pass
+        if result is not None:
+            _send_json(writer, _capture_body(result, captured, action, request_id, action_ms))
+            return
+    except Exception:
+        if _answer_started(writer):
+            raise
+        gc.collect()
+    try:
+        _send_json(writer, ujson.dumps({"request_id": request_id, "saved": True,
+                                        "degraded": True,
+                                        "feature": capture.feature_of(tracker)}))
+        return
+    except Exception:
+        if _answer_started(writer):
+            raise
+        gc.collect()
+    writer.write(_SAVED_DEGRADED_ANSWER)
 
 
 def _project_live(project_id):
@@ -1830,6 +2181,51 @@ async def _delete_project(project_id):
     return {"stakeout_cleanup": await store.finish_project_delete(project_id)}, moved
 
 
+async def _delete_archive(archive_id):
+    """delete_archive, then the stakeout sets its project leaves behind (#91).
+
+    Returns (answer, refresh); refresh is True once the archive is deleted
+    (the flash is measured again after the answer). Nothing changes before
+    the archive is gone: an unverified index is read again first (503
+    tracking_storage_failed when that fails), so the checks never see a
+    stale list; then its metadata (404 archive_not_found) and, when no
+    live project and no other archive carry its project ID, the store's
+    refusals (check_project_delete: 409 stakeout_recovery_pending,
+    storage_busy, stakeout_cleanup_pending) come first, without a rename.
+    The tracker then removes the archive file and publishes the index
+    without the entry; when it raises, the deletion is not published
+    (507, or 503 for an unclear index) and the sets stay. Once published
+    the deletion is never reported as failed: the project's progress is
+    forgotten, and only then is its folder set aside and removed file by
+    file (begin_project_delete, finish_project_delete). "stakeout_cleanup"
+    says "done", "pending" (an error, WARN; a folder that was not set
+    aside stays, hidden and counted as unowned) or "kept" (another owner).
+    A cut before the publication leaves the entry (verify:
+    archive_missing), which a second deletion clears; one after it leaves
+    at most an unowned folder. No await between the refusals and the
+    set-aside rename.
+    """
+    metadata = tracker.archive_metadata(archive_id)
+    project_id = metadata.get("project_id")
+    clean = not tracker.project_id_in_use(project_id, except_archive=archive_id)
+    store = stakeout.store
+    if clean:
+        store.check_project_delete(project_id)
+    result = tracker.delete_archive(archive_id)
+    stakeout_progress.progress.forget(project_id)
+    cleanup = "kept"
+    if clean:
+        try:
+            moved = store.begin_project_delete(project_id)
+            cleanup = await store.finish_project_delete(project_id) if moved else "done"
+        except Exception as error:
+            log("WARN", "STAKE", "The target sets of archive %s stay for now (%s)."
+                % (archive_id, error))
+            cleanup = "pending"
+    return {"archive_id": result["archive_id"], "freed_bytes": result["freed_bytes"],
+            "stakeout_cleanup": cleanup}, True
+
+
 async def _handle_session_request(writer, method, headers, body, peer_ip,
                                   is_ap_request=False):
     """Handle administrator session inspection, login, and logout."""
@@ -1860,6 +2256,8 @@ async def _handle_session_request(writer, method, headers, body, peer_ip,
             values = ujson.loads(body.decode("utf-8"))
         except (ValueError, TypeError):
             values = {}
+        if not isinstance(values, dict):
+            values = {}                    # null, a list, a number: no fields (#143)
     else:
         values = parse_post_data(body)
     expected = (app.identity or {}).get("device_code", "")
@@ -1876,7 +2274,12 @@ async def _handle_session_request(writer, method, headers, body, peer_ip,
                    extra_headers={"Set-Cookie": cookie})
     else:
         _http_send(writer, "303 See Other", "text/plain", "Signed in",
-                   {"Set-Cookie": cookie, "Location": next_path})
+                   {"Set-Cookie": cookie, "Location": next_path, "Cache-Control": "no-store"})
+
+
+# One refusal for every field diagnostics action that collides with a running
+# recording, download or deletion.
+_FIELD_BUSY = "Stop field diagnostics and wait for any download or deletion to finish."
 
 
 async def _handle_field_control(writer, method, body, is_ap_request, headers):
@@ -1893,16 +2296,23 @@ async def _handle_field_diagnostics(writer, path, method, body, is_ap_request, h
         return
     field_recorder.initialize()
     if path.endswith("/export"):
-        if field_recorder.enabled or field_recorder.export_readers:
-            _send_api_error(writer, "409 Conflict", "diagnostics_busy",
-                            "Stop field diagnostics and wait for any download to finish.")
+        if field_recorder.enabled or field_recorder.export_readers or field_recorder.deleting:
+            _send_api_error(writer, "409 Conflict", "diagnostics_busy", _FIELD_BUSY)
             return
         field_recorder.export_readers += 1
         try:
+            # The export lock keeps the stopped recorder's segments stable. Count
+            # the separator after each segment so a short transfer fails in fetch.
+            try:
+                length = sum(os.stat(item[1])[6] + 1 for item in field_recorder.files)
+            except OSError:
+                _send_api_error(writer, "500 Internal Server Error", "diagnostics_unreadable",
+                                "Could not read the field log. Nothing was downloaded.")
+                return
             writer.write(("HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n"
                           "Connection: close\r\nCache-Control: no-store\r\n"
                           "X-Content-Type-Options: nosniff\r\nContent-Disposition: attachment; "
-                          "filename=field-diagnostics.ndjson\r\n\r\n").encode())
+                          "filename=field-diagnostics.ndjson\r\nContent-Length: %d\r\n\r\n" % length).encode())
             if method != "HEAD":
                 for item in field_recorder.files:
                     with open(item[1], "rb") as handle:
@@ -1921,6 +2331,10 @@ async def _handle_field_diagnostics(writer, path, method, body, is_ap_request, h
     if method == "GET":
         _send_json(writer, field_recorder.status())
         return
+    # stop and mark would write .state or a segment under the deletion.
+    if field_recorder.deleting:
+        _send_api_error(writer, "409 Conflict", "diagnostics_busy", _FIELD_BUSY)
+        return
     try:
         values = ujson.loads(body.decode("utf-8"))
         if not isinstance(values, dict):
@@ -1936,6 +2350,9 @@ async def _handle_field_diagnostics(writer, path, method, body, is_ap_request, h
                 raise ValueError("Unknown field marker.")
             field_recorder.event("marker", {"label": label})
             field_recorder.flush()
+        elif action == "delete":
+            await _delete_field_recordings(writer)
+            return
         else:
             raise ValueError("Unknown action or field diagnostics are stopped.")
     except (ValueError, TypeError) as error:
@@ -1948,6 +2365,61 @@ async def _handle_field_diagnostics(writer, path, method, body, is_ap_request, h
     _send_json(writer, field_recorder.status())
 
 
+async def _delete_field_recordings(writer):
+    """Remove every field diagnostics recording, one segment per loop pass.
+
+    Sleeps DELETE_PAUSE_MS after each step so GNSS and NTRIP keep running.
+    Answers 200 with status() plus freed_bytes, 409 diagnostics_busy while
+    recording, exporting or deleting, or 503 diagnostics_storage_error with
+    the status when something could not be removed or rebuilt. Every path that
+    removed a file, cancellation included, drops the tracker's flash sample;
+    the statvfs that measures it again runs only after the answer. delete_ms
+    and loop_lag_max_ms describe this deletion without any extra wait: the lag
+    window is reset at the first step and read right after the last one, so
+    a stall of the final step or metadata phase may only show in /status.
+    """
+    started = time.ticks_ms()
+    freed = removed = 0
+    first = True
+    failed = False
+    steps = field_recorder.delete_recordings()
+    try:
+        try:
+            for size in steps:
+                if first:
+                    first = False
+                    app.take_loop_lag_window_max()
+                if size is not None:
+                    removed += 1
+                    freed += size
+                await asyncio.sleep_ms(DELETE_PAUSE_MS)
+        finally:
+            steps.close()
+            # A zero-byte segment frees metadata blocks too.
+            if removed:
+                tracker.invalidate_storage_sample()
+    except ValueError:
+        _send_api_error(writer, "409 Conflict", "diagnostics_busy", _FIELD_BUSY)
+        return
+    except (OSError, MemoryError):
+        failed = True
+    measured = {"freed_bytes": freed,
+                "delete_ms": time.ticks_diff(time.ticks_ms(), started),
+                "loop_lag_max_ms": None if first else app.take_loop_lag_window_max()}
+    try:
+        if failed:
+            measured["status"] = field_recorder.status()
+            _send_api_error(writer, "503 Service Unavailable", "diagnostics_storage_error",
+                            "Some field diagnostics recordings could not be deleted.", measured)
+        else:
+            answer = field_recorder.status()
+            answer.update(measured)
+            _send_json(writer, answer)
+    finally:
+        if removed:
+            await _refresh_flash_sample()
+
+
 def recording_active():
     """A recording line (not paused) or a running measurement; blocking radio work waits."""
     line = tracker.active_line() or {}
@@ -1957,16 +2429,9 @@ def recording_active():
 async def _handle_diagnostics_request(writer, path, query, is_ap_request, headers):
     """Handle diagnostics, Wi-Fi scan, config result, and backup reads."""
     if not _admin_allowed(is_ap_request, headers, "GET", query):
-        if path == "/diagnostics":
-            _http_send(writer, "401 Unauthorized", "text/html; charset=utf-8",
-                       render_login(path), {"Cache-Control": "no-store"})
-        else:
-            _send_auth_refusal(writer, is_ap_request, headers)
+        _send_auth_refusal(writer, is_ap_request, headers)
         return
-    if path == "/diagnostics":
-        _http_send(writer, "200 OK", "text/html; charset=utf-8", DIAGNOSTICS_HTML,
-                   {"Cache-Control": "no-store"})
-    elif path == "/api/wifi-scan":
+    if path == "/api/wifi-scan":
         manager = _instances.get("network")
         if recording_active():
             _send_api_error(writer, "409 Conflict", "wifi_scan_busy",
@@ -2000,6 +2465,14 @@ async def _handle_diagnostics_request(writer, path, query, is_ap_request, header
         _send_json(writer, diagnostics_snapshot(), extra_headers=response_headers)
 
 
+def _ntrip_trial_refused(writer, values):
+    code = ntrip_trial_refusal(values)
+    if code:
+        _send_api_error(writer, "409 Conflict", code,
+                        "The caster trial must finish before another caster change.")
+    return bool(code)
+
+
 def _config_verification_running():
     """The network manager is connecting right now."""
     # While NetworkManager is connecting, its verdict (commit or rollback) would
@@ -2014,8 +2487,25 @@ def _open_change_pending():
     return pending_config_active() or rollback_open(files=False)
 
 
+_REBOOT_STORAGE_REFUSAL = ("storage_busy", "Storage maintenance in progress. Please wait.")
+
+
+def _reboot_storage_busy():
+    return tracker.maintenance_active() or stakeout.store.busy
+
+
+def _refuse_write_during_restart(writer, method):
+    if not shutdown_event.is_set() or method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return False
+    _send_api_error(writer, "503 Service Unavailable", "restarting",
+                    "The device is restarting. Please wait.")
+    return True
+
+
 def _config_refusal():
     """(code, message) why no change may be armed now, or None."""
+    if _reboot_storage_busy():
+        return _REBOOT_STORAGE_REFUSAL
     if _config_verification_running():
         return ("config_verification_running",
                 "The device is connecting to Wi-Fi. Try again in a minute.")
@@ -2122,6 +2612,8 @@ def _handle_config_restore(writer, body, query):
         _send_api_error(writer, "400 Bad Request", "invalid_backup",
                         "The backup is invalid: %s" % error)
         return
+    if _ntrip_trial_refused(writer, plan["values"]):
+        return
     applied = apply_config_change(plan["values"], apply_id)
     if "measurement_required_fix" in plan["values"]:
         # The live part is saved before arming, even when arming fails: judge the
@@ -2136,35 +2628,6 @@ def _handle_config_restore(writer, body, query):
                             "apply_id": apply_id},
                    "202 Accepted")
         asyncio.create_task(do_soft_reboot_deferred())
-
-
-def _handle_config_form(writer, body):
-    refusal = _config_refusal()
-    if refusal:
-        _http_send(writer, "409 Conflict", "text/html; charset=utf-8",
-                   '<html lang="en"><body><h2>Busy</h2><p>%s</p>'
-                   '<p><a href="/">Back</a></p></body></html>' % html_escape(refusal[1]))
-        return
-    fields = parse_post_data(body)
-    networks_text = fields.pop("wifi_networks", None)
-    if networks_text is not None:
-        fields["wifi_networks"] = parse_configured_networks(
-            networks_text, CONFIG.get("wifi_networks"))
-    values, _code, error = prepare_config_change(fields)
-    if error:
-        log("ERROR", "HTTP", "Configuration rejected: %s" % error)
-        _http_send(writer, "400 Bad Request", "text/html; charset=utf-8",
-                   '<html lang="en"><body><h2>Rejected</h2><p>%s</p>'
-                   '<p><a href="/">Back</a></p></body></html>' % html_escape(error))
-        return
-    if apply_config_change(values):
-        _http_send(writer, "200 OK", "text/html; charset=utf-8",
-                   '<html lang="en"><body><h2>Saved!</h2>'
-                   '<p>Restarting in 5 seconds...</p></body></html>')
-        asyncio.create_task(do_soft_reboot_deferred())
-    else:
-        _http_send(writer, "500 Internal Server Error", "text/html; charset=utf-8",
-                   '<html lang="en"><body><h2>Save failed!</h2></body></html>')
 
 
 def _handle_config_put(writer, body, query):
@@ -2193,38 +2656,37 @@ def _handle_config_put(writer, body, query):
             _send_api_error(writer, "400 Bad Request", code,
                             "The configuration is invalid: %s" % error)
         return
+    if _ntrip_trial_refused(writer, values):
+        return
+    load_before = app.stats.get("ntrip_config_loads", 0)
     summary = stage_config(values)
     if summary is None:
         _send_api_error(writer, "500 Internal Server Error", "stage_failed",
                         "Could not stage the configuration.")
     else:
+        summary["trial"] = {"applies": ntrip_trial_active(), "window_sec": 60,
+                            "load_before": load_before, "revision": ntrip_revision()}
         _send_json(writer, summary,
                    "202 Accepted" if summary["restart_required"] else "200 OK")
 
 
 async def _handle_config_request(writer, path, method, query, body,
                                  is_ap_request, headers):
-    """Handle JSON config read/stage/restore/apply and the legacy save form."""
+    """Handle JSON config reads, staging, restore and apply."""
     if not _admin_allowed(is_ap_request, headers, method, query, body):
-        if path == "/save":
-            status = _auth_refusal(is_ap_request, headers, method)[0]
-            _http_send(writer, status, "text/plain",
-                       "Configuration access expired or invalid. Open /setup and sign in again.")
-        else:
-            _send_auth_refusal(writer, is_ap_request, headers, method)
+        _send_auth_refusal(writer, is_ap_request, headers, method)
         return
     if path == "/api/config/apply":
         _handle_config_apply(writer, body)
     elif path == "/api/config/restore":
         _handle_config_restore(writer, body, query)
-    elif path == "/save":
-        _handle_config_form(writer, body)
     elif method == "GET":
         result = dict((key, CONFIG.get(key)) for key in
                       ("wifi_ssid", "ntrip_enabled", "ntrip_host", "ntrip_port",
                        "ntrip_mount", "ntrip_user", "ntrip_fallback_host",
                        "ntrip_fallback_port", "ntrip_fallback_mount",
                        "ntrip_fallback_user"))
+        result["ntrip_revision"] = ntrip_revision()
         result["wifi_networks"] = masked_wifi_networks()
         result["wifi_pass_set"] = bool(CONFIG.get("wifi_pass"))
         result["ntrip_pass_set"] = bool(CONFIG.get("ntrip_pass"))
@@ -2453,6 +2915,34 @@ async def _handle_tcp_auth_request(writer, method, body,
                         "default": True})
 
 
+async def _handle_sourcetable_request(writer, method, body, is_ap_request, headers):
+    if not _admin_allowed(is_ap_request, headers, method, "", body):
+        _send_auth_refusal(writer, is_ap_request, headers, method)
+        return
+    try:
+        supplied = ujson.loads(body.decode("utf-8"))
+    except (ValueError, TypeError):
+        supplied = None
+    if (not isinstance(supplied, dict) or set(supplied) != {"endpoint"}
+            or supplied["endpoint"] not in ("primary", "fallback")):
+        _send_api_error(writer, "400 Bad Request", "invalid_request",
+                        "endpoint must select primary or fallback.")
+        return
+    ntrip = _instances.get("ntrip")
+    if ntrip is None:
+        _send_api_error(writer, "409 Conflict", "endpoint_unavailable",
+                        "The NTRIP client is unavailable.")
+        return
+    try:
+        result = await ntrip.read_sourcetable(supplied["endpoint"])
+    except ValueError as error:
+        code = "sourcetable_busy" if error.args == ("sourcetable_busy",) else "endpoint_unavailable"
+        _send_api_error(writer, "409 Conflict", code,
+                        "Provider information is busy or the endpoint is unavailable.")
+        return
+    _send_json(writer, result)
+
+
 async def _handle_maintenance_request(writer, path, method, query, body,
                                       is_ap_request, headers):
     """Handle BLE maintenance mode and NMEA stream-token rotation."""
@@ -2473,9 +2963,13 @@ async def _handle_maintenance_request(writer, path, method, query, body,
         if supplied is None:
             return
         apply_id, ok = _checked_apply_id(writer, supplied.get("apply_id"))
-        if ok:
-            _send_json(writer, {"restarting": True, "apply_id": apply_id}, "202 Accepted")
-            asyncio.create_task(do_soft_reboot_deferred())
+        if not ok:
+            return
+        if _reboot_storage_busy():
+            _send_api_error(writer, "409 Conflict", *_REBOOT_STORAGE_REFUSAL)
+            return
+        _send_json(writer, {"restarting": True, "apply_id": apply_id}, "202 Accepted")
+        asyncio.create_task(do_soft_reboot_deferred())
         return
     token = rotate_stream_token()
     if token is None:
@@ -2488,8 +2982,8 @@ async def _handle_maintenance_request(writer, path, method, query, body,
 
 
 async def _handle_ui_live_request(writer, query, is_ap_request, headers):
-    """Serve the live snapshot used by the V2 field loop."""
-    if not _read_allowed(is_ap_request, headers, query):
+    """Serve the live snapshot used by the field loop."""
+    if not _read_allowed(is_ap_request, headers):
         _send_auth_refusal(writer, is_ap_request, headers)
         return
     _send_json(writer, ui_live_snapshot())
@@ -2547,8 +3041,10 @@ async def _handle_status_request(writer, path, query, is_ap_request, headers):
             _send_api_error(writer, "400 Bad Request", "invalid_log_level",
                             "Unknown log level.")
             return
-        _send_json(writer, incremental_error_log(params.get("cursor"), limit,
-                                                  level or None))
+        result = incremental_error_log(params.get("cursor"), limit, level or None)
+        for entry in result.get("entries", ()):
+            entry["message"] = _without_ap_password(entry.get("message"))
+        _send_json(writer, result)
         return
     if path == "/errors":
         if not _admin_allowed(is_ap_request, headers, "GET", query):
@@ -2556,20 +3052,20 @@ async def _handle_status_request(writer, path, query, is_ap_request, headers):
                        "Administrator session required.")
             return
         parts = []
-        previous = previous_flight_recorder()
+        previous = _without_ap_password(previous_flight_recorder())
         if previous:
             parts.append("=== History before the last restart (RTC memory) ===\n" + previous)
-        current = read_flight_recorder()
+        current = _without_ap_password(read_flight_recorder())
         if current:
             parts.append("=== Current session (RTC memory) ===\n" + current)
-        flash = read_error_log()
+        flash = _without_ap_password(read_error_log())
         if flash:
             parts.append("=== Error log on flash ===\n" + flash)
         _http_send(writer, "200 OK", "text/plain; charset=utf-8",
                    "\n\n".join(parts) or "(no entries yet)",
                    {"Cache-Control": "no-store"})
         return
-    if not _read_allowed(is_ap_request, headers, query):
+    if not _read_allowed(is_ap_request, headers):
         if path == "/rtcm":
             _http_send(writer, "401 Unauthorized", "text/plain",
                        "Administrator sign-in required.")
@@ -2581,6 +3077,10 @@ async def _handle_status_request(writer, path, query, is_ap_request, headers):
     crs = (ntrip.rtcm.crs_summary() if ntrip else
            {"service_crs": None, "rtcm_crs": None,
             "crs_frames": {"crc_failures": 0, "rejected": 0}})
+    if ntrip and hasattr(ntrip, "sourcetable_view"):
+        source = ntrip.sourcetable_view()
+        if source is not None:
+            crs["sourcetable"] = source
     if path == "/rtcm":
         report = ntrip.rtcm.summary() if ntrip else {}
         report["mount"] = CONFIG["ntrip_mount"]
@@ -2602,9 +3102,11 @@ async def _handle_status_request(writer, path, query, is_ap_request, headers):
                else round(fix["fix_age_ms"] / 1000, 1))
     _send_json(writer, {
         "fix": fix,
-        "fix_age_sec": fix_age, "stats": app.stats, "recent_errors": app.errors,
+        "fix_age_sec": fix_age, "stats": dict(app.stats, msm_age_sec=ntrip_msm_age_sec()),
+        "recent_errors": app.errors,
         "field_diagnostics": field_recorder.status(),
         "log_entries": error_log_entries(),
+        "log_counts": error_log_counts(), "wifi": wifi_view(), "portal": portal_summary(),
         "quality_streak": app.quality_streaks(now_ms),
         "gate_deviations": measurement_gate_deviations(),
         "config_warnings": list(CONFIG_WARNINGS),
@@ -2655,8 +3157,15 @@ async def _handle_gnss_request(writer, path, method, query, body,
             sentence = ujson.loads(body.decode("utf-8")).get("sentence", "")
         except (ValueError, TypeError, AttributeError):
             sentence = ""
+        if not isinstance(sentence, str):
+            sentence = ""                  # a number or a list is no command (#143)
     else:
-        sentence = body.decode("ascii", "ignore")
+        try:
+            sentence = body.decode()
+        except UnicodeError:
+            # Not UTF-8 (#143): refused as check_command refuses any byte above 0x7E.
+            _http_send(writer, "400 Bad Request", "text/plain", COMMAND_PROHIBITED)
+            return
     # Waits for an RTCM frame boundary; a busy receiver input answers 503.
     ok, error = await gnss_obj.tx.command(sentence)
     if ok:
@@ -2809,15 +3318,26 @@ async def _stakeout_import(writer, body, headers):
     if headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
         raise StakeoutError("json_required", "Send the import package as "
                             "application/json.", "415 Unsupported Media Type")
-    async def prepare(project_id):
-        # The progress first: its removal markers hide remnants, which go now.
-        await _stakeout_load(project_id, _stakeout_project_check(project_id))
-        await stakeout.store.clear_removed(project_id)
-
     answer = await stakeout.store.import_package(
-        body, _stakeout_project_check,
-        lambda size: tracker.storage_capacity(size, force=True)["writable"],
-        tracker.charge_storage, tracker.invalidate_storage_sample, prepare)
+        body, _stakeout_project_check, _stakeout_import_capacity,
+        tracker.charge_storage, tracker.invalidate_storage_sample, _stakeout_prepare_import)
+    _send_stakeout_import_answer(writer, answer)
+
+
+async def _stakeout_prepare_import(project_id):
+    # The progress first: its removal markers hide remnants, which go now.
+    await _stakeout_load(project_id, _stakeout_project_check(project_id))
+    await stakeout.store.clear_removed(project_id)
+
+
+def _stakeout_import_capacity(size):
+    return tracker.storage_capacity(size, force=True)["writable"]
+
+
+def _send_stakeout_import_answer(writer, answer):
+    if not answer["targets"]:
+        _send_json(writer, answer)
+        return
     project_id, set_id = answer["project_id"], answer["set_id"]
     # The set is committed: from here on a failure is never a refusal.
     try:
@@ -2830,6 +3350,44 @@ async def _stakeout_import(writer, body, headers):
         raise StakeoutError("import_committed_response_failed", "The target set was "
                             "stored, but the answer could not be completed.",
                             "500 Internal Server Error", set_id=set_id)
+
+
+def _project_by_id(project_id):
+    for project in tracker.projects:
+        if project["id"] == project_id:
+            return project
+    return None
+
+
+async def _stakeout_use_project_points(writer, project_id):
+    if not stakeout.valid_project_id(project_id):
+        raise StakeoutError("invalid_request", "Select a project first.")
+    _stakeout_project_check(project_id)
+    project = _project_by_id(project_id)
+    revision = tracker.event_sequence
+    assignment = _frame_assignment(project)
+    in_scope = assignment["points"][0] if assignment else 0
+
+    def rows():
+        for index, point in enumerate(project["points"]):
+            if point["object_type"] == "stakeout":
+                continue
+            frame, epoch, _ = _effective_frame(point.get("measurement") or {},
+                                               assignment if index < in_scope else None)
+            yield point, (None, None) if frame.lower() in ("unknown", "mixed") else (
+                frame, epoch)
+
+    def check(project_id):
+        fingerprint = _stakeout_project_check(project_id)
+        if tracker.event_sequence != revision or _project_by_id(project_id) is not project:
+            raise StakeoutError("project_points_changed", "The project changed. Try again.",
+                                "409 Conflict")
+        return fingerprint
+
+    answer = await stakeout.store.use_project_points(
+        project_id, rows(), check, _stakeout_import_capacity, tracker.charge_storage,
+        tracker.invalidate_storage_sample, _stakeout_prepare_import)
+    _send_stakeout_import_answer(writer, answer)
 
 
 def _stakeout_set_head(size):
@@ -3085,7 +3643,7 @@ def _stakeout_remember(project_id, fingerprint, event):
 async def _stakeout_progress_list(writer, method, query):
     """GET /api/stakeout/progress (E18), streamed: every target of the visible
     sets that is not open at its set's floor, as [tid, status, gen, mode,
-    point_id], with the floors, counts and orders of those sets."""
+    point_id, dist_m, dn_m, de_m], with floors, counts and orders."""
     project_id = parse_query(query).get("project_id") or tracker.active_project_id
     fingerprint = _stakeout_reading_check(project_id)
     fold = await _stakeout_fold(project_id, fingerprint)
@@ -3196,7 +3754,7 @@ async def _stakeout_action(writer, body):
         raise StakeoutError("invalid_request", "Send a JSON object.")
     action = request.get("action")
     if action not in ("delete_set", "select_target", "set_order", "confirm", "skip",
-                      "reopen"):
+                      "reopen", "use_project_points"):
         raise StakeoutError("unknown_action", "Unknown stakeout action.")
     project_id = request.get("project_id", tracker.active_project_id)
     if "project_id" in request and not isinstance(project_id, str):
@@ -3209,6 +3767,9 @@ async def _stakeout_action(writer, body):
         return
     if action == "set_order":
         await _stakeout_set_order(writer, request, project_id)
+        return
+    if action == "use_project_points":
+        await _stakeout_use_project_points(writer, project_id)
         return
     fingerprint = _stakeout_project_check(project_id)
     set_id = request.get("set_id")
@@ -3306,17 +3867,20 @@ async def _stakeout_set_order(writer, request, project_id):
 async def _stakeout_progress_action(writer, request, project_id):
     """confirm (mode verified or manual), skip and reopen (E11): {"tid", "cmd"
     (16 lowercase hex digits, for the log only), "expect_gen", "mode"?,
-    "note"?}. Under the change lock the progress loads, the target is read
+    "note"?, "record_position"? (manual only, defaults true)}. Under the change lock the progress loads, the target is read
     (a verified confirmation takes the session's) and the reserve of a skip
     or reopen that writes is checked; then the commit core decides and
     writes once."""
     action, tid, gen = request["action"], request.get("tid"), request.get("expect_gen")
     mode, note = request.get("mode", "verified"), request.get("note", "")
+    record_position = request.get("record_position", True)
     if (stakeout.parse_tid(tid) is None
             or not stakeout_progress.valid_command(request.get("cmd"))
             or type(gen) is not int or gen < 0 or not isinstance(note, str) or len(note) > 500
-            or action == "confirm" and mode not in ("verified", "manual")):
-        raise StakeoutError("invalid_request", "Invalid tid, cmd, expect_gen, mode or note.")
+            or action == "confirm" and mode not in ("verified", "manual")
+            or type(record_position) is not bool
+            or "record_position" in request and (action != "confirm" or mode != "manual")):
+        raise StakeoutError("invalid_request", "Invalid tid, cmd, expect_gen, mode, note or record_position.")
     store = stakeout.store
     async with store.mutation():
         fingerprint = _stakeout_commit_check(project_id, None, None, True)
@@ -3326,10 +3890,11 @@ async def _stakeout_progress_action(writer, request, project_id):
         if action != "confirm" or mode == "manual":
             target = await store.find_target(project_id, fingerprint, tid,
                                              _stakeout_reading_check)
-        if action != "confirm":
+        if action != "confirm" or not record_position:
             try:
-                repeated = stakeout_progress.decide(fold, action, tid, gen, None,
-                                                    _stakeout_points(project_id))[4]
+                repeated = stakeout_progress.decide(
+                    fold, action, tid, gen, mode if action == "confirm" else None,
+                    _stakeout_points(project_id), record_position, request["cmd"])[4]
             except StakeoutError:
                 # The commit core refuses it.
                 repeated = False
@@ -3359,9 +3924,13 @@ def _stakeout_commit(request, project_id, fingerprint, epoch, fold, target, now_
     points = _stakeout_points(project_id)
     status, mode, gen, point, repeated = stakeout_progress.decide(
         fold, action, tid, request["expect_gen"],
-        request.get("mode", "verified") if action == "confirm" else None, points)
+        request.get("mode", "verified") if action == "confirm" else None, points,
+        request.get("record_position", True), cmd)
     if repeated:
         pass
+    elif action == "confirm" and mode == "manual" and request.get("record_position") is False:
+        progress.append(fold, stakeout_progress.manual_event(tid, gen, cmd),
+                        _stakeout_capacity, tracker.charge_storage)
     elif action != "confirm":
         progress.append(fold, (stakeout_progress.skip_event if action == "skip" else
                                stakeout_progress.reopen_event)(tid, gen, cmd),
@@ -3453,13 +4022,25 @@ async def _stakeout_settings(writer, method, body):
                         "defaults": _stakeout_settings_values(True)})
 
 
+# The connection-limit answer's header (#41: counted in stats http_busy_503).
+_RETRY_LATER = {"Retry-After": "2"}
+
+
+def _accept_http_client(reader, writer):
+    """start_server's callback: stamp the accept, return the handler coroutine (#41 D30).
+
+    MicroPython calls it synchronously right after accept() and schedules the
+    returned coroutine, so the stamp is the accept time."""
+    return handle_http_client(reader, writer, time.ticks_ms())
+
+
 async def http_server_task():
     log("INFO", "HTTP", "HTTP server started on port %s." % CONFIG["http_port"])
     srv = None
     # No except: a server failure must reach supervise(), which logs, counts and
     # restarts; a normal return would leave the service down.
     try:
-        srv = await asyncio.start_server(handle_http_client, "0.0.0.0", CONFIG["http_port"])
+        srv = await asyncio.start_server(_accept_http_client, "0.0.0.0", CONFIG["http_port"])
         log("INFO", "HTTP", "HTTP server running (listeners active on AP and STA).")
 
         while not shutdown_event.is_set():
@@ -3484,6 +4065,7 @@ def _settings_handler(path):
         "/api/measurement-gate": _handle_measurement_gate_request,
         "/api/field-setup": _handle_field_setup_request,
         "/api/tcp-auth": _handle_tcp_auth_request,
+        "/api/ntrip/sourcetable": _handle_sourcetable_request,
     }.get(path)
 
 
@@ -3499,6 +4081,8 @@ def _send_failure(writer, error):
     elif isinstance(error, StorageBusy):
         _send_api_error(writer, "503 Service Unavailable" if error.code == "survey_loading"
                         else "409 Conflict", error.code, str(error))
+    elif isinstance(error, RequestEncodingError):
+        _http_send(writer, "400 Bad Request", "text/plain", "Invalid HTTP request.")
     else:
         _send_api_error(writer, "500 Internal Server Error", "internal_error",
                         "The device encountered an internal error.")
@@ -3520,6 +4104,10 @@ def _diagnose_failure(error):
         log("DEBUG", "HTTP", "Client closed connection: %s" % error)
     elif isinstance(error, (StakeoutError, StorageBusy, StorageReserveError)):
         log("DEBUG", "HTTP", "Request refused: %s" % getattr(error, "code", "storage_reserve"))
+    elif isinstance(error, RequestEncodingError):
+        # INFO: console and RTC memory only; WARN would reach the error file on
+        # flash, and #143 accepts no flash entry for a client's bytes (R-77).
+        _log_request_rejected(error.args[0], "INFO")
     elif isinstance(error, MemoryError):
         app.stats["http_errors"] += 1
         log("ERROR", "HTTP", "HTTP handler out of memory.")   # a traceback allocates
@@ -3538,6 +4126,9 @@ async def _answer_failure(writer, error):
     Answer, drain and diagnosis are guarded one by one, answer first: the
     client waits, and the prebuilt busy answer needs no memory.
     """
+    # A failed partial drain may retain already sent bytes in MicroPython's
+    # out_buf. Retrying it can replay those bytes or wait without a deadline.
+    started = _answer_started(writer)
     try:
         if not _connection_ended(error) and not _answer_started(writer):
             _send_failure(writer, error)
@@ -3548,14 +4139,53 @@ async def _answer_failure(writer, error):
                 writer.write(_DEVICE_BUSY_ANSWER)
         except Exception:
             pass
-    try:
-        await writer.drain()
-    except Exception:
-        pass
+    if not started:
+        try:
+            await _drain_answer(writer)
+        except Exception:
+            pass
     try:
         _diagnose_failure(error)
     except Exception:
         pass
+
+
+async def _drain_answer(writer):
+    """The drain after a handler: bounded for a writer that carries drain_sec."""
+    bound = getattr(writer, "drain_sec", None)
+    if bound is None:
+        await writer.drain()
+    else:
+        await _bounded_drain(writer, bound)
+
+
+async def _bounded_drain(writer, timeout_sec=None):
+    """Drain within timeout_sec (CAPTURE_DRAIN_SEC); on expiry count it and close.
+
+    One drain task, awaited with wait_for. On a timeout, and when this task
+    is cancelled from outside, the drain task is cancelled and awaited:
+    MicroPython's wait_for does not join its child on an outside
+    cancellation (as in the NTRIP source lookup). A drain failure never
+    changes an outcome that is already decided (#128 D45)."""
+    task = asyncio.create_task(writer.drain())
+    try:
+        await asyncio.wait_for(task, CAPTURE_DRAIN_SEC if timeout_sec is None else timeout_sec)
+    except asyncio.TimeoutError:
+        try:
+            app.stats["capture_drain_timeouts"] = app.stats.get("capture_drain_timeouts", 0) + 1
+        except Exception:
+            pass
+        try:
+            writer.close()
+        except Exception:
+            pass
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (Exception, asyncio.CancelledError):
+                pass
 
 
 class _HttpAnswer:
@@ -3566,11 +4196,25 @@ class _HttpAnswer:
     rule: every answer's header ends inside one write() call (_http_send does).
     """
 
-    def __init__(self, writer):
+    def __init__(self, writer, accepted_ms=None):
         self.writer = writer
+        # #41 D22, D30: ticks_ms of accept() (None if unknown) and of the handler start.
+        self.accepted_ms, self.handler_ms = accepted_ms, time.ticks_ms()
         self.started = False
         self.head = False
         self.header_passed = False
+        # Seconds the answer may wait for the client; None: no bound (#128 D45).
+        self.drain_sec = None
+
+    def note_request(self, header):
+        """What the request line says about the answer: a HEAD answer drops its
+        body, a POST /api/tracking answer drains within CAPTURE_DRAIN_SEC (#128 D45)."""
+        line = (header or b"").split(b"\r\n", 1)[0]
+        self.head = line.startswith(b"HEAD ")
+        parts = line.split(b" ")
+        if (len(parts) > 1 and parts[0] == b"POST" and
+                parts[1].split(b"?", 1)[0] == b"/api/tracking"):
+            self.drain_sec = CAPTURE_DRAIN_SEC
 
     def write(self, data):
         self.started = True
@@ -3596,29 +4240,29 @@ class _HttpAnswer:
         return self.writer.get_extra_info(key)
 
 
-async def handle_http_client(reader, writer):
+async def handle_http_client(reader, writer, accepted_ms=None):
     """Parse one request, establish its interface context and dispatch it."""
     global _http_connections
     admitted = False
     try:
-        writer = _HttpAnswer(writer)
+        writer = _HttpAnswer(writer, accepted_ms)
         app.stats["http_connections_total"] += 1
         if _http_connections >= HTTP_MAX_CONNECTIONS:
-            _http_send(writer, "503 Service Unavailable", "text/plain", "",
-                       {"Retry-After": "2"})
-            await writer.drain()
+            app.stats["http_busy_503"] += 1
+            _http_send(writer, "503 Service Unavailable", "text/plain", "", _RETRY_LATER)
+            await _drain_answer(writer)
             return
         _http_connections += 1
         admitted = True
         header, body, request_error = await _read_request(reader)
-        writer.head = (header or b"").startswith(b"HEAD ")
+        writer.note_request(header)
         if request_error:
             _log_request_rejected(request_error)
             status = ("431 Request Header Fields Too Large"
                       if request_error == "header_too_large"
                       else "400 Bad Request")
             _http_send(writer, status, "text/plain", "Invalid HTTP request.")
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         header_lines = header.split(b"\r\n")
@@ -3630,19 +4274,24 @@ async def handle_http_client(reader, writer):
         path, _, query = parts[1].partition("?")
         app.stats["http_requests"] = app.stats.get("http_requests", 0) + 1
 
+        if path == "/save":
+            _http_send(writer, "404 Not Found", "text/plain", "Not found.")
+            await _drain_answer(writer)
+            return
+
         content_length = _parse_content_length(header_lines)
         body_limit = _route_body_limit(path)
         if content_length > body_limit:
             _http_send(writer, "413 Payload Too Large", "text/plain",
                        "Request body is too large.")
-            await writer.drain()
+            await _drain_answer(writer)
             return
         if method in ("POST", "PUT", "PATCH", "DELETE") and path != "/api/tracking/import":
             body = await _read_body(reader, body, content_length)
             if len(body) != content_length:
                 _http_send(writer, "400 Bad Request", "text/plain",
                            "Request body is incomplete.")
-                await writer.drain()
+                await _drain_answer(writer)
                 return
 
         # Prefer the local destination address. Firmware without sockname may
@@ -3655,7 +4304,7 @@ async def handle_http_client(reader, writer):
             app.log_error("HTTP_Handler", "peername is unavailable")
             _http_send(writer, "503 Service Unavailable", "text/plain",
                        "Unable to determine request origin.")
-            await writer.drain()
+            await _drain_answer(writer)
             return
         peer_ip = peer[0] if peer else ""
         try:
@@ -3676,10 +4325,10 @@ async def handle_http_client(reader, writer):
                              peer_ip.startswith(_subnet_prefix(ap_ip)))
 
         method_error = _route_method_error(path, method)
-        if method_error:
-            _http_send(writer, "405 Method Not Allowed", "text/plain",
-                       method_error)
-            await writer.drain()
+        if method_error or _refuse_write_during_restart(writer, method):
+            if method_error:
+                _http_send(writer, "405 Method Not Allowed", "text/plain", method_error)
+            await _drain_answer(writer)
             return
 
         # Probes go to the field app on the canonical AP address (the origin
@@ -3687,7 +4336,7 @@ async def handle_http_client(reader, writer):
         if path in CAPTIVE_PROBES:
             _http_send(writer, "302 Found", "text/plain", "Setup",
                        {"Location": captive_portal_url(), "Cache-Control": "no-store"})
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/api/captive":
@@ -3696,17 +4345,17 @@ async def handle_http_client(reader, writer):
                        ujson.dumps({"captive": bool(is_ap_request),
                                     "user-portal-url": portal_url}),
                        {"Cache-Control": "no-store"})
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/api/access":
-            _send_json(writer, access_info())
-            await writer.drain()
+            _send_json(writer, access_info(private=session_active(headers.get("cookie", ""))))
+            await _drain_answer(writer)
             return
 
         if path == "/api/ui/live":
             await _handle_ui_live_request(writer, query, is_ap_request, headers)
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/api/events":
@@ -3716,14 +4365,14 @@ async def handle_http_client(reader, writer):
 
         if path == "/api/tracking/import":
             await _handle_tracking_import(reader, writer, body, content_length, is_ap_request, headers)
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path in ("/api/tracking", "/api/tracking/export", "/api/tracking/line",
-                    "/api/tracking/map"):
+                    "/api/tracking/map", "/api/tracking/raw"):
             await _handle_tracking_request(writer, path, method, query, body,
                                            is_ap_request, headers)
-            await writer.drain()
+            await _drain_answer(writer)
             return
         if path.startswith("/api/stakeout"):
             return await _handle_stakeout_request(writer, path, method, query, body, is_ap_request, headers)
@@ -3731,18 +4380,7 @@ async def handle_http_client(reader, writer):
             asset_name, content_type = STATIC_ASSETS[path]
             await _http_send_file(writer, asset_name, content_type, method,
                                   "gzip" in headers.get("accept-encoding", "").lower())
-            await writer.drain()
-            return
-
-        if path == "/label":
-            if not _admin_allowed(is_ap_request, headers, "GET", query):
-                _http_send(writer, "401 Unauthorized", "text/html; charset=utf-8",
-                           render_login("/label"), {"Cache-Control": "no-store"})
-            else:
-                _http_send(writer, "200 OK", "text/html; charset=utf-8",
-                           render_label(parse_query(query).get("token")),
-                           {"Cache-Control": "no-store"})
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/api/label":
@@ -3762,105 +4400,75 @@ async def handle_http_client(reader, writer):
                     "wifi_qr": wifi_qr_payload(ident),
                     "portal_qr": portal_qr_payload(ident),
                 })
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/api/session":
             await _handle_session_request(writer, method, headers, body, peer_ip,
                                           is_ap_request)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
-        if path in ("/diagnostics", "/api/diagnostics", "/api/wifi-scan",
+        if path in ("/api/diagnostics", "/api/wifi-scan",
                     "/api/config-result", "/api/config/backup"):
             await _handle_diagnostics_request(writer, path, query,
                                               is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         if path == "/api/config/restore":
             await _handle_config_request(writer, path, method, query, body,
                                          is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
-        # The root is the status page; /ui remains a compatible redirect.
-        if path == "/ui":
+        # An empty redirect fragment lets the browser carry the fragment on
+        # printed portal QR codes across the redirect without sending it here.
+        if path in ("/ui", "/ui-v2", "/setup", "/label", "/diagnostics"):
             _http_send(writer, "302 Found", "text/plain", "Moved",
                        {"Location": "/", "Cache-Control": "no-store"})
-            await writer.drain()
-            return
-
-        if path == "/ui-v2":
-            if not _read_allowed(is_ap_request, headers, query):
-                _http_send(writer, "401 Unauthorized", "text/html; charset=utf-8",
-                           APP_V2_LOGIN, {"Cache-Control": "no-store"})
-            else:
-                _http_send(writer, "200 OK", "text/html; charset=utf-8", APP_V2,
-                           {"Cache-Control": "no-store"})
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path == "/":
-            if not _read_allowed(is_ap_request, headers, query):
+            if not _read_allowed(is_ap_request, headers):
                 _http_send(writer, "401 Unauthorized", "text/html; charset=utf-8",
-                           APP_V2_LOGIN, {"Cache-Control": "no-store"})
+                           sign_in_page((app.identity or {}).get("display_name")), {"Cache-Control": "no-store"})
             else:
                 _http_send(writer, "200 OK", "text/html; charset=utf-8", APP_V2,
                            {"Cache-Control": "no-store"})
-            await writer.drain()
-            return
-
-        if path == "/setup":
-            if not _admin_allowed(is_ap_request, headers, "GET", query):
-                _http_send(writer, "401 Unauthorized", "text/html; charset=utf-8",
-                           render_login(parse_query(query).get("return") or "/setup"),
-                           {"Cache-Control": "no-store"})
-                await writer.drain()
-                return
-            token = None if is_ap_request else parse_query(query).get("token")
-            session = _admin_session(headers)
-            _http_send(writer, "200 OK", "text/html; charset=utf-8",
-                       render_setup(token, session.get("csrf") if session else None),
-                       {"Cache-Control": "no-store"})
-            await writer.drain()
+            await _drain_answer(writer)
             return
 
         if path in ("/api/config", "/api/config/apply"):
             await _handle_config_request(writer, path, method, query, body,
                                          is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         settings_handler = _settings_handler(path)
         if settings_handler:
             await settings_handler(writer, method, body, is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         if path in ("/api/ble-maintenance", "/api/stream-token/rotate",
                     "/api/reboot"):
             await _handle_maintenance_request(writer, path, method, query, body,
                                               is_ap_request, headers)
-            await writer.drain(); return
-
-        # ROUTE 2: save configuration and restart.
-        if path == "/save":
-            await _handle_config_request(writer, path, method, query, body,
-                                         is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         if path in ("/status", "/health", "/rtcm", "/errors", "/api/log"):
             await _handle_status_request(writer, path, query,
                                          is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         if path in ("/gnss", "/api/gnss-command"):
             await _handle_gnss_request(writer, path, method, query, body,
                                        is_ap_request, headers)
-            await writer.drain(); return
+            await _drain_answer(writer); return
 
         # Default 404
         _http_send(writer, "404 Not Found", "text/plain",
-                   "Not found. Configuration: / (AP only), "
-                   "UI: /ui, Status: /status, RTCM: /rtcm, "
-                   "error log: /errors, Module: /gnss, Configuration: /")
-        await writer.drain()
+                   "Not found. App: /, Status: /status, "
+                   "RTCM: /rtcm, error log: /errors, "
+                   "Module: /gnss")
+        await _drain_answer(writer)
 
     except Exception as e:
         # Answers only before the answer began; see _answer_failure.
@@ -3877,6 +4485,9 @@ async def handle_http_client(reader, writer):
 async def do_soft_reboot_deferred():
     """Performs a soft reboot with delaying."""
     await asyncio.sleep(4)
+    # Another client can start maintenance while the accepted answer drains.
+    while _reboot_storage_busy():
+        await asyncio.sleep(0.1)
     log("INFO", "HTTP", "Performing soft reboot after configuration save.")
     # Mark the planned reset because the S3 reset cause cannot distinguish it
     # from a panic reset.

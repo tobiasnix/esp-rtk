@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Gate profile IDs are the same on every platform and survive a restore."""
+
+from fakes import FIX
+
+from fakes import GATE
 import copy
 import hashlib
 import json
@@ -8,21 +12,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import support  # noqa: F401  (stubs the MicroPython modules)
+import support
 import tracking
 
-FIX = {"lat": 50.0, "lon": 8.0, "alt": 123.4, "qual": 4,
-       "lat_e8": 5000000000, "lon_e8": 800000000, "alt_mm": 123400,
-       "geoid_sep_mm": 45600,
-       "fix_status_text": "RTK_FIXED", "sats": 24, "hdop": 0.6,
-       "correction_age_sec": 0.5, "station_id": "0054",
-       "receiver_accuracy": {"source": "NMEA_GST", "semi_major_sigma_m": 0.02,
-                             "altitude_sigma_m": 0.04}}
 
-GATE = {"required_fix": "RTK_FIXED", "min_satellites": 6, "max_hdop": 2.0,
-        "max_correction_age_sec": 5.0, "max_horizontal_spread_m": 0.05,
-        "max_gst_horizontal_sigma_m": 0.05, "max_gst_vertical_sigma_m": 0.1,
-        "quality_window_samples": 5}
 # What V15.9.0 derived on a host (sorted keys); these IDs are stored in the wild
 # and must not change.
 GATE_ID = "profile-10b6e4a6"

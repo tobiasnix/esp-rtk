@@ -24,9 +24,11 @@ CSV_HEADER = ("tid,set_id,part_id,seq,gen,name,target_longitude,target_latitude,
               "target_altitude_m,status,mode,source,confirmed_at,confirmed_at_utc,"
               "clock_unsynced,actual_longitude,actual_latitude,actual_altitude_msl_m,"
               "actual_quality,dn_m,de_m,dist_m,tolerance_m,point_id,fix_quality,samples,"
-              "gst_horizontal_sigma_max_m,horizontal_spread_max_m,correction_age_sec,note")
+              "gst_horizontal_sigma_max_m,horizontal_spread_max_m,correction_age_sec,note,"
+              "target_reference_frame,target_reference_frame_epoch,"
+              "actual_reference_frame,actual_reference_frame_epoch")
 # Per CSV column: n for a number (kept as it is), t for text (formula guard).
-_CSV_KINDS = "tttnntnnntttnttnnntnnnntnnnnnt"
+_CSV_KINDS = "tttnntnnntttnttnnntnnnntnnnnnttttt"
 _TYPES = {"geojson": "application/geo+json", "csv": "text/csv; charset=utf-8"}
 
 
@@ -92,7 +94,9 @@ def observation(point):
             "spread_max_m": (measurement.get("accuracy_observation") or {}).get(
                 "horizontal_max_deviation_m"),
             "correction_age_sec": measurement.get("correction_age_sec"),
-            "note": point.get("note")}
+            "note": point.get("note"),
+            "reference_frame": measurement.get("reference_frame"),
+            "reference_frame_epoch": measurement.get("reference_frame_epoch")}
 
 
 def _blocks(path, digest, at, end):
@@ -169,14 +173,16 @@ def _coordinates(lon_e8, lat_e8, alt_mm):
     return text if alt_mm is None else text + "," + geo.format_mm(alt_mm)
 
 
-def _feature(snapshot, target):
+def _feature(snapshot, target, summary):
     tid = target["tid"]
     status, mode, gen, point = snapshot.state(tid)
     alt = target["alt_import"]
     properties = {"tid": tid, "set_id": tid[:11], "part_id": target["part_id"],
                   "seq": target["seq"], "name": target["name"], "props": target["props"],
                   "alt_import": alt, "status": status, "mode": mode, "gen": gen,
-                  "source": mode and "stakeout_" + mode, "observation": observation(point)}
+                  "source": mode and "stakeout_" + mode, "observation": observation(point),
+                  "reference_frame": summary.get("reference_frame"),
+                  "reference_frame_epoch": summary.get("reference_frame_epoch")}
     return ('{"type": "Feature", "id": ' + ujson.dumps(tid) +
             ', "geometry": {"type": "Point", "coordinates": [' +
             _coordinates(target["lon_e8"], target["lat_e8"], alt) +
@@ -198,7 +204,9 @@ def iter_geojson(store, snapshot, project, sets):
         summary = entry["summary"]
         yield comma + ujson.dumps({"set_id": summary["set_id"], "state": summary["state"],
                                    "source": summary.get("source"),
-                                   "imported_at": summary.get("imported_at")})[:-1] + \
+                                   "imported_at": summary.get("imported_at"),
+                                   "reference_frame": summary.get("reference_frame"),
+                                   "reference_frame_epoch": summary.get("reference_frame_epoch")})[:-1] + \
             ', "parts": ['
         comma = ", "
         digest = None
@@ -213,7 +221,7 @@ def iter_geojson(store, snapshot, project, sets):
     for (entry, path), digest in zip(sets, digests):
         if digest is not None:
             for feature in _rows(store, project_id, entry, path, digest,
-                                 lambda target: _feature(snapshot, target)):
+                                 lambda target: _feature(snapshot, target, entry["summary"])):
                 if feature:
                     yield comma + feature
                     comma = ",\n"
@@ -235,7 +243,7 @@ def _fixed(value, formatter):
     return None if value is None else formatter(value)
 
 
-def _row(snapshot, target):
+def _row(snapshot, target, summary):
     tid = target["tid"]
     status, mode, gen, point = snapshot.state(tid)
     seen = observation(point) or {}
@@ -255,7 +263,9 @@ def _row(snapshot, target):
               seen.get("de_m"), seen.get("dist_m"), seen.get("tolerance_m"),
               seen.get("point_id"), seen.get("fix_quality"), seen.get("samples"),
               seen.get("gst_h_sigma_max_m"), seen.get("spread_max_m"),
-              seen.get("correction_age_sec"), seen.get("note"))
+              seen.get("correction_age_sec"), seen.get("note"),
+              summary.get("reference_frame"), summary.get("reference_frame_epoch"),
+              seen.get("reference_frame"), seen.get("reference_frame_epoch"))
     return ",".join([_cell(value, kind) for value, kind in zip(values, _CSV_KINDS)]) + "\r\n"
 
 
@@ -269,5 +279,5 @@ def iter_csv(store, snapshot, project, sets):
             for _ in _blocks(path, digest, 0, entry["offset"]):
                 yield ""
             for row in _rows(store, project["id"], entry, path, digest,
-                             lambda target: _row(snapshot, target)):
+                             lambda target: _row(snapshot, target, entry["summary"])):
                 yield row

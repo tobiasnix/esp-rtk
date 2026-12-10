@@ -19,6 +19,8 @@ ALLOWED_UNTRANSLATED = {
     "Quectel LC29H",     # receiver module name
     "ETRS89 (ReNEP)",    # reference frame example in a placeholder
     "Bluetooth LE",      # protocol name on the access card
+    "EOX Sentinel-2 cloudless 2016 · 10 m",  # named external imagery product
+    "EOxCloudless https://cloudless.eox.at by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016)",  # provider's attribution
 }
 
 
@@ -141,45 +143,21 @@ class TestI18nCoverage(unittest.TestCase):
             set(self.dictionaries["en"]), set(self.dictionaries["de"])
         )
 
-    def test_reported_terms_have_english_translations(self):
-        expected = {
-            "ui.network_format_help": "Format:",
-            "ui.ram_free": "Free RAM",
-            "ui.file_system": "File system",
-            "ui.tx_power": "Transmit power",
-            "ui.uptime": "Uptime",
-            "ui.restarts": "Restarts",
-            "ui.failed_boots": "failed boots",
-            "ui.satellites": "Satellites",
-            "ui.correction_data": "Correction data",
-            "ui.height": "Height",
-            "ui.network": "Network",
-            "ui.fixed_session_hint": "RTK FIXED",
-            "ui.kb_received": "KB received",
-            "ui.last_message_ago": "last message",
-            "ui.station_coordinates": "Station coordinates",
-            "ui.receiver_description": "Receiver description",
-            "ui.observations": "observations",
-            "ui.nmea_tcp": "NMEA over TCP",
-            "ui.ble_usage": "Other RX commands",
-            "ui.http_api": "HTTP API",
-            "ui.log_source_placeholder": "Source",
-            "ui.search_log": "Search log",
-            "ui.updated": "updated",
-            "ui.measurement_progress": "Measurement {collected} of {total}",
-            "ui.measurement_saved": "Point saved:",
-            "ui.age": "Age",
-            "ui.reference_station": "Reference station",
-            "ui.gga_sent": "GGA sent:",
-            "ui.auth_errors": "authentication errors",
-            "ui.fix_quality_time": "Time at each fix quality",
-            "ui.no_rtcm_detail": "No correction data received yet",
-            "ui.datasheet_specifies": "data sheet specifies",
-            "ui.module_help": "GNSS receiver",
-        }
-        english = self.dictionaries["en"]
-        for key, fragment in expected.items():
-            self.assertIn(fragment, english[key], key)
+    def test_login_terms_have_english_translations(self):
+        expected = {"login.code": "Device code", "login.submit": "Sign in",
+                    "login.high_contrast": "High contrast"}
+        for key, value in expected.items():
+            self.assertEqual(self.dictionaries["en"][key], value)
+
+    def test_import_input_labels_use_the_verified_closed_enum(self):
+        with open(os.path.join(ROOT, "src", "94-stakeout-import.js"), encoding="utf-8") as source:
+            text = source.read()
+        self.assertEqual(text.count('tr("stakeout.import_"+key,key)'), 1)
+        suffixes = set(re.findall(r'\binput\("([^"\n]+)"\s*,', text))
+        self.assertEqual(suffixes, {"every", "from", "to"})
+        for language in ("en", "de"):
+            for suffix in suffixes:
+                self.assertTrue(self.dictionaries[language]["stakeout.import_" + suffix])
 
     def test_app_translation_keys_exist_in_both_languages(self):
         with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as source:
@@ -187,43 +165,24 @@ class TestI18nCoverage(unittest.TestCase):
         keys = set(re.findall(r'\btr\(\s*"([^"]+)"', app_source))
         # "quality." and "asset." are prefixes completed at run time.
         keys = {key for key in keys if not key.endswith(".")}
+        # #67 uses these closed enums; check every concrete key instead of the prefix.
+        for prefix, suffixes in {"stakeout.import_": ("every", "from", "to"),
+                                 "stakeout.export_": ("geojson", "csv"),
+                                 "ui.why_step_": ("app", "receiver", "wifi", "caster", "corrections", "accuracy")}.items():
+            if prefix in keys:
+                keys.remove(prefix)
+                keys.update(prefix + suffix for suffix in suffixes)
         self.assertGreater(len(keys), 40)
         for language in ("en", "de"):
             missing = sorted(key for key in keys if key not in self.dictionaries[language])
             self.assertEqual(missing, [], language)
 
-    def test_reverse_lookup_literals_kept_their_translation(self):
-        # These literals were translated only by the removed reverse dictionary lookup
-        # (English value -> key -> German value; the last key wins on duplicates).
-        literals = (
-            "unknown", "label", "Vertical accuracy", "Satellites", "Cancel",
-            "Optimize recording storage", "Download", "e.g. Field road east",
-            "Rename project", "Delete project", "Device functions", "Stream key",
-            "Rotate stream key", "Send", "Restart is being prepared \u2026",
-            "Device is offline \u2014 waiting for it to return \u2026",
-            "Restart successful \u2014 connection restored.",
-            "The device is still restarting. Check Wi-Fi and reload when its network returns.",
-            "Direct web portal", "ground", "Search log", "GNSS module",
-            # Found while checking the app in German: reverse hits beyond the planned 22.
-            "Encrypted pairing", "NMEA over TCP", "Web portal",
-        )
-        self.assertEqual(len(literals), 25)
-        script = "const i=require('./i18n.js');console.log(JSON.stringify(i.v2de));"
-        v2de = json.loads(subprocess.run(
-            ["node", "-e", script], cwd=ROOT, capture_output=True, text=True,
-            check=True).stdout)
-        english, german = self.dictionaries["en"], self.dictionaries["de"]
-        for literal in literals:
-            keys = [key for key, value in english.items() if value == literal]
-            self.assertTrue(keys, literal)
-            self.assertEqual(v2de.get(literal), german[keys[-1]], literal)
-
     def test_app_ui_literals_have_german_text(self):
         with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as source:
             app_source = source.read()
-        # tr("key", "fallback") pairs are translated through the dictionaries.
+        # Dictionary-backed calls, including the #63 setup namespace, carry translated fallbacks.
         app_source = re.sub(
-            r'\btr\(\s*"(?:[^"\\]|\\.)*"\s*,\s*(?:"(?:[^"\\]|\\.)*"|`[^`]*`)', "tr(", app_source)
+            r'\b(?:tr(?:Text)?|setupText)\(\s*"(?:[^"\\]|\\.)*"\s*,\s*(?:"(?:[^"\\]|\\.)*"|`[^`]*`)', "tr(", app_source)
         script = "console.log(JSON.stringify(require('./i18n.js').v2de));"
         v2de = json.loads(subprocess.run(
             ["node", "-e", script], cwd=ROOT, capture_output=True, text=True,
@@ -238,6 +197,9 @@ class TestI18nCoverage(unittest.TestCase):
             if is_ui_prose(value) and value not in ALLOWED_UNTRANSLATED
             and shape(value) not in known)
         self.assertLessEqual(len(ALLOWED_UNTRANSLATED), 15)
+        localized_messages = {text for key, text in self.dictionaries["en"].items()
+                              if key.startswith("login.") and self.dictionaries["de"].get(key) != text}
+        missing = [text for text in missing if text not in localized_messages]
         self.assertEqual(missing, [], "UI literals without a German text")
 
     def test_quantity_forms_have_german_text(self):
@@ -254,75 +216,50 @@ class TestI18nCoverage(unittest.TestCase):
         self.assertGreater(len(forms), 10)
         self.assertEqual(sorted(form for form in forms if form not in v2de), [])
 
-    def test_dynamic_whole_paragraphs_are_marked(self):
-        with open(os.path.join(ROOT, "web.py"), encoding="utf-8") as source:
-            web_source = source.read()
-        for key, source in (
-            ("ui.network_format_help", web_source),
-        ):
-            self.assertIn('data-i18n="%s"' % key, source)
-
     def test_german_time_uses_24_hour_clock(self):
+        # D9: German time, date-time and date never use AM/PM; the date-time reads 25.08.2026 17:04:05.
         script = (
             "const i=require('./i18n.js');"
             "i.setLanguage('de');"
-            "console.log(i.formatTime(new Date('2026-08-25T17:04:05Z')));"
+            "const d=new Date('2026-08-25T17:04:05Z');"
+            "console.log(JSON.stringify([i.formatTime(d),i.formatDateTime(d),i.formatDate(d)]));"
         )
         result = subprocess.run(
             ["node", "-e", script], cwd=ROOT, capture_output=True,
-            text=True, check=True,
+            text=True, check=True, env={**os.environ, "TZ": "UTC"},
         )
-        rendered = result.stdout.strip()
-        self.assertIn("17", rendered)
-        self.assertNotRegex(rendered.lower(), r"\b(am|pm)\b")
+        time_text, date_time, date = json.loads(result.stdout)
+        self.assertIn("17", time_text)
+        for rendered in (time_text, date_time, date):
+            self.assertNotRegex(rendered.lower(), r"\b(am|pm)\b")
+        self.assertIn("17:04:05", date_time)
+        self.assertIn("25.08.2026", date_time)
 
     def test_explicit_keys_can_switch_languages(self):
-        script = r"""
+        script = """
 const i=require('./i18n.js');
-const keys=['ui.ram_free','ui.file_system','ui.tx_power',
-  'ui.uptime','ui.restarts','ui.satellites',
-  'ui.correction_data','ui.height'];
+const keys=['login.code','login.submit','login.code_hint'];
 i.setLanguage('de');
 const german=keys.map(key=>i.t(key));
-const labels=['Satellites','Correction data','Height','Network'].map(value=>i.label(value));
 i.setLanguage('en');
 const english=keys.map(key=>i.t(key));
-console.log(JSON.stringify({english,german,labels}));
+console.log(JSON.stringify({english,german}));
 """
         result = subprocess.run(
-            ["node", "-e", script], cwd=ROOT, capture_output=True,
-            text=True, check=True,
-        )
+            ["node", "-e", script], cwd=ROOT, capture_output=True, text=True, check=True)
         payload = json.loads(result.stdout)
-        self.assertEqual(len(set(payload["german"])), len(payload["german"]))
-        self.assertNotEqual(payload["german"], payload["english"])
-        self.assertEqual(payload["labels"],
-                         ["Satelliten", "Korrekturdaten", "H\u00f6he", "Netz"])
-
+        self.assertEqual(payload["german"][:2], ["Ger\u00e4tecode", "Anmelden"])
+        self.assertEqual(payload["english"][:2], ["Device code", "Sign in"])
+        self.assertNotEqual(payload["german"][2], payload["english"][2])
 
     def test_login_page_uses_explicit_translation_keys(self):
-        with open(os.path.join(ROOT, "web.py"), encoding="utf-8") as handle:
+        with open(os.path.join(ROOT, "ui.py"), encoding="utf-8") as handle:
             source = handle.read()
-        for key in ("ui.secure_field_receiver", "ui.device_access",
-                    "ui.enter_code", "ui.show", "action.login"):
+        for key in ("login.page_title", "login.code", "login.code_hint", "login.show",
+                    "login.submit", "login.high_contrast"):
             self.assertIn('data-i18n="%s"' % key, source)
-
-    def test_all_static_subpages_mark_primary_ui_text(self):
-        with open(os.path.join(ROOT, "web.py"), encoding="utf-8") as handle:
-            source = handle.read()
-        for key in ("ui.diagnostics_title", "ui.download_diagnostics",
-                    "ui.configuration", "ui.device_access",
-                    "ui.wifi_connection", "ui.backup_restore",
-                    "ui.ntrip_caster", "ui.device_label_access",
-                    "ui.direct_portal_detail", "ui.bluetooth_pairing_detail"):
-            self.assertIn('data-i18n="%s"' % key, source)
-
-    def test_status_renderers_translate_labels_explicitly(self):
-        for filename in ("pages.js",):
-            with open(os.path.join(ROOT, filename), encoding="utf-8") as handle:
-                source = handle.read()
-            self.assertIn(".label(", source)
-
+            self.assertIn(key, self.dictionaries["en"])
+            self.assertIn(key, self.dictionaries["de"])
 
 
 if __name__ == "__main__":

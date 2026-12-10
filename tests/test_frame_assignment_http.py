@@ -7,10 +7,10 @@ from unittest import mock
 import support
 from support import cfg, web
 import tracking
-from test_access_v11 import FakeHttpWriter, FakeReader
-from test_frame_assignment import EXAMPLE, RESERVED, FrameFixture, digests
-from test_http_status_matrix import HOST, ORIGIN, _DeviceCase, request
-from test_restore_entry import fix
+from http_request_fixtures import FakeHttpWriter, FakeReader
+from frame_assignment_fixtures import EXAMPLE, RESERVED, FrameFixture, digests
+from http_status_matrix_fixtures import HOST, ORIGIN, _DeviceCase, request
+from restore_entry_fixtures import fix
 
 
 def journal_on_disk(tracker):
@@ -131,7 +131,8 @@ class FrameAssignmentHttpTests(FrameFixture, _DeviceCase):
     def test_preview_assign_and_revoke_over_http(self):
         pid = self.legacy_project()
         shown = self.preview_over_http(pid)
-        self.assertEqual((shown["total"], shown["new_unknown"]), (6, 6))
+        self.assertEqual((shown["total"], shown["new_unknown"],
+                          shown["recorded_frame_count"]), (6, 6, 2))
         self.assertRegex(shown["scope_token"], r"^[0-9a-f]{16}$")
         self.assertIn("tracking_live", shown)
         status, body = self.assign_over_http(pid, shown)

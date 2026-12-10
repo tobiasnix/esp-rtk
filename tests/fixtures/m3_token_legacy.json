@@ -1,0 +1,170 @@
+{
+  "theme_overrides": [
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .tool-card,:root[data-theme=\"high-contrast\"] .metric,:root[data-theme=\"high-contrast\"] .device-links a,:root[data-theme=\"high-contrast\"] .map-workspace",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#52 shared component migration",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .screen-skeleton>span",
+      "body_sha256": "e9bdc4066f3f57737b88a278cdb61191ff9002d2b9257df25f767b5f27e14704",
+      "owner": "#52 shared component migration",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .log-console,:root[data-theme=\"high-contrast\"] .module-console",
+      "body_sha256": "c244af13061023bf422ffe5b79c7bbb55c54fe3848d384bff44193d35fcb3410",
+      "owner": "#71 diagnostics",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .filter-chips button,:root[data-theme=\"high-contrast\"] .segmented button",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#52 shared component migration",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .status-diagnostics,:root[data-theme=\"high-contrast\"] .technical-details,:root[data-theme=\"high-contrast\"] .rtcm-message-row",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#60/#69/#71 split existing shared diagnostics rule on migration",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] progress::-webkit-progress-value",
+      "body_sha256": "48882f991ee1f868cca38c05a1e419c68cdb5103b34ac32e622be587bb3e014d",
+      "owner": "#61 measurement/capacity",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] progress::-moz-progress-bar",
+      "body_sha256": "48882f991ee1f868cca38c05a1e419c68cdb5103b34ac32e622be587bb3e014d",
+      "owner": "#61 measurement/capacity",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .log-entry span,:root[data-theme=\"high-contrast\"] .log-entry b,:root[data-theme=\"high-contrast\"] .log-entry.debug",
+      "body_sha256": "632dffa669222c726a8081cbb12d5e16d51f2eb324e464dd6e5ba1a8fb4ef57e",
+      "owner": "#71 diagnostics",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .log-entry.error",
+      "body_sha256": "6608e5e0d0569d100a92fc9f3801480fd3376493c964578b957ef240861147ec",
+      "owner": "#71 diagnostics",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .log-entry.warn",
+      "body_sha256": "98bc2e8d8c707b614f4ec1bd4e14c17b346c139d18bd33ad445f05a29014ffca",
+      "owner": "#71 diagnostics",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .archive-card",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#64 projects/archive",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .config-review,:root[data-theme=\"high-contrast\"] .config-staged",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#70 configuration/restart",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .config-apply",
+      "body_sha256": "56eaeff1911aae8af93ebb9676b9926aeaf86968380490202d2b050b23f7c4d4",
+      "owner": "#70 configuration/restart",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .archive-entry",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#64 projects/archive",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .project-danger",
+      "body_sha256": "1b55a703b8463de47c567044519b55f7006e1ec29fd252e1ad894bfc46d29562",
+      "owner": "#65 project/map",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ":root[data-theme=\"high-contrast\"] .map-menu",
+      "body_sha256": "bb7c9cf05d35f37780fbda98f6bed44176e81c24bf1137cfb6749c4388a5fccc",
+      "owner": "#65 project/map",
+      "file": "30-m2-1.css"
+    }
+  ],
+  "opacity": [
+    {
+      "selector": ".stakeout-map .stakeout-track",
+      "body_sha256": "0a77f02eb2928ad389b20109d67a332d0fb429bd7d271fb4b512ba73aef71b26",
+      "owner": "#68 SVG track graphic only",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ".imagery-on .map-grid",
+      "body_sha256": "9a40374d025df1c208c96528d7af5369da02f5235b26c74ab23a345ec0f0a888",
+      "owner": "#65 decorative map grid only",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ".stakeout-map.stale .map-position,.stakeout-map .map-position.stale",
+      "body_sha256": "59370c37a68c45552fd3d3ff09ffe47c9faf1b9dd77b9768afe5123e10e3e2ae",
+      "owner": "#68 existing stale guide",
+      "file": "30-m2-1.css"
+    },
+    {
+      "selector": ".stakeout-actions[data-stale=\"true\"] [data-stakeout-actions]",
+      "body_sha256": "541964fc246f59f0308dfb292fb441dcff849fd1e238144871ecbe674176e937",
+      "owner": "#68 existing stale guide",
+      "file": "30-m2-1.css"
+    }
+  ],
+  "literal_exceptions": [
+    {
+      "file": "30-m2-1.css",
+      "selector": ".qr-bg",
+      "property": "fill",
+      "value": "#fff",
+      "body_sha256": "045537067caa6e19d4e4fe1b101bcb9f522079b4855e86202c84bd7f5e0410b1",
+      "owner": "fixed white QR quiet background for scanability"
+    },
+    {
+      "file": "30-m2-1.css",
+      "selector": ".qr-modules",
+      "property": "fill",
+      "value": "#000",
+      "body_sha256": "8572eb884cf6db128d9592c16475d3511b05e576478f50648e8d6ced2353cd22",
+      "owner": "fixed black QR modules for scanability"
+    }
+  ],
+  "alias_limits": {
+    "--bg": 1,
+    "--surface-2": 10,
+    "--ink": 60,
+    "--muted": 54,
+    "--line": 84,
+    "--action-ink": 2,
+    "--ok": 33,
+    "--warn": 33,
+    "--critical": 32,
+    "--critical-ink": 1,
+    "--shadow": 6,
+    "--r-sm": 29,
+    "--r-md": 16,
+    "--r-lg": 7,
+    "--s1": 36,
+    "--s2": 182,
+    "--s3": 121,
+    "--s4": 52,
+    "--s5": 12,
+    "--s6": 10,
+    "--warn-soft": 1,
+    "--hero": 3,
+    "--on-hero": 3,
+    "--hero-muted": 4
+  }
+}

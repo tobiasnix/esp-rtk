@@ -1,65 +1,73 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Lead code on the MicroPython board in the Raw-REPL. Use: python3 mpexec.py "<code>" [port] [--nowait] --nowait to send code without waiting for output. Needy for everything that tears away the board: machine.bootloader(), machine.reset(). --timeout N seconds waiting for output (standard 15). Longer running code: measurement series, recordings. --keep Board then do NOT restart, but leave it in the REPL. Attention: then it is not reachable until the watchdog closes. Without --keep the board restarts after output - the Raw-REPL holds the application, and a stopped device does not have WLAN, BLE or AP.
-"""
+"""Execute Python code on the board through USB raw REPL.
+
+Usage: python3 mpexec.py CODE PORT [--timeout SEC] [--keep]
+       python3 mpexec.py CODE PORT --nowait
+
+PORT is required; auto explicitly requests discovery. Normal execution waits
+for output and restarts the application. --keep leaves it paused until the
+watchdog resets it. --nowait submits reset/bootloader commands without waiting
+and cannot be combined with --keep or --timeout."""
+import argparse
 import sys
 import time
 
 from rawrepl import RawRepl, with_retry
 
+OUTPUT_TIMEOUT_S = 15  # Default deadline for short interactive commands.
+CONNECTION_ATTEMPTS = 3  # Consecutive commands may arrive while the board reboots.
+SUBMISSION_SETTLE_S = 0.5  # Give reset/bootloader commands time to consume their input before close.
 
-def main():
-    opts = [a for a in sys.argv[1:] if a.startswith("--")]
-    args = []
-    skip_next = False
-    for i, a in enumerate(sys.argv[1:]):
-        if skip_next:
-            skip_next = False
-            continue
-        if a == "--timeout":
-            skip_next = True          # the value belongs to the option
-            continue
-        if not a.startswith("--"):
-            args.append(a)
-    if not args:
-        sys.exit(__doc__)
-    code = args[0]
-    port = args[1] if len(args) > 1 else None
-    nowait = "--nowait" in opts
+
+def _main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("code")
+    parser.add_argument("port", help="serial port, or auto to request discovery")
+    parser.add_argument("--nowait", action="store_true")
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--keep", action="store_true")
+    args = parser.parse_args(argv)
+    if args.nowait and (args.timeout is not None or args.keep):
+        parser.error("--nowait cannot be combined with --timeout or --keep")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    code, port, nowait = args.code, args.port, args.nowait
 
     if nowait:
         def operation(repl):
             repl.send_nowait(code)
-            time.sleep(0.5)
+            time.sleep(SUBMISSION_SETTLE_S)
             print("submitted (--nowait): %s" % code.replace("\n", " "))
         # No leave_raw after that - the board is gone anyway.
         repl = None
         try:
-            repl = RawRepl(port).connect_raw()
+            repl = RawRepl(port)
+            repl.connect_raw()
             operation(repl)
         finally:
             if repl:
                 repl.close()
         return
 
-    timeout = 15
-    for o in opts:
-        if o.startswith("--timeout"):
-            teile = o.split("=", 1)
-            if len(teile) == 2:
-                timeout = int(teile[1])
-            elif "--timeout" in sys.argv:
-                i = sys.argv.index("--timeout")
-                if i + 1 < len(sys.argv):
-                    timeout = int(sys.argv[i + 1])
+    timeout = args.timeout if args.timeout is not None else OUTPUT_TIMEOUT_S
 
-    # Several attempts: since the tools restart the board at the end, an immediately
-    # following call can hit the boot process, and a Ctrl-C fizzles while running up.
+    # A consecutive tool invocation can overlap the board's restart.
+    # Retry transport failures while it returns to the raw REPL.
     output = with_retry(lambda r: r.ex(code, timeout), port=port,
-                         versuche=3, name="mpexec",
-                         restart="--keep" not in opts)
+                         attempts=CONNECTION_ATTEMPTS, name="mpexec",
+                         restart=not args.keep)
     sys.stdout.write(output.decode("utf-8", "replace"))
 
 
+def main(argv=None):
+    try:
+        result = _main(argv)
+        return 0 if result is None else result
+    except (RuntimeError, OSError, ValueError) as exc:
+        print("mpexec failed: %s" % exc, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,95 +1,54 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Stakeout session: target selection, guidance states, motion."""
+
+from stakeout_session_fixtures import (
+    FINGERPRINT,
+    GST_SENTENCE,
+    HEADER,
+    LONG_FLOAT,
+    NO_FIX_VIEW,
+    P1,
+    P2,
+    PROJECT,
+    SESSION_REASONS,
+    STATS,
+    SessionCase,
+    WindowCase,
+    assert_packet_keys,
+    device_bytes,
+    east_e8,
+    fix_at,
+    judged,
+    north_e8,
+    on_p2
+)
 import builtins
 import inspect
-import json
 import os
 import re
 import unittest
 from unittest import mock
 
-import support  # noqa: F401  (installs the MicroPython stubs)
+import support
 import cfg_logging
 import geo
 import state
 import stakeout_session
 import tracking
-from cfg import CONFIG, FIX_STATUS
+from cfg import CONFIG
 from wrap_clock import WrapClock
 
-PROJECT = "p-0001"
-FINGERPRINT = 1760000000
-P2 = {"tid": "so-3a4739b9/2/1", "set_id": "so-3a4739b9", "part_id": "so-3a4739b9/2", "seq": 1,
-      "name": "Point 2", "lat_e8": 5100000027, "lon_e8": 999999943, "alt_import": 412300}
-P1 = dict(P2, tid="so-3a4739b9/1/1", part_id="so-3a4739b9/1", name="Point 1")
 # Metres per degree at 51 degrees (geo.local_scale), for building rover offsets.
-M_PER_DEG_LAT, M_PER_DEG_LON = geo.local_scale(51.0)
 
 
-def north_e8(metres):
-    return int(round(metres / M_PER_DEG_LAT * geo.COORD_SCALE))
 
 
-def east_e8(metres):
-    return int(round(metres / M_PER_DEG_LON * geo.COORD_SCALE))
 
 
-def fix_at(lat_e8, lon_e8, utc="120000.00", qual=4, gst=True):
-    fix = {"utc": utc, "lat_e8": lat_e8, "lon_e8": lon_e8, "alt_mm": 412300, "alt": 412.3,
-           "qual": qual, "fix_status_text": FIX_STATUS.get(qual, "UNKNOWN"), "sats": 20,
-           "hdop": 0.6, "correction_age_sec": 1.0}
-    if isinstance(lat_e8, int) and isinstance(lon_e8, int):
-        fix["lat"] = lat_e8 / geo.COORD_SCALE
-        fix["lon"] = lon_e8 / geo.COORD_SCALE
-    if gst:
-        fix["receiver_accuracy"] = {"horizontal_sigma_m": 0.01, "altitude_sigma_m": 0.02}
-    return fix
 
 
-def judged(fix):
-    return fix, tracking.quality_check(fix), False
 
 
-class SessionCase(unittest.TestCase):
-    """A fresh session, a WrapClock, saved CONFIG values and the default
-    status hook (every target open; web replaces it) for every test."""
-
-    def setUp(self):
-        self.clock = WrapClock()
-        for patcher in (mock.patch.object(stakeout_session, "time", self.clock),
-                        mock.patch.object(stakeout_session, "status_lookup",
-                                          stakeout_session.open_status)):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        config = mock.patch.dict(CONFIG, {"stakeout_tolerance_m": 0.1,
-                                          "stakeout_fine_radius_m": 5.0,
-                                          "measurement_quality_window_samples": 5})
-        config.start()
-        self.addCleanup(config.stop)
-        self.session = stakeout_session.StakeoutSession()
-        self.seq = 0
-        self.rev = 0
-        self.published_ms = None
-
-    def push(self, session, fix, now_ms, pending=False, enrich=False, published_ms=None):
-        """Call on_fix the way AppState does: a new publication or its enrichment."""
-        self.clock.advance(self.clock.ticks_diff(now_ms, self.clock.ticks_ms()))
-        if enrich:
-            self.rev += 1
-            if published_ms is None:
-                published_ms = self.published_ms
-        else:
-            self.seq += 1
-            published_ms = now_ms
-            self.published_ms = now_ms
-        session.on_fix(fix, tracking.quality_check(fix), pending, published_ms,
-                       self.seq, self.rev)
-
-    def view(self, session, now_ms, fresh=True):
-        return session.guidance(now_ms, fresh, self.seq, self.rev)
-
-    def select(self, target=P2):
-        return self.session.select(PROJECT, FINGERPRINT, dict(target))
 
 
 class TestGeometry(SessionCase):
@@ -366,37 +325,8 @@ class TestGeometry(SessionCase):
         self.assertIsInstance(stakeout_session.session, stakeout_session.StakeoutSession)
 
 
-def on_p2(north_m=0.0, east_m=0.0, **kwargs):
-    """A rover fix ``north_m``/``east_m`` from P2 (positive = north/east of it)."""
-    return fix_at(P2["lat_e8"] + north_e8(north_m), P2["lon_e8"] + east_e8(east_m), **kwargs)
 
 
-class WindowCase(SessionCase):
-    """Feeds epochs with rising utc; every fed fix is a fresh dict."""
-
-    def setUp(self):
-        super().setUp()
-        self.epoch_index = 0
-
-    def feed(self, session, fixes, start_ms=1000, step_ms=1000):
-        """Publish ``fixes`` one epoch each; returns the time for the next epoch."""
-        now_ms = start_ms
-        for fix in fixes:
-            self.epoch_index += 1
-            self.push(session, dict(fix, utc="1200%02d.00" % self.epoch_index), now_ms)
-            now_ms += step_ms
-        return now_ms
-
-    def have(self, now_ms):
-        return self.view(self.session, now_ms)["window"]["have"]
-
-    def reach_ready(self, north_m=0.08, start_ms=1000):
-        """Five epochs ``north_m`` from P2; returns the time of the last one."""
-        self.select()
-        next_ms = self.feed(self.session, [on_p2(north_m)] * 5, start_ms)
-        last_ms = next_ms - 1000
-        self.assertEqual(self.view(self.session, last_ms)["state"], "ready")
-        return last_ms
 
 
 class TestWindow(WindowCase):
@@ -598,11 +528,11 @@ class TestWindow(WindowCase):
                  ("stakeout_tolerance_m", 0.09, "settling", ["config_changed"], 5),
                  ("measurement_quality_window_samples", 10, "settling", ["config_changed"], 10),
                  ("measurement_max_hdop", 1.0, "settling", ["config_changed"], 5))
-        for key, value, state, reasons, need in cases:
+        for key, value, session_state, reasons, need in cases:
             saved = CONFIG[key]
             CONFIG[key] = value
             view = self.view(self.session, now_ms)
-            self.assertEqual((view["state"], view["reasons"]), (state, reasons), key)
+            self.assertEqual((view["state"], view["reasons"]), (session_state, reasons), key)
             self.assertEqual(view["window"], {"have": 0, "need": need, "spread_m": None}, key)
             self.assertEqual(view["dist_m"], 0.08, key)
             self.assertEqual(self.session.window_fixes(), [], key)
@@ -793,62 +723,25 @@ class TestRelease(WindowCase):
 
 
 # The keys of the live packet on each level (Task 8).
-PACKET_KEYS = {"schema", "device_time", "fix_seq", "fix_rev", "fix_age_ms", "stale",
-               "position", "corrections", "gate", "motion", "header", "target", "guidance"}
-POSITION_KEYS = {"lat_e8", "lon_e8", "alt_mm", "qual", "fix_status_text", "sats", "hdop",
-                 "correction_age_sec", "gst_h_sigma_m", "gst_v_sigma_m"}
-CORRECTIONS_KEYS = {"ntrip_state", "rtcm_age_sec", "link"}
-GATE_KEYS = {"accepted", "reasons"}
-MOTION_KEYS = {"speed_mps", "course_deg", "valid"}
-HEADER_KEYS = {"access_state", "storage_level"}
-TARGET_KEYS = {"tid", "lat_e8", "lon_e8", "status"}
-GUIDANCE_KEYS = {"state", "dn_m", "de_m", "dist_m", "bearing_deg", "tolerance_m",
-                 "fine_radius_m", "window", "reasons"}
-WINDOW_KEYS = {"have", "need", "spread_m"}
-HEADER = {"access_state": "ONLINE", "storage_level": "ok"}
-STATS = {"access_state": "ONLINE", "ntrip_state": "streaming", "uptime_sec": 5}
-NO_FIX_VIEW = {"fix_status_text": "NO_FIX", "qual": 0, "sats": 0, "fix_age_ms": None,
-               "fix_seq": 0, "fix_rev": 0, "stale": False, "pending_gst": False}
 # Every reason the session can report as guidance.reasons (one at a time).
-SESSION_REASONS = {"awaiting_fix", "outside_tolerance", "gate_rejected", "gst_pending",
-                   "config_changed", "session_error", "mean_outside_tolerance",
-                   "horizontal_spread_too_high"}
 # A float with the longest ujson form the packet can carry.
-LONG_FLOAT = -1.234567e-05
 
 
-def device_bytes(packet):
-    """The packet as the device serialises it: ujson separators, UTF-8."""
-    return len(json.dumps(packet, ensure_ascii=False).encode())
 
 
-def assert_packet_keys(case, packet, target, position):
-    case.assertEqual(set(packet), PACKET_KEYS)
-    case.assertEqual(set(packet["corrections"]), CORRECTIONS_KEYS)
-    case.assertEqual(set(packet["gate"]), GATE_KEYS)
-    case.assertEqual(set(packet["motion"]), MOTION_KEYS)
-    case.assertEqual(set(packet["header"]), HEADER_KEYS)
-    case.assertEqual(set(packet["guidance"]), GUIDANCE_KEYS)
-    case.assertEqual(set(packet["guidance"]["window"]), WINDOW_KEYS)
-    if target:
-        case.assertEqual(set(packet["target"]), TARGET_KEYS)
-    else:
-        case.assertIsNone(packet["target"])
-    if position:
-        case.assertEqual(set(packet["position"]), POSITION_KEYS)
-    else:
-        case.assertIsNone(packet["position"])
 
 
 class TestLivePacket(WindowCase):
     """StakeoutSession.live_packet: the body of GET /api/stakeout/live."""
 
-    def fix_view(self, fix, stale=False, age_ms=320, pending=False, held=None):
+    def fix_view(self, fix, stale=False, age_ms=320, pending=False, held=None, previous=None):
         """fix as web.current_fix_view reports it for the session's (seq, rev)."""
         view = dict(fix, fix_seq=self.seq, fix_rev=self.rev, fix_age_ms=age_ms,
                     stale=stale, pending_gst=pending)
         if pending:
             view["held_receiver_accuracy"] = held
+        if previous is not None:
+            view["previous_receiver_accuracy"] = previous
         return view
 
     def packet(self, view, now_ms, stale=None, link="ok", recording=False, quality=None,
@@ -872,7 +765,8 @@ class TestLivePacket(WindowCase):
         self.assertEqual(packet["position"], {
             "lat_e8": fix["lat_e8"], "lon_e8": fix["lon_e8"], "alt_mm": 412300, "qual": 4,
             "fix_status_text": "RTK_FIXED", "sats": 20, "hdop": 0.6,
-            "correction_age_sec": 1.0, "gst_h_sigma_m": 0.01, "gst_v_sigma_m": 0.02})
+            "correction_age_sec": 1.0, "gst_h_sigma_m": 0.01, "gst_v_sigma_m": 0.02,
+            "accuracy_age_ms": 320})
         self.assertEqual(packet["corrections"],
                          {"ntrip_state": "streaming", "rtcm_age_sec": 0.8, "link": "ok"})
         self.assertEqual(packet["gate"], {"accepted": True, "reasons": []})
@@ -906,13 +800,45 @@ class TestLivePacket(WindowCase):
         own = self.packet(self.fix_view(on_p2(), pending=True, held=held), now_ms)["position"]
         self.assertEqual((own["gst_h_sigma_m"], own["gst_v_sigma_m"]), (0.01, 0.02))
 
+    def test_accuracy_age_of_the_epochs_own_gst_is_the_fix_age(self):
+        now_ms = self.reach_ready(0.0)
+        position = self.packet(self.fix_view(on_p2(), age_ms=320), now_ms)["position"]
+        self.assertEqual(position["accuracy_age_ms"], 320)
+
+    def test_accuracy_age_of_a_held_gst_is_the_previous_estimate_age(self):
+        now_ms = self.reach_ready(0.0)
+        held = {"utc": "120000.00", "horizontal_sigma_m": .01, "altitude_sigma_m": .02}
+        view = self.fix_view(on_p2(gst=False), pending=True, held=held,
+                             previous=dict(held, age_ms=1600))
+        position = self.packet(view, now_ms)["position"]
+        self.assertEqual(position["accuracy_age_ms"], 1600)
+        self.assertEqual((position["gst_h_sigma_m"], position["gst_v_sigma_m"]), (.01, .02))
+
+    def test_accuracy_age_is_null_when_unknown(self):
+        now_ms = self.reach_ready(0.0)
+        held = {"utc": "120000.00", "horizontal_sigma_m": .01, "altitude_sigma_m": .02}
+        bare = on_p2(gst=False)
+        no_utc = {"horizontal_sigma_m": .01, "altitude_sigma_m": .02}
+        cases = {
+            "no accuracy": self.fix_view(bare),
+            "held without previous": self.fix_view(bare, pending=True, held=held),
+            "held of another epoch": self.fix_view(
+                bare, pending=True, held=held, previous=dict(held, utc="115959.00", age_ms=900)),
+            "held without utc": self.fix_view(
+                bare, pending=True, held=no_utc, previous=dict(no_utc, age_ms=900)),
+            "own gst of a stale fix": self.fix_view(on_p2(), stale=True),
+        }
+        for name, view in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.packet(view, now_ms)["position"]["accuracy_age_ms"])
+
     def spec_guidance(self):
         return {"state": "settling", "dn_m": 0.3, "de_m": -0.29, "dist_m": 0.42,
                 "bearing_deg": 316.0, "tolerance_m": 0.1, "fine_radius_m": 5.0,
                 "window": {"have": 3, "need": 5, "spread_m": 0.012}, "reasons": []}
 
     def test_size_budget_in_device_bytes(self):
-        # The example values of spec section 8 (E6: at most 900 bytes).
+        # The example values of spec section 8 (E6: at most 930 bytes, #122 R-281).
         target = dict(P2, tid="so-3f9a1c2b/1/3", lat_e8=5100009261, lon_e8=999999552)
         self.session.select(PROJECT, FINGERPRINT, target)
         fix = dict(fix_at(5100008991, 1000000012), alt_mm=412345, sats=21,
@@ -922,7 +848,7 @@ class TestLivePacket(WindowCase):
             packet = self.packet(view, 1000)
         self.assertEqual(packet["device_time"], 1760000123)
         self.assertEqual(packet["guidance"]["window"]["have"], 3)
-        self.assertLessEqual(device_bytes(packet), 900)
+        self.assertLessEqual(device_bytes(packet), 930)
         # The worst case (E6: at most 1400 bytes): every gate reason, the
         # longest session reasons, extreme numbers and the longest tid.
         target = dict(P2, tid="so-ffffffff/500/2000", lat_e8=-9000000000,
@@ -1076,7 +1002,6 @@ class TestLivePacket(WindowCase):
         self.assertEqual(seen, [(PROJECT, P2["tid"]), (None, P1["tid"])])
 
 
-GST_SENTENCE = {"source": "NMEA_GST", "horizontal_sigma_m": 0.01, "altitude_sigma_m": 0.02}
 
 
 class TestStateHook(unittest.TestCase):

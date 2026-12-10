@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
+
+from support import FakeStreamWriter
 import asyncio
 import os
 import tempfile
@@ -14,15 +17,7 @@ from tracking import Tracker
 
 class TestBenchmarkExportLoad(unittest.IsolatedAsyncioTestCase):
     async def test_restart_export_loads_cooperatively_and_preserves_integrity(self):
-        class Writer:
-            def __init__(self):
-                self.buf = bytearray()
-
-            def write(self, data):
-                self.buf.extend(data)
-
-            async def drain(self):
-                pass  # Fast sockets need not yield in MicroPython.
+        ResponseWriter = FakeStreamWriter
 
         with tempfile.TemporaryDirectory() as tmp:
             prefix = os.path.join(tmp, 'benchmark')
@@ -34,7 +29,7 @@ class TestBenchmarkExportLoad(unittest.IsolatedAsyncioTestCase):
                 tracker.add_vertex(parallel_benchmark._synthetic_fix(index), source='automatic')
             await tracker.compact_async()
             tracker.point_store.close()
-            writer, turns = Writer(), []
+            writer, turns = ResponseWriter(), []
 
             async def another_service():
                 while True:

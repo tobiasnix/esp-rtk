@@ -10,7 +10,7 @@ from unittest import mock
 from support import web, state  # noqa: F401  (support sets up the MicroPython shims)
 import tracking
 from tracking import Tracker, StorageBusy
-from test_tracking import FIX
+from fakes import FIX
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -327,6 +327,43 @@ class TestMaintenanceGuard(GuardTestCase):
             self.assertEqual(self.app.maintenance_reason, "parent")
         self.assertEqual(self.app._maintenance, [])
         self.assertEqual(t._maintenance_depth, 0)
+
+    async def test_published_is_set_only_after_the_progress_was_written(self):
+        """rc21 C2: published turns true right after this guard wrote its own progress;
+        a failing progress update, a refusal before it and a guard without progress
+        leave it false."""
+        t = self.t
+        progress = {"operation": "compact", "state": "running", "error": None}
+        guard = t.maintenance("tracking_storage", progress)
+        self.assertIs(guard.published, False)
+        seen = []
+        watching = mock.MagicMock(update=mock.Mock(side_effect=lambda fields: seen.append(
+            guard.published)))
+        with mock.patch.object(t, "operation_progress", watching):
+            async with guard:
+                self.assertEqual(seen, [False])
+                self.assertIs(guard.published, True)
+        self.assertIs(guard.published, True)
+        # The failing progress update of the existing tests: never published.
+        failing = mock.MagicMock(update=mock.Mock(side_effect=RuntimeError("boom")))
+        guard = t.maintenance("x", {"state": "running"})
+        with mock.patch.object(t, "operation_progress", failing):
+            with self.assertRaises(RuntimeError):
+                async with guard:
+                    self.fail("entered after a failed progress update")
+        self.assertIs(guard.published, False)
+        # A refusal before anything changed, and a guard without progress.
+        t._install_pending = True
+        guard = t.maintenance("tracking_storage", progress)
+        try:
+            with self.assertRaises(StorageBusy):
+                async with guard:
+                    self.fail("entered while an installation is pending")
+        finally:
+            t._install_pending = False
+        self.assertIs(guard.published, False)
+        async with t.maintenance("tracking_storage") as guard:
+            self.assertIs(guard.published, False)
 
     async def test_cancel_while_waiting_for_readers_unlocks(self):
         t = self.t

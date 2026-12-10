@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Versioned device telemetry in the existing NMEA stream."""
-import time
 import uasyncio as asyncio
 
+from fsutil import xor_checksum as _xor_checksum
 from cfg import CONFIG, log
 from state import NTRIP_STATES, app, shutdown_event
 
 
 def xor_checksum(payload):
-    value = 0
-    for char in payload:
-        value ^= ord(char)
-    return "%02X" % value
+    return "%02X" % _xor_checksum(payload)
 
 
 def _field(value):

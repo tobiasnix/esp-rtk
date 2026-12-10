@@ -4,7 +4,24 @@
 401 means "no valid session" (sign in again), 403 means "session valid, but the
 CSRF token or the Origin was rejected" (the session lives on).
 """
-import ast
+
+from http_status_matrix_fixtures import (
+    FOREIGN,
+    JSON_EXPECTED,
+    JSON_ROUTES,
+    LOGIN_PAGES,
+    PUBLIC,
+    SESSION_ROUTE,
+    SIGN_IN,
+    TEXT_401,
+    _DeviceCase,
+    answer,
+    header_value,
+    literal_owners,
+    request,
+    writes
+)
+from host_fakes import temporary_directory
 import asyncio
 import copy
 import json
@@ -18,117 +35,22 @@ from support import access, cfg, state, web
 import tracking
 import web_routing
 from source_checks import source_tree
-from test_access_v11 import FakeReader, http_request
-from test_tracking import FIX
-
-HOST = "rtk-d4e5f6.local"
-ORIGIN = "http://" + HOST
-FOREIGN = "http://evil.example"
-SIGN_IN = {"error": "admin_session_required", "message": "Administrator sign-in required."}
-SAVE_TEXT = b"Configuration access expired or invalid. Open /setup and sign in again."
-
-PROBES = {"/generate_204", "/gen_204", "/hotspot-detect.html", "/library/test/success.html",
-          "/ncsi.txt", "/connecttest.txt", "/redirect"}
-PUBLIC = {"/ui", "/api/access", "/api/captive", "/qr.js", "/i18n.js", "/base.css",
-          "/pages.css", "/pages.js", "/app.css", "/app.js"} | PROBES
-LOGIN_PAGES = {"/", "/ui-v2", "/setup", "/label", "/diagnostics"}   # 401 + HTML sign-in page
-TEXT_401 = {"/rtcm", "/errors"}                                    # 401 text/plain
-SESSION_ROUTE, SAVE_ROUTE = "/api/session", "/save"
-JSON_ROUTES = set(web_routing.ROUTES) - PUBLIC - LOGIN_PAGES - TEXT_401 - {SESSION_ROUTE, SAVE_ROUTE}
-JSON_EXPECTED = {  # explicit, so a new route must be classified here (#20a, #24, WP2, #27, WP4)
-    "/api/label", "/api/ui/live", "/api/events", "/api/diagnostics", "/api/field-diagnostics",
-    "/api/field-diagnostics/export", "/api/wifi-scan", "/api/config-result",
-    "/api/config/backup", "/status", "/health", "/api/log", "/api/parallel-benchmark",
-    "/api/parallel-benchmark/export", "/api/config/restore", "/api/config/apply",
-    "/api/ble-maintenance", "/api/stream-token/rotate", "/api/reboot", "/api/config",
-    "/api/measurement-gate", "/api/field-setup", "/api/tcp-auth", "/gnss",
-    "/api/gnss-command", "/api/tracking", "/api/tracking/import", "/api/tracking/export",
-    "/api/tracking/line", "/api/tracking/map", "/api/stakeout", "/api/stakeout/import",
-    "/api/stakeout/settings", "/api/stakeout/live", "/api/stakeout/progress",
-    "/api/stakeout/export"}
+from http_request_fixtures import FakeReader
+from fakes import FIX
 
 
-def request(method, path, cookie=None, csrf=None, origin=ORIGIN, body=b"{}", length=None):
-    """(status, head, body) of one request through the dispatcher.
-
-    length overrides the declared Content-Length (for the body limit).
-    """
-    lines = ["%s %s HTTP/1.0" % (method, path), "Host: " + HOST,
-             "Content-Type: application/json"]
-    if origin:
-        lines.append("Origin: " + origin)
-    if cookie:
-        lines.append("Cookie: " + cookie)
-    if csrf:
-        lines.append("X-CSRF-Token: " + csrf)
-    if method in ("GET", "HEAD"):
-        body = b""
-    else:
-        lines.append("Content-Length: %d" % (len(body) if length is None else length))
-    return answer(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
 
 
-def answer(raw):
-    """(status, head, body) of the dispatcher's answer to the raw request bytes."""
-    head, _sep, payload = http_request(raw).partition(b"\r\n\r\n")
-    return int(head.split(b" ", 2)[1]), head, payload
 
 
-def header_value(head, name):
-    """Value of header *name* in the answer head, or None."""
-    prefix = name.lower().encode() + b":"
-    for line in head.split(b"\r\n")[1:]:
-        if line.lower().startswith(prefix):
-            return line.split(b":", 1)[1].strip().decode()
-    return None
 
 
-def writes():
-    """Every (path, method) pair that changes state, except the sign-in itself."""
-    return sorted((path, method) for path, policy in web_routing.ROUTES.items()
-                  for method in policy[0] if method in ("POST", "PUT", "DELETE")
-                  and (path, method) != (SESSION_ROUTE, "POST"))
 
 
-def literal_owners(tree, text):
-    """Names of the innermost functions that contain the string literal *text*."""
-    owners = set()
-
-    def visit(node, owner):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            owner = node.name
-        elif isinstance(node, ast.Constant) and node.value == text:
-            owners.add(owner)
-        for child in ast.iter_child_nodes(node):
-            visit(child, owner)
-
-    visit(tree, None)
-    return owners
 
 
-class _DeviceCase(unittest.TestCase):
-    """A signed-out device with a known identity, reached on its STA address."""
 
-    def setUp(self):
-        access.reset()
-        self.old_identity = state.app.identity
-        self.old_sta = state.app.stats.get("sta_ip")
-        state.app.identity = {
-            "device_id": "A1B2C3D4E5F6", "display_name": "RTK-D4E5F6",
-            "ble_name": "RTK-D4E5F6", "hostname": "rtk-d4e5f6",
-            "device_code": "ABCDEF123456",
-        }
-        state.app.stats["sta_ip"] = "203.0.113.20"
 
-    def tearDown(self):
-        access.reset()
-        state.app.identity = self.old_identity
-        state.app.stats["sta_ip"] = self.old_sta
-
-    def login(self):
-        session, error = access.login("ABCDEF123456", "ABCDEF123456", "203.0.113.9")
-        self.assertIsNone(error)
-        return "rtk_session=" + session["token"], session["csrf"], session["token"]
 
 
 class TestAuthStatusMatrix(_DeviceCase):
@@ -146,10 +68,7 @@ class TestAuthStatusMatrix(_DeviceCase):
 
     def assert_refusal(self, reply, status, code, path):
         self.assertEqual(reply[0], status, (path, reply[0], reply[2][:200]))
-        if path == SAVE_ROUTE:
-            self.assertIn(b"Content-Type: text/plain", reply[1], path)
-        else:
-            self.assertEqual(json.loads(reply[2])["error"], code, path)
+        self.assertEqual(json.loads(reply[2])["error"], code, path)
 
     def test_every_route_is_classified(self):
         self.assertEqual(JSON_ROUTES, JSON_EXPECTED)
@@ -179,11 +98,7 @@ class TestAuthStatusMatrix(_DeviceCase):
             with self.subTest(path=path, method=method):
                 status, head, body = request(method, path)
                 self.assertEqual(status, 401, body[:200])
-                if path == SAVE_ROUTE:
-                    self.assertIn(b"Content-Type: text/plain", head)
-                    self.assertEqual(body, SAVE_TEXT)
-                else:
-                    self.assertEqual(json.loads(body), SIGN_IN)
+                self.assertEqual(json.loads(body), SIGN_IN)
         self.assert_no_side_effects(guards)
 
     def test_writes_with_a_session_but_no_or_wrong_csrf_are_403_csrf_rejected(self):
@@ -365,7 +280,7 @@ class TestDomainStatusMatrix(_DeviceCase):
             self.assertEqual((status, body["error"]), (503, "storage_busy"))
 
     def test_archive_reserve_refusal_is_507_and_keeps_the_project(self):
-        folder = tempfile.mkdtemp(prefix="reserve-http-")
+        folder = temporary_directory(self, prefix="reserve-http-")
         self.addCleanup(shutil.rmtree, folder, True)
         tracker = tracking.Tracker(os.path.join(folder, "survey"))
         self.addCleanup(tracker._sync_journal, True)
@@ -409,11 +324,11 @@ class TestMeasurementDefaultsStatusMatrix(_DeviceCase):
 
         async def no_reboot():
             pass
-        reboot = mock.patch.object(web, "do_soft_reboot_deferred", no_reboot)
-        reboot.start()
-        self.addCleanup(reboot.stop)
+        self.reboot_patch = mock.patch.object(web, "do_soft_reboot_deferred", no_reboot)
+        self.reboot_patch.start()
+        self.addCleanup(self.reboot_patch.stop)
         self.cwd = os.getcwd()
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-24b-matrix-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-24b-matrix-")
         os.chdir(self.tmp)
         self.saved = dict(cfg.CONFIG)
         self.saved_access_state = state.app.stats.get("access_state")
@@ -479,6 +394,68 @@ class TestMeasurementDefaultsStatusMatrix(_DeviceCase):
         self.assertEqual((status, payload), (413, b"Request body is too large."))
         self.assertEqual(cfg.CONFIG["wifi_ssid"], "Old")
 
+    def test_restarting_requests_refuse_storage_maintenance_without_side_effects(self):
+        self.assertTrue(cfg.stage_config({"wifi_ssid": "Staged"})["restart_required"])
+        before = cfg.staged_config()
+        backup = web.config_backup()
+        survey = tracking.Tracker(os.path.join(self.tmp, "survey"))
+        self.addCleanup(survey._sync_journal, True)
+        self.addCleanup(survey.point_store.close)
+        survey.storage_busy = True
+        with mock.patch.object(web, "tracker", survey), \
+                mock.patch.object(web, "do_soft_reboot_deferred", new_callable=mock.AsyncMock) as reboot:
+            for path, payload in (("/api/config/apply", {}), ("/api/config/restore", backup),
+                                  ("/api/reboot", {"apply_id": "abcde123"})):
+                with self.subTest(path=path):
+                    status, body = self.call("POST", path, payload)
+                    self.assertEqual((status, body.get("error")), (409, "storage_busy"))
+            status, _head, body = self.call_raw("POST", "/save", b"wifi_ssid=Legacy")
+            self.assertEqual(status, 404)
+            self.assertIn(b"Not found.", body)
+            reboot.assert_not_called()
+            self.assertEqual(cfg.staged_config(), before)
+            self.assertEqual(cfg.CONFIG["wifi_ssid"], "Old")
+            self.assertFalse(cfg.pending_config_active())
+
+            survey.storage_busy = False
+            status, body = self.call("POST", "/api/config/apply", {"apply_id": "abcde123"})
+            self.assertEqual((status, body.get("apply_id")), (202, "abcde123"))
+            reboot.assert_called_once_with()
+
+    def test_shutdown_rejects_new_writes_during_restart_grace_period(self):
+        with mock.patch.object(web.shutdown_event, "is_set", return_value=True):
+            status, body = self.call("POST", "/api/config/apply")
+            self.assertEqual((status, body.get("error")), (503, "restarting"))
+            self.assertEqual(self.call("GET", "/api/config")[0], 200)
+
+    def test_deferred_restart_waits_for_storage_that_started_after_acceptance(self):
+        self.reboot_patch.stop()
+
+        class Storage:
+            busy = False
+
+            def maintenance_active(self):
+                return self.busy
+
+        storage = Storage()
+        events = []
+
+        async def sleep(seconds):
+            events.append(seconds)
+            if seconds == 4:
+                storage.busy = True
+            elif seconds == 0.1:
+                storage.busy = False
+
+        with mock.patch.object(web, "tracker", storage), \
+                mock.patch.object(web.asyncio, "sleep", sleep), \
+                mock.patch.object(web, "mark_planned_reset", side_effect=lambda: events.append("planned")), \
+                mock.patch.object(web, "shutdown_event") as shutdown, \
+                mock.patch.object(web.machine, "reset", side_effect=lambda: events.append("reset")):
+            shutdown.set.side_effect = lambda: events.append("shutdown")
+            asyncio.run(web.do_soft_reboot_deferred())
+        self.assertEqual(events, [4, 0.1, "planned", "shutdown", 1, "reset"])
+
     def test_config_restore_statuses_by_schema(self):
         backup = json.loads(json.dumps(web.config_backup()))
         bad = copy.deepcopy(backup)
@@ -499,6 +476,162 @@ class TestMeasurementDefaultsStatusMatrix(_DeviceCase):
         old = {"schema_version": 1, "kind": "esp-rtk-config-backup", "config": {"wifi_ssid": "Old"}}
         status, body = self.call("POST", "/api/config/restore", old)
         self.assertEqual((status, body["error"]), (409, "open_change_pending"))
+
+
+class _Busy:
+    """The stakeout store and the measurement session of _handle_tracking_attempt."""
+
+    def __init__(self):
+        self.store = self
+        self.busy = False
+
+    def active(self):
+        return False
+
+
+class TestStorageOperationState(_DeviceCase):
+    """rc21 C2: storage_operation.state of the web maintenance actions that report no
+    state of their own (compact, verify_archive, delete_archive) is idle once the
+    request ended, also after a cancellation while the guard waited for readers. The
+    actions that report their own state, and a refused guard, are left as rc20 leaves
+    them. Names are synthetic."""
+
+    def setUp(self):
+        super().setUp()
+        quiet = mock.patch.object(web, "log"); quiet.start(); self.addCleanup(quiet.stop)
+        folder = temporary_directory(self, prefix="esp-rtk-rc21-c2-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.tracker = tracking.Tracker(os.path.join(folder, "survey"))
+        self.addCleanup(self.tracker._sync_journal, True)
+        self.addCleanup(self.tracker.point_store.close)
+        self.project = self.tracker.create_project("Alpha")["id"]
+        self.tracker.start_line("Line A", 1, fix=FIX)
+        self.tracker.add_vertex(dict(FIX, lon_e8=800002000))
+        self.tracker.set_line_state("finish")
+        self.tracker.create_project("Other")
+        patch = mock.patch.object(web, "tracker", self.tracker)
+        patch.start(); self.addCleanup(patch.stop)
+
+    def post(self, payload):
+        if not hasattr(self, "cookie"):
+            self.cookie, self.csrf, _token = self.login()
+        status, _head, body = request("POST", "/api/tracking", cookie=self.cookie,
+                                      csrf=self.csrf, body=json.dumps(payload).encode())
+        return status, json.loads(body)
+
+    def snapshot(self):
+        return dict(self.tracker.operation_snapshot())
+
+    def archive(self):
+        status, _body = self.post({"action": "archive_project", "project_id": self.project})
+        self.assertEqual(status, 200)
+        return self.tracker.archives[0]["id"]
+
+    def cancelled_entry(self, action):
+        """The handler of web.py with the real tracker and guard; a reader holds the guard
+        in its wait after it published "running", and the request is cancelled there."""
+        dispatched = []
+
+        async def dispatch(*args, **kwargs):
+            dispatched.append(kwargs.get("maintenance"))
+
+        async def run():
+            self.tracker.storage_readers = 1
+            task = asyncio.ensure_future(web._handle_tracking_attempt(
+                None, "/api/tracking", "POST", {}, b"", False, {}, True, {"action": action},
+                None))
+            for _ in range(3):
+                await asyncio.sleep(0)
+            during = self.snapshot()
+            task.cancel()
+            try:
+                await task
+                ended = "returned"
+            except asyncio.CancelledError:
+                ended = "cancelled"
+            self.tracker.storage_readers = 0
+            return during, ended
+        busy = _Busy()
+        with mock.patch.object(web, "stakeout", busy), \
+                mock.patch.object(web, "measurement_session", busy), \
+                mock.patch.object(web, "_dispatch_tracking_request", dispatch):
+            during, ended = asyncio.run(run())
+        return during, ended, dispatched
+
+    def test_storage_operation_is_idle_after_a_compaction_a_failed_one_an_archive_check_and_an_archive_deletion(self):
+        self.assertEqual(self.snapshot()["state"], "idle")
+        status, _body = self.post({"action": "compact"})
+        self.assertEqual((status, self.snapshot()["operation"], self.snapshot()["state"]),
+                         (200, "compact", "idle"))
+        with mock.patch.object(self.tracker, "compact_async", side_effect=OSError(5)):
+            status, _body = self.post({"action": "compact"})
+        self.assertEqual((status, self.snapshot()["operation"], self.snapshot()["state"]),
+                         (507, "compact", "idle"))
+        archive = self.archive()
+        status, _body = self.post({"action": "verify_archive", "archive_id": archive})
+        self.assertEqual((status, self.snapshot()["operation"], self.snapshot()["state"]),
+                         (200, "verify_archive", "idle"))
+        status, _body = self.post({"action": "delete_archive", "archive_id": archive})
+        self.assertEqual((status, self.snapshot()["operation"], self.snapshot()["state"]),
+                         (200, "delete_archive", "idle"))
+        self.assertFalse(self.tracker.maintenance_active())
+
+    def test_storage_operation_is_idle_after_a_cancellation_while_the_guard_is_entered(self):
+        for action in ("compact", "verify_archive", "delete_archive"):
+            with self.subTest(action):
+                during, ended, dispatched = self.cancelled_entry(action)
+                self.assertEqual((during["operation"], during["state"]), (action, "running"))
+                self.assertTrue(during["state"] == "running")
+                self.assertEqual(ended, "cancelled")
+                self.assertEqual(dispatched, [])
+                self.assertFalse(self.tracker.maintenance_active())
+                self.assertEqual((self.snapshot()["operation"], self.snapshot()["state"]),
+                                 (action, "idle"))
+
+    def test_a_guard_refused_before_it_published_leaves_the_progress_of_another_operation(self):
+        """A pending installation refuses the guard before it changed anything: the progress
+        another operation published stays as it is."""
+        self.tracker.operation_progress.update(operation="reactivate_archive", state="running")
+        self.tracker._install_pending = True
+        try:
+            busy = _Busy()
+            with mock.patch.object(web, "stakeout", busy), \
+                    mock.patch.object(web, "measurement_session", busy), \
+                    mock.patch.object(web, "_dispatch_tracking_request",
+                                      mock.AsyncMock()) as dispatch:
+                with self.assertRaises(Exception) as caught:
+                    asyncio.run(web._handle_tracking_attempt(
+                        None, "/api/tracking", "POST", {}, b"", False, {}, True,
+                        {"action": "compact"}, None))
+        finally:
+            self.tracker._install_pending = False
+        self.assertEqual(getattr(caught.exception, "code", None), "restore_install_pending")
+        self.assertEqual(dispatch.call_count, 0)
+        self.assertEqual((self.snapshot()["operation"], self.snapshot()["state"]),
+                         ("reactivate_archive", "running"))
+
+    def test_archiving_restore_and_reactivation_states_are_untouched(self):
+        """Their final states are their own; cancelled in the guard's wait they keep
+        "running" (rc20 behaviour, recorded: Q13)."""
+        backup = self.tracker.backup()
+        archive = self.archive()
+        self.assertEqual(self.snapshot()["state"], "complete")
+        status, _body = self.post({"action": "reactivate_archive", "archive_id": archive})
+        self.assertEqual((status, self.snapshot()["operation"], self.snapshot()["state"]),
+                         (200, "reactivate_archive", "complete"))
+        status, _body = self.post({"action": "restore", "backup": backup})
+        self.assertEqual(status, 200)
+        restored = self.snapshot()
+        self.assertEqual(restored["operation"], "restore")
+        self.assertNotEqual(restored["state"], "idle")
+        for action in ("archive_project", "reactivate_archive", "restore"):
+            with self.subTest(action):
+                during, ended, dispatched = self.cancelled_entry(action)
+                self.assertEqual((during["operation"], during["state"]), (action, "running"))
+                self.assertEqual((ended, dispatched), ("cancelled", []))
+                self.assertFalse(self.tracker.maintenance_active())
+                self.assertEqual((self.snapshot()["operation"], self.snapshot()["state"]),
+                                 (action, "running"))
 
 
 if __name__ == "__main__":

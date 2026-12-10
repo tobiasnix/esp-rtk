@@ -7,6 +7,15 @@ an uncommitted one. Each test replays one restore and cuts the power at every
 crash point (see powercut.py), then boots the frozen image and requires either
 the complete original or the complete restored survey, never a mix.
 """
+
+from restore_power_cut_fixtures import (
+    FULL,
+    SEGMENT_BYTES,
+    close,
+    leftovers,
+    littlefs,
+    survey
+)
 import asyncio
 import json
 import os
@@ -20,47 +29,18 @@ import support
 from support import state  # noqa: F401 - MicroPython compatibility
 import tracking
 from powercut import Injector, PowerCut
-from test_tracking import FIX
 
-try:
-    import littlefs
-except ImportError:  # pragma: no cover - optional host dependency
-    littlefs = None
 
-SEGMENT_BYTES = 600
 # Every crash point everywhere; by default the staging phase, which writes only
 # under the staging prefix, is sampled and the publication window is complete.
-FULL = os.environ.get("ESP_RTK_POWER_CUT_FULL") == "1"
 
 
-def fix(index, lat_step=0):
-    return dict(FIX, lon=8 + index * .00002, lon_e8=800000000 + index * 2000,
-                lat_e8=5000000000 + lat_step * 1000)
 
 
-def survey(tracker, name, lines, assets, tail):
-    """A project with closed lines, object points and journal-only vertices."""
-    tracker.create_project(name)
-    for line_index, count in enumerate(lines):
-        tracker.start_line("%s line %d" % (name, line_index), .2)
-        for index in range(count):
-            tracker.add_vertex(fix(index, line_index))
-        tracker.set_line_state("finish")
-    for index in range(assets):
-        tracker.add_asset("tree", "%s asset %d" % (name, index), "", fix(100 + index, 9))
-    tracker.compact()
-    if tail:
-        tracker.start_line("%s open line" % name, .2)
-        for index in range(tail):
-            tracker.add_vertex(fix(200 + index, 7))
 
 
-def close(tracker):
-    tracker.point_store.close(); tracker._sync_journal(True)
 
 
-def leftovers(folder):
-    return sorted(name for name in os.listdir(folder) if ".restore." in name)
 
 
 class RestorePowerCutTests(unittest.TestCase):
@@ -132,9 +112,9 @@ class RestorePowerCutTests(unittest.TestCase):
         folder = self.copy("count")
         marks = []
         publish = tracking.Tracker._write_restore_commit
-        def mark(tracker, staging):
+        def mark(tracker, staging, *attempt):
             marks.append(injector.count)
-            return publish(tracker, staging)
+            return publish(tracker, staging, *attempt)
         with Injector(folder) as injector, \
                 mock.patch.object(tracking.Tracker, "_write_restore_commit", mark):
             restored = self.run_restore(kind, folder)
@@ -160,13 +140,13 @@ class RestorePowerCutTests(unittest.TestCase):
         return image
 
     def assert_consistent(self, image, label, asynchronous=False, reboot=False):
-        state = self.boot(image, asynchronous)
-        self.assertIn(state, (self.old, self.new), label)
+        snapshot = self.boot(image, asynchronous)
+        self.assertIn(snapshot, (self.old, self.new), label)
         self.assertEqual(leftovers(image), [], label)
         if reboot or FULL:
             # Recovery is complete: a second boot sees the same survey.
-            self.assertEqual(self.boot(image), state, label)
-        return state
+            self.assertEqual(self.boot(image), snapshot, label)
+        return snapshot
 
     def replay(self, kind, stride):
         points = self.crash_points(kind, stride)
@@ -175,9 +155,9 @@ class RestorePowerCutTests(unittest.TestCase):
             image = self.cut(kind, crash_at)
             published = os.path.exists(os.path.join(image, "survey.restore.commit.json"))
             if published: committed.append(crash_at)
-            state = self.assert_consistent(image, "%s crash at %d of %d" % (
+            snapshot = self.assert_consistent(image, "%s crash at %d of %d" % (
                 kind, crash_at, points[-1]), asynchronous=crash_at % 2 == 0, reboot=published)
-            outcomes.append(state == self.new)
+            outcomes.append(snapshot == self.new)
         # Early cuts keep the original, late cuts the restore; once published
         # the restore is never undone.
         self.assertFalse(outcomes[0]); self.assertTrue(outcomes[-1])
@@ -289,9 +269,9 @@ class LittleFsRestorePowerCutTests(unittest.TestCase):
         volume, marks = self.Volume(self.base), []
         volume.cut_before(*cuts)
         publish = tracking.Tracker._write_restore_commit
-        def mark(tracker, staging):
+        def mark(tracker, staging, *attempt):
             marks.append(volume.context.writes)
-            return publish(tracker, staging)
+            return publish(tracker, staging, *attempt)
         with volume, mock.patch.object(tracking.Tracker, "_write_restore_commit", mark):
             tracker = tracking.Tracker("survey")
             try: tracker.restore_ndjson(iter(self.rows))
@@ -313,13 +293,13 @@ class LittleFsRestorePowerCutTests(unittest.TestCase):
         outcomes, pending = [], []
         for write in points:
             label = "cut before block write %d of %d" % (write, total)
-            state, booted, _cuts = self.boot(images[write])
-            self.assertIn(state, (self.old, new), label)
+            snapshot, booted, _cuts = self.boot(images[write])
+            self.assertIn(snapshot, (self.old, new), label)
             published = self.published(images[write])
             if published or FULL:
                 # Once recovered, a second boot changes nothing.
-                self.assertEqual(self.boot(booted)[0], state, label)
-            outcomes.append(state == new)
+                self.assertEqual(self.boot(booted)[0], snapshot, label)
+            outcomes.append(snapshot == new)
             if published: pending.append(images[write])
         self.assertFalse(outcomes[0]); self.assertTrue(outcomes[-1])
         self.assertEqual(outcomes, sorted(outcomes))

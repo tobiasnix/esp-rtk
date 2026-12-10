@@ -1,0 +1,7 @@
+# Keep the gate narrow: undefined/unused Python names and syntax errors.
+[lint]
+select = ["F", "E9"]
+
+[lint.per-file-ignores]
+# These imports initialize MicroPython compatibility modules for host tests.
+"tests/support.py" = ["F401"]

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Short-lived admin sessions for the local web interface."""
-import os
 import time
-import ubinascii
+from fsutil import random_token as _token
 
 
 SESSION_IDLE_SEC = 30 * 60
@@ -13,21 +12,20 @@ BLOCK_SEC = 60
 
 _sessions = {}
 _failures = {}
+_auth_failures = 0
+_AUTH_FAILURE_MAX = 536870911
 
 
 def constant_time_equal(a, b):
-    a = str(a or "").encode()
-    b = str(b or "").encode()
+    """Compare wire bytes or coerced text without stopping at a mismatch."""
+    a = a if isinstance(a, bytes) else str(a or "").encode()
+    b = b if isinstance(b, bytes) else str(b or "").encode()
     different = len(a) ^ len(b)
     for i in range(max(len(a), len(b))):
         left = a[i] if i < len(a) else 0
         right = b[i] if i < len(b) else 0
         different |= left ^ right
     return different == 0
-
-
-def _token(bytes_count=16):
-    return ubinascii.hexlify(os.urandom(bytes_count)).decode()
 
 
 def parse_cookie(header_value):
@@ -66,6 +64,7 @@ def _prune(now):
 
 def login(device_code, expected_code, peer="", now=None):
     """(session, error) - error is ``blocked`` or ``invalid``."""
+    global _auth_failures
     now = _now(now)
     history = [stamp for stamp in _failures.get(peer, [])
                if _diff(now, stamp) < FAIL_WINDOW_SEC * 1000]
@@ -73,6 +72,7 @@ def login(device_code, expected_code, peer="", now=None):
         _failures[peer] = history
         return None, "blocked"
     if not constant_time_equal(device_code, expected_code):
+        _auth_failures = min(_AUTH_FAILURE_MAX, _auth_failures + 1)
         history.append(now)
         _failures[peer] = history
         return None, "invalid"
@@ -109,7 +109,18 @@ def logout(cookie_header):
         _sessions.pop(token, None)
 
 
+def portal_summary(now=None):
+    """Private diagnostic view; callers must require a valid administrator session."""
+    now = _now(now)
+    blocked = sum(1 for history in _failures.values()
+                  if history and 0 <= _diff(now, history[-1]) < BLOCK_SEC * 1000
+                  and sum(1 for stamp in history if 0 <= _diff(now, stamp) < FAIL_WINDOW_SEC * 1000) >= FAIL_LIMIT)
+    return {"auth_failures": _auth_failures, "blocked": min(_AUTH_FAILURE_MAX, blocked), "since": "boot"}
+
+
 def reset():
     """Test Seam; sessions are on the board only in RAM anyway."""
+    global _auth_failures
     _sessions.clear()
     _failures.clear()
+    _auth_failures = 0

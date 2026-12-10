@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+extendDictionaries({
+ "en":{"why.summary_ready":"All {count} conditions met","why.last":"Last known: {value}","why.recovery":"Wi-Fi recovery mode","why.gga_age":"GGA age {seconds} s","why.epoch_age":"Epoch age {seconds} s","why.retry":"Retry delay {seconds} s","why.error_age":"Error {seconds} s ago","why.attempt":"Attempt {attempt}","why.log_count":"Log ({count} errors)","why.wait_rarely":"Corrections {age} s old","why.wait_helps":"Waiting usually helps · {condition}"},
+ "de":{"why.summary_ready":"Alle {count} Bedingungen erfüllt","why.last":"Zuletzt: {value}","why.recovery":"WLAN im Wiederherstellungsmodus","why.gga_age":"GGA-Alter {seconds} s","why.epoch_age":"Epochenalter {seconds} s","why.retry":"Warteintervall {seconds} s","why.error_age":"Fehler vor {seconds} s","why.attempt":"Versuch {attempt}","why.log_count":"Protokoll ({count} Fehler)","why.wait_rarely":"Korrekturen {age} s alt","why.wait_helps":"Warten hilft meist · {condition}"}
+});

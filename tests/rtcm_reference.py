@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# frozen reference of net.RtcmCounter at 08c5928 for #38b, never edited
-"""Verbatim copy of net.RtcmCounter (net.py:798-991 at 08c5928). Module globals
+# Frozen reference of net.RtcmCounter at 08c5928 for #38b.
+# #82 updates only English identifier spellings and the net helper reader.
+"""Rename-only copy of net.RtcmCounter (net.py:798-991 at 08c5928). Module globals
 (time, app, CONFIG, _clock_valid, _utc_sow_ms, _MSM_SOURCES, WEEK_MS, DAY_MS,
-msm_familie) are read through the net module at run time, so a patch on net
+msm_family) are read through the net module at run time, so a patch on net
 reaches both this reference and the production class."""
 from support import net
 
@@ -181,18 +182,18 @@ class RtcmCounter:
 
     def summary(self):
         """Report for /status and /rtcm."""
-        familien = []
+        families = []
         for number in self.counts:
-            fam = net.msm_familie(number)
-            if fam and fam not in familien:
-                familien.append(fam)
+            fam = net.msm_family(number)
+            if fam and fam not in families:
+                families.append(fam)
         age = None
         if self.last_msg_ms is not None:
             age = round(net.time.ticks_diff(net.time.ticks_ms(), self.last_msg_ms) / 1000, 1)
         epoch_age = self.epoch_age_ms()
         return {
             "messages": dict((str(k), v) for k, v in self.counts.items()),
-            "msm": sorted(familien),
+            "msm": sorted(families),
             "bytes_total": self.bytes_total,
             "last_msg_age_sec": age,
             "arrival_age_sec": age,

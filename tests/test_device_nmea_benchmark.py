@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import contextlib
 import io
 import json
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-import support  # noqa: F401 - installs the MicroPython compatibility modules
+import support
 import device_nmea_benchmark as benchmark
 import benchmark_nmea_hotpath
 import gnss
@@ -174,7 +175,7 @@ class TestDeviceNmeaBenchmark(unittest.TestCase):
         retry.assert_called_once()
         self.assertEqual("/dev/ttyNONEXISTENT-28c", retry.call_args.kwargs["port"])
         self.assertEqual(600000, retry.call_args.kwargs["wdt_timeout_ms"])
-        self.assertEqual(1, retry.call_args.kwargs["versuche"])
+        self.assertEqual(1, retry.call_args.kwargs["attempts"])
 
 
 if __name__ == "__main__":

@@ -6,14 +6,13 @@ import asyncio
 import http.client
 import json
 import os
-import socket
 import time
-import getpass
-import hashlib
+import sys
 import math
-import http.cookiejar
 import urllib.error
-import urllib.request
+
+from hostlib import (WifiControl, verify_export as verify_export, prefix_cleanup_program,
+                     stream_auth_async, EXPORT_TIMEOUT_S as EXPORT_TIMEOUT_S)
 
 PREFIX = "parallel-benchmark-v15"
 CONFIG_PATH = "parallel-benchmark.json"
@@ -30,232 +29,28 @@ RUNTIME_COUNTERS = {
 }
 
 
+RESTART_TIMEOUT_S = 120  # Runtime services should recover within two minutes of a planned reboot.
+USB_COMMAND_TIMEOUT_S = 120  # Checkpoint and benchmark state operations can exceed file-operation deadlines.
+RESTART_CLOCK_TOLERANCE_S = 4  # Allow request-duration and clock-sampling uncertainty around reboot.
+MONITOR_DURATION_S = 14400  # Four hours covers the regular parallel-load observation window.
+RUN_DURATION_S = 22000  # Enough for twenty thousand one-Hz points plus verification overhead.
+
+
 def _usb(port, code, name="parallel benchmark control"):
     from rawrepl import with_retry
-    return with_retry(lambda repl: repl.ex(code, 120), port=port, versuche=3,
+    return with_retry(lambda repl: repl.ex(code, USB_COMMAND_TIMEOUT_S), port=port, attempts=3,
                       name=name).decode().strip()
 
 
-class WifiControl:
-    """Authenticated control without serial dependencies or stored credentials."""
-    def __init__(self, host, port=80, code=None):
-        self.base = "http://%s:%d" % (host, port)
-        self.code = code or os.environ.get("ESP_RTK_DEVICE_CODE") or getpass.getpass("Device code: ")
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-        self.csrf = None
-
-    def login(self):
-        request = urllib.request.Request(self.base + "/api/session",
-            json.dumps({"device_code": self.code}).encode(), {"Content-Type": "application/json"})
-        with self.opener.open(request, timeout=10) as response:
-            self.csrf = json.load(response)["csrf_token"]
-
-    def request(self, path, method="GET", value=None, timeout=10):
-        if self.csrf is None:
-            self.login()
-        for attempt in range(2):
-            headers = {"Content-Type": "application/json", "X-CSRF-Token": self.csrf}
-            request = urllib.request.Request(self.base + path,
-                None if value is None else json.dumps(value).encode(), headers, method=method)
-            try:
-                with self.opener.open(request, timeout=timeout) as response:
-                    return response.status, response.read()
-            except urllib.error.HTTPError as error:
-                if error.code in (401, 403) and attempt == 0:
-                    self.login()  # A planned reboot invalidates the old session.
-                    continue
-                if error.code == 404 and path == "/api/parallel-benchmark":
-                    raise RuntimeError("Installed firmware has no WLAN benchmark API; no test was started.") from None
-                if error.code == 409:
-                    detail = json.load(error).get("message", "Benchmark refused.")
-                    raise RuntimeError(detail) from None
-                raise
-
-    def json(self, path, method="GET", value=None):
-        return json.loads(self.request(path, method, value)[1])
-
-    def action(self, action, target=None, confirm=None, profile=None):
-        values = {"action": action, "target_points": target, "confirm": confirm}
-        if profile is not None:
-            values["profile"] = profile
-        return self.json("/api/parallel-benchmark", "DELETE" if action == "cleanup" else "POST",
-                         values)
-
-    def export(self, filename, target):
-        # A large verified store may need more time before the first export byte.
-        # Keep ordinary status/load requests on their existing ten-second limit.
-        raw = self.request("/api/parallel-benchmark/export", timeout=120)[1]
-        result = verify_export(raw, target)
-        with open(filename + ".tmp", "wb") as output:
-            output.write(raw)
-        os.replace(filename + ".tmp", filename)
-        return result
 
 
-def _unique_json_object(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError("Duplicate export object key.")
-        value[key] = item
-    return value
 
 
-def _reject_json_constant(_value):
-    raise ValueError("Non-finite export value.")
 
 
-def verify_export(raw, target):
-    """Validate a complete export independently of the firmware's production cap.
-
-    canonical_sha256 covers every data record, including metadata and the footer;
-    points_sha256 remains available for comparisons with older diagnostic reports.
-    """
-    if type(target) is not int or target < 0:
-        raise ValueError("Invalid export target.")
-    digest, points_digest, canonical_digest = (hashlib.sha256() for _ in range(3))
-    records = points = 0
-    integrity = footer = False
-    ids, projects, lines, profiles, line_counts, summary_counts = set(), set(), {}, set(), {}, {}
-
-    def register_id(value):
-        if not isinstance(value, str) or not value or len(value) > 80 or value in ids:
-            raise ValueError("Invalid or duplicate export ID.")
-        ids.add(value)
-        return value
-
-    schema = [None]
-
-    def coordinate(value):
-        if not isinstance(value, list) or len(value) != 3:
-            raise ValueError("Invalid exported coordinate.")
-        if schema[0] == 5:
-            # Schema 5: exact integers in 1e-8 degrees and millimetres.
-            if (any(type(item) is not int for item in value) or
-                    not -18000000000 <= value[0] <= 18000000000 or
-                    not -9000000000 <= value[1] <= 9000000000 or
-                    not -20000000 <= value[2] <= 100000000):
-                raise ValueError("Invalid exported coordinate.")
-        elif (any(type(item) not in (int, float) or not math.isfinite(item) for item in value) or
-                not -180 <= value[0] <= 180 or not -90 <= value[1] <= 90 or
-                not -20000 <= value[2] <= 100000):
-            raise ValueError("Invalid exported coordinate.")
-
-    def measurement(value):
-        if (not isinstance(value, dict) or
-                any(value.get(key) is None for key in ("recorded_at", "fix_status", "satellites", "hdop", "quality"))):
-            raise ValueError("Missing exported measurement.")
-        for key in ("recorded_at", "satellites", "hdop", "correction_age_sec"):
-            item = value.get(key)
-            if item is not None and (type(item) not in (int, float) or not math.isfinite(item)):
-                raise ValueError("Invalid exported measurement number.")
-        if (not isinstance(value["fix_status"], str) or
-                not isinstance(value["quality"], dict) or
-                type(value["quality"].get("accepted")) is not bool):
-            raise ValueError("Invalid exported measurement quality.")
-        if value.get("profile_id") is not None and value["profile_id"] not in profiles:
-            raise ValueError("Unknown exported measurement profile.")
-
-    for line in raw.splitlines(keepends=True):
-        value = json.loads(line, object_pairs_hook=_unique_json_object,
-                           parse_constant=_reject_json_constant)
-        if not isinstance(value, dict):
-            raise ValueError("Invalid export record.")
-        kind = value.get("record")
-        if integrity:
-            raise ValueError("Data after export integrity record.")
-        if kind == "integrity":
-            if (not footer or value.get("algorithm") != "sha256" or
-                    type(value.get("records")) is not int or value["records"] != records or
-                    value.get("content_sha256") != digest.hexdigest()):
-                raise ValueError("Export integrity mismatch.")
-            integrity = True
-            continue
-        if records == 0 and kind != "header":
-            raise ValueError("Export header missing.")
-        if footer:
-            raise ValueError("Data after export footer.")
-        if kind == "header":
-            if (records or value.get("kind") != "survey_backup" or
-                    type(value.get("schema_version")) is not int or
-                    value["schema_version"] not in (2, 3, 4, 5) or
-                    not isinstance(value.get("profiles", []), list)):
-                raise ValueError("Invalid export header.")
-            schema[0] = value["schema_version"]
-            for profile in value.get("profiles", []):
-                if (not isinstance(profile, dict) or not isinstance(profile.get("id"), str) or
-                        not profile["id"] or profile["id"] in profiles or
-                        not isinstance(profile.get("limits"), dict)):
-                    raise ValueError("Invalid or duplicate exported profile.")
-                profiles.add(profile["id"])
-        elif kind == "project":
-            project = value.get("project")
-            if not isinstance(project, dict):
-                raise ValueError("Invalid exported project.")
-            projects.add(register_id(project.get("id")))
-        elif kind == "line":
-            metadata = value.get("line")
-            if (value.get("project_id") not in projects or not isinstance(metadata, dict) or
-                    metadata.get("state") not in ("recording", "paused", "finished") or
-                    metadata.get("recording_mode", "survey") not in ("survey", "route")):
-                raise ValueError("Invalid exported line or project reference.")
-            line_id = register_id(metadata.get("id"))
-            lines[line_id] = value["project_id"]
-            line_counts[line_id] = 0
-            summary = metadata.get("_summary")
-            if summary is not None:
-                if (not isinstance(summary, dict) or
-                        type(summary.get("vertex_count")) is not int or summary["vertex_count"] < 0):
-                    raise ValueError("Invalid exported line count.")
-                summary_counts[line_id] = summary["vertex_count"]
-        elif kind == "vertex":
-            if (value.get("line_id") not in lines or
-                    lines[value["line_id"]] != value.get("project_id")):
-                raise ValueError("Invalid exported vertex references.")
-            coordinate(value.get("coordinate"))
-            measurement(value.get("measurement"))
-            line_counts[value["line_id"]] += 1
-        elif kind == "asset":
-            point = value.get("point")
-            if value.get("project_id") not in projects or not isinstance(point, dict):
-                raise ValueError("Invalid exported asset or project reference.")
-            register_id(point.get("id"))
-            if point.get("line_id") is not None and lines.get(point["line_id"]) != value["project_id"]:
-                raise ValueError("Invalid exported asset line reference.")
-            coordinate(point.get("coordinate"))
-            if point.get("projected_coordinate") is not None:
-                coordinate(point["projected_coordinate"])
-            measurement(point.get("measurement"))
-        elif kind == "footer":
-            active_project, active_line = value.get("active_project_id"), value.get("active_line_id")
-            if (active_project is not None and active_project not in projects or
-                    active_line is not None and
-                    (active_line not in lines or lines[active_line] != active_project) or
-                    type(value.get("auto_distance_m")) not in (int, float) or
-                    not 0 <= value["auto_distance_m"] <= 100):
-                raise ValueError("Invalid active export references.")
-        else:
-            raise ValueError("Unknown export record.")
-        footer = kind == "footer"
-        records += 1
-        digest.update(line)
-        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-        canonical_digest.update(canonical)
-        if kind in ("vertex", "asset"):
-            points += 1
-            points_digest.update(canonical)
-            if points > target:
-                raise ValueError("Export point count exceeds target.")
-    if (not integrity or points != target or
-            any(line_counts[key] != count for key, count in summary_counts.items())):
-        raise ValueError("Export incomplete or point count mismatch.")
-    return {"points": points, "content_sha256": digest.hexdigest(),
-            "canonical_sha256": canonical_digest.hexdigest(), "records": records,
-            "points_sha256": points_digest.hexdigest()}
 
 
-def wait_for_stop(client, timeout=120):
+def wait_for_stop(client, timeout=RESTART_TIMEOUT_S):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -285,7 +80,10 @@ def read_runtime_snapshot(client):
             type(boots) is not int or boots < 0 or type(system.get("safe_mode")) is not bool or
             not isinstance(system.get("device_id"), str) or not system["device_id"]):
         raise ValueError("Missing or invalid runtime boot evidence.")
-    for key in ("gnss_msgs", "ntrip_bytes"):
+    # Host-only compatibility for supported public firmware before #102. A
+    # present canonical zero/null is authoritative, even if an old alias exists.
+    gga_key = "gga_parsed" if "gga_parsed" in stats else "gnss_msgs"
+    for key in (gga_key, "ntrip_bytes"):
         if type(stats.get(key)) is not int or stats[key] < 0:
             raise ValueError("Missing or invalid runtime progress counter.")
     return {"captured_unix": time.time(), "device_id": system["device_id"],
@@ -293,7 +91,7 @@ def read_runtime_snapshot(client):
             "errors": counters,
             "services": {"access_state": stats.get("access_state"),
                          "ntrip_state": stats.get("ntrip_state"),
-                         "gnss_messages": stats["gnss_msgs"], "ntrip_bytes": stats["ntrip_bytes"]},
+                         "gnss_messages": stats[gga_key], "ntrip_bytes": stats["ntrip_bytes"]},
             # Uptime is rounded down and updated by the watchdog every two
             # seconds. Include that sampling age as well as HTTP request time.
             "boot_time_window": [started - uptime - 3, finished - uptime + 1],
@@ -308,7 +106,7 @@ def _runtime_snapshot_problems(snapshot, phase):
     return problems
 
 
-def wait_for_runtime_ready(client, timeout=120, on_snapshot=None):
+def wait_for_runtime_ready(client, timeout=RESTART_TIMEOUT_S, on_snapshot=None):
     """Wait only for service startup, never for an observed error to disappear.
 
     Planned resets clear boot_count immediately in cfg_boot.bump_boot_count.
@@ -336,7 +134,7 @@ def _runtime_transition_problems(before, after, phase, restarted=False):
     old_start, old_end = before["boot_time_window"]
     new_start, new_end = after["boot_time_window"]
     if restarted:
-        if new_start <= old_end or new_start < before["request_started_monotonic"] - 4:
+        if new_start <= old_end or new_start < before["request_started_monotonic"] - RESTART_CLOCK_TOLERANCE_S:
             problems.append(phase + ":planned_restart_not_proven")
     elif new_start > old_end or old_start > new_end:
         problems.append(phase + ":unexpected_restart")
@@ -360,7 +158,7 @@ def _verify_completed_run(client, target, run_id, profile):
 
 
 def verify_restart_exports(client, target, report_base, run_id, profile="parallel",
-                           restart_timeout=120, restart=None):
+                           restart_timeout=RESTART_TIMEOUT_S, restart=None):
     """Recheck a completed retained run, without starting or regenerating any points.
 
     This deliberately returns exports_qualified, not an overall capacity release:
@@ -478,11 +276,7 @@ def status(port):
 def cleanup(port, confirm):
     if confirm != PREFIX:
         raise ValueError("--confirm must exactly match %s" % PREFIX)
-    code = ("import os\np=%r\n"
-            "for n in list(os.listdir()):\n"
-            " if n==%r or n.startswith(p) or n.startswith(%r):\n"
-            "  try:os.remove(n)\n  except OSError:pass\n"
-            "print('clean')" % (PREFIX, CONFIG_PATH, CONFIG_PATH))
+    code = prefix_cleanup_program(PREFIX, extra_prefixes=(CONFIG_PATH,)) + "print('clean')"
     if _usb(port, code, "parallel benchmark cleanup").splitlines()[-1:] != ["clean"]:
         raise RuntimeError("Device did not confirm benchmark cleanup.")
 
@@ -595,7 +389,7 @@ async def _http_load(args, shared):
             _save_report(args, shared)
             print("Benchmark: %s, points: %s, TCP bytes: %s, BLE bytes: %s" %
                   (shared["benchmark_state"], shared["confirmed_points"],
-                   shared["tcp_bytes"], shared["ble_bytes"]), flush=True)
+                   shared["tcp_bytes"], shared["ble_bytes"]), file=sys.stderr, flush=True)
             last_report = time.monotonic()
         await asyncio.sleep(shared.get("http_interval_sec", 1))
 
@@ -607,13 +401,7 @@ async def _tcp_load(args, shared):
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(args.host, args.tcp_port), 10)
-            greeting = await asyncio.wait_for(reader.readline(), 5)
-            if greeting.startswith(b"AUTH"):
-                if not token: raise RuntimeError("TCP stream token is required.")
-                writer.write(b"AUTH " + token.encode() + b"\n")
-                await writer.drain()
-                reply = await asyncio.wait_for(reader.readline(), 5)
-                if not reply.startswith(b"OK"): raise RuntimeError("TCP authentication failed.")
+            await stream_auth_async(reader, writer, token)
             while time.monotonic() < shared["deadline"] and not shared["complete"]:
                 data = await asyncio.wait_for(reader.read(1024), 10)
                 if not data: break
@@ -705,7 +493,7 @@ async def monitor(args, wifi_client=None, run_id=None):
     return report
 
 
-def main():
+def _main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     armed = sub.add_parser("arm")
@@ -721,17 +509,17 @@ def main():
     load = sub.add_parser("monitor")
     load.add_argument("--host", required=True); load.add_argument("--http-port", type=int, default=80)
     load.add_argument("--tcp-port", type=int, default=10110)
-    load.add_argument("--duration", type=int, default=14400)
+    load.add_argument("--duration", type=int, default=MONITOR_DURATION_S)
     load.add_argument("--cookie-env", default="ESP_RTK_SESSION_COOKIE")
     load.add_argument("--stream-token-env", default="ESP_RTK_STREAM_TOKEN")
     load.add_argument("--ble-address-env", default="ESP_RTK_BLE_ADDRESS")
     load.add_argument("--report")
     load.add_argument("--profile", choices=PROFILES, default="parallel")
     load.add_argument("--wifi", action="store_true", help="Sign in with the device code; reconnect after reboot.")
-    run = sub.add_parser("run", parents=[], help="Start and monitor a full WLAN-controlled run.")
+    run = sub.add_parser("run", help="Start and monitor a full WLAN-controlled run.")
     run.add_argument("target", type=int, choices=ALLOWED_TARGETS)
     run.add_argument("--host", required=True)
-    run.add_argument("--duration", type=int, default=22000)
+    run.add_argument("--duration", type=int, default=RUN_DURATION_S)
     run.add_argument("--http-port", type=int, default=80)
     run.add_argument("--tcp-port", type=int, default=10110)
     run.add_argument("--cookie-env", default="ESP_RTK_SESSION_COOKIE")
@@ -739,10 +527,18 @@ def main():
     run.add_argument("--ble-address-env", default="ESP_RTK_BLE_ADDRESS")
     run.add_argument("--report", required=True)
     run.add_argument("--profile", choices=PROFILES, default="parallel")
+    for command_parser in (armed, stop, run):
+        command_parser.add_argument("--yes", action="store_true", help="confirm benchmark state changes and reboot")
     args = parser.parse_args()
+    if args.command in ("arm", "run", "stop") and not args.yes:
+        parser.error("%s requires --yes" % args.command)
+    if args.command in ("arm", "status", "cleanup") and not args.host and not args.port:
+        parser.error("an explicit --port (or --port auto) or --host is required")
+    if args.command in ("run", "monitor") and args.duration <= 0:
+        parser.error("--duration must be positive")
+    if args.command == "cleanup" and args.confirm != PREFIX:
+        parser.error("--confirm must exactly match %s" % PREFIX)
     if args.command == "run":
-        if args.duration <= 0:
-            parser.error("--duration must be positive")
         client = WifiControl(args.host, args.http_port)
         client.json("/api/parallel-benchmark")  # Capability check before any mutation.
         # Retrieve the TCP token before the planned reboot.
@@ -776,7 +572,8 @@ def main():
         os.replace(args.report + ".tmp", args.report)
         print(json.dumps(report, sort_keys=True))
         if not report["qualified"]:
-            raise SystemExit("Benchmark did not qualify; see the report.")
+            print("Benchmark did not qualify; see the report.", file=sys.stderr)
+            return 1
     elif args.command == "monitor":
         asyncio.run(monitor(args, WifiControl(args.host, args.http_port) if args.wifi else None))
     elif args.host:
@@ -794,5 +591,14 @@ def main():
     elif args.command == "cleanup": cleanup(args.port, args.confirm)
 
 
+def main():
+    try:
+        result = _main()
+        return 0 if result is None else result
+    except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+        print("parallel_tracking_test failed: %s" % exc, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

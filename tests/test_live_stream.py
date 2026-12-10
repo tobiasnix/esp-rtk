@@ -8,18 +8,18 @@ import json
 import os
 import unittest
 
-from test_navigation import multi_line_function, run_app_node
+from app_source import APP_JS_TEXT
+from navigation_fixtures import LIVE_TRANSPORT_PREFIXES, multi_line_function, run_app_node
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as handle:
-    APP_JS = handle.read()
+APP_JS = APP_JS_TEXT  # the bundle before the build's indent strip (tests/app_source.py)
 APP_LINES = APP_JS.split("\n")
 
 # The freshness helpers of src/25-fix-gate.js and the fix source of src/91-live-stream.js.
-BASE_PREFIXES = ("let staleSinceSeq=", "function fixIsUsable(", "function ingestFreshness(", "const LIVE_DELAYED_MS=",
+BASE_PREFIXES = LIVE_TRANSPORT_PREFIXES + ("let staleSinceSeq=", "function fixIsUsable(", "function ingestFreshness(", "const LIVE_DELAYED_MS=",
                  "function noteLiveAnswer(", "function noteLiveAttempt(", "function liveAgeMs(", "function liveLinkState(",
                  "function liveView(", "const LIVE_STREAM_URL=", "function createFixSource(")
-ROUTER_PREFIXES = ("const liveBindings=", "function renderLiveBindings(", "function acceptLive(", "async function pollLive(")
+ROUTER_PREFIXES = ("function agePreviousAccuracy(", "const liveBindings=", "function renderLiveBindings(", "function acceptLive(", "function livePollStillCurrent(", "async function pollLive(")
 POLLING_PREFIXES = ("const MEASURE_ROUTE=", "function livePollIntervalMs(", "function startPolling(", "const liveSource=")
 
 # Test clock and timers, a test EventSource and the app globals the declarations above read.
@@ -115,7 +115,7 @@ def app_line(prefix):
     lines = [line for line in APP_LINES if line.startswith(prefix)]
     if len(lines) != 1:
         raise AssertionError("expected one line starting with %s, found %d" % (prefix, len(lines)))
-    return lines[0]
+    return multi_line_function(prefix) if lines[0].rstrip().endswith("{") else lines[0]
 
 
 FRESHNESS_BODY = r"""
@@ -558,7 +558,7 @@ source.start();
 out.listeners = Object.keys(FakeEventSource.instances[0].listeners).sort();
 """)
         self.assertEqual(out["failures"], [])
-        self.assertEqual(out["keys"], ["mode", "renew", "start", "stop"])
+        self.assertEqual(out["keys"], ["mode", "reason", "renew", "start", "stop"])
         self.assertEqual(out["listeners"], ["bye", "error", "heartbeat", "live"])
         self.assertNotIn("PROGRESS_STREAM_FRESH_MS", APP_JS)
 
@@ -570,12 +570,12 @@ class FixSourceWiringTest(unittest.TestCase):
         poll = app_line("async function pollLive(")
         self.assertIn("const serial=++requestSerial", poll)
         self.assertIn("if(serial!==requestSerial", poll)
-        self.assertIn("acceptLive(live)", poll)
+        self.assertIn("acceptLive(agePreviousAccuracy(live,performance.now()-startedAt))", poll)
         self.assertNotIn("store.set({live})", poll)
         self.assertIn("updateGlobalStatus(live)", app_line("function acceptLive("))
         polling = app_line("function startPolling(")
         self.assertTrue(polling.startswith("function startPolling(){if(restartHoldActive())return;clearInterval(pollTimer);"))
-        self.assertIn("if(!delay)liveSource.stop();else if(!liveSource.start())pollTimer=setInterval(pollLive,delay);", polling)
+        self.assertIn("if(!delay)liveSource.stop();else if(!liveSource.start())pollTimer=setInterval(()=>liveSource.reason()===\"budget\"?pollLive(true):pollLive(),delay);", polling)
 
     def test_constants_and_production_source(self):
         self.assertEqual(app_line("const LIVE_STREAM_URL="),
@@ -593,6 +593,9 @@ class FixSourceWiringTest(unittest.TestCase):
 
 # The boot line of src/99-boot.js with the window and document listeners; a test registry stands in for both.
 BOOT_PREFIX = 'addEventListener("hashchange",'
+# The visibility handler spans several lines since RC35; the declarations above are read as single lines.
+_VISIBILITY_AT = APP_JS_TEXT.index('document.addEventListener("visibilitychange",()=>{\n  syncWakeLock();')
+BOOT_VISIBILITY = APP_JS_TEXT[_VISIBILITY_AT:APP_JS_TEXT.index("\n});\n", _VISIBILITY_AT) + 4]
 BOOT_STUBS = r"""
 const handlers = {};
 const listen = (name, fn) => { (handlers[name] = handlers[name] || []).push(fn); };
@@ -600,11 +603,15 @@ globalThis.addEventListener = (name, fn) => listen("window:" + name, fn);
 document.addEventListener = (name, fn) => listen("document:" + name, fn);
 const fire = name => (handlers[name] || []).forEach(fn => fn());
 const syncWakeLock = () => {};
+const resetProjectTargetConnection = () => { calls.targetResets = (calls.targetResets || 0) + 1; };
+const sessionSurvey = {resetConnection: () => { calls.sessionResets = (calls.sessionResets || 0) + 1; }};
 // The boot handlers keep a route with an open export sheet alive (#46); no sheet is open here.
 const exportSheetOpen = () => false;
 // renderRoute starts the polling once more, as the real one does after a visible tab or a restored connection.
 const renderRoute = () => { calls.rendered = (calls.rendered || 0) + 1; startPolling(); };
-"""
+// No restore is asking for its file here (the handler keeps that route while Android's picker hides the page).
+const storageOperation = () => ({});
+""" + BOOT_VISIBILITY + "\n"
 # The restart hold of src/82-restart-panel.js: the single-line state helpers and the two multi-line hold functions.
 HOLD_PREFIXES = ("let restartWatchState=", "function newRestartWatchState(", "function restartHoldActive(")
 OWN_CHANGE_PREFIXES = POLLING_PREFIXES + ("function invalidateLive(",)
@@ -692,6 +699,8 @@ out.bootLater = look();
 if (START === "hidden") { document.hidden = false; fire("document:visibilitychange"); }
 else { navigator.onLine = true; fire("window:online"); }
 out.shown = look();
+out.targetResets = calls.targetResets || 0;
+out.sessionResets = calls.sessionResets || 0;
 """.replace("START", json.dumps(start)),
                     ("const liveBindings=", "function renderLiveBindings(", "function acceptLive(") + POLLING_PREFIXES +
                     (BOOT_PREFIX,), stubs=BOOT_STUBS)
@@ -700,6 +709,8 @@ out.shown = look();
                 self.assertEqual(out["boot"], {"open": 0, "count": 0, "mode": "poll", "intervals": 1, "retries": 0})
                 self.assertEqual(out["bootLater"], {"open": 0, "count": 0, "mode": "poll", "intervals": 1, "retries": 0})
                 self.assertEqual(out["shown"], {"open": 1, "count": 1, "mode": "stream", "intervals": 0, "retries": 0})
+                self.assertEqual(out["targetResets"], 1 if start == "offline" else 0)
+                self.assertEqual(out["sessionResets"], 1 if start == "offline" else 0)
 
     def test_restart_hold_closes_the_stream(self):
         self.assertIn("liveSource.stop()", multi_line_function("function beginRestartHold("))
@@ -730,7 +741,7 @@ out.retryInHold = Object.assign(look(), {retries: timeouts(30000)});
 endRestartHold();
 out.endedPoll = look();
 """, ("const liveBindings=", "function renderLiveBindings(", "function acceptLive(") + POLLING_PREFIXES + HOLD_PREFIXES,
-            stubs="\n" + multi_line_function("function beginRestartHold(") + multi_line_function("function endRestartHold("),
+            stubs="\nconst main={querySelector:()=>null};\n" + multi_line_function("function beginRestartHold(") + multi_line_function("function endRestartHold("),
             real_hold=True)
         self.assertEqual(out["failures"], [])
         self.assertEqual(out["before"], {"open": 1, "count": 1, "mode": "stream", "intervals": 0, "held": False})
@@ -833,6 +844,32 @@ out.plain = {log: log.length, count: FakeEventSource.instances.length, serial: r
         self.assertEqual(out["oldFrame"], 2)
         self.assertEqual(out["plain"], {"log": 0, "count": 2, "serial": 1, "ok": True})
 
+    # M2 follow-up F-24-2, browser-free: the undo answer's tracking_live replaces undo_candidate at once; a frame of
+    # the stream generation that predates the undo is dropped, so the old candidate does not come back until a poll.
+    def test_undo_answer_sticks_against_a_late_frame_of_the_old_stream(self):
+        out = run_live(r"""
+globalThis.EventSource = FakeEventSource;
+const candidate = {kind: "asset", feature_id: "p1", record_order: 9, request_id: "r1"};
+store.state.live = {current_fix: {fix_seq: 1}, revision: 2, undo_candidate: candidate};
+startPolling();
+const first = FakeEventSource.instances[0];
+applyTrackingMutation({ok: true, tracking_live: {revision: 3, undo_candidate: null}});
+out.afterUndo = store.state.live.undo_candidate;
+first.emit("live", {current_fix: {fix_seq: 1}, revision: 2, undo_candidate: candidate});
+out.afterLateFrame = store.state.live.undo_candidate;
+out.revision = store.state.live.revision;
+out.mode = liveSource.mode();
+out.opened = FakeEventSource.instances.length;
+FakeEventSource.instances[1].emit("live", {current_fix: {fix_seq: 2}, revision: 3, undo_candidate: null});
+out.afterNewFrame = [store.state.live.undo_candidate, store.state.live.revision];
+""", OWN_CHANGE_PREFIXES + ("let refreshFrameNotice=", "function applyTrackingMutation("), real_poll=True,
+            stubs="\nconst statusRefs = null;\n")
+        self.assertEqual(out["failures"], [])
+        self.assertIsNone(out["afterUndo"])
+        self.assertIsNone(out["afterLateFrame"])
+        self.assertEqual((out["revision"], out["mode"], out["opened"]), (3, "stream", 2))
+        self.assertEqual(out["afterNewFrame"], [None, 3])
+
 
 # The production source with the real arrival, the router and the tracking mutation (B3).
 MEASUREMENT_PREFIXES = OWN_CHANGE_PREFIXES + ("let refreshFrameNotice=", "function applyTrackingMutation(")
@@ -844,7 +881,7 @@ class FixSourceMeasurementTest(unittest.TestCase):
 
     def test_measurement_dialog_is_unchanged(self):
         dialog = multi_line_function("async function measuredAction(")
-        self.assertEqual(dialog.count('api.json("/api/tracking?view=progress",{timeout:2500})'), 1)
+        self.assertEqual(dialog.count('api.json("/api/tracking?view=progress",{timeout:2500,signal:request.signal})'), 1)
         self.assertEqual(dialog.count("setTimeout(update,650)"), 1)
         self.assertNotIn("liveSource", dialog)
         self.assertNotIn("requestSerial", dialog)

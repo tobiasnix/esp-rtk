@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Survey status, capacity and the cached line summaries."""
-import os
 import ujson
 import geo
 from pointstore import FlashSequence
@@ -111,9 +110,14 @@ class SummaryMixin:
         if not self._loaded:
             return self._startup_view()
         device_time = _now_seconds()
+        # Before the cache: an invalid counter is repaired at most once a minute
+        # even while nothing changes (#41 D33); the size is always the counter's.
+        if not self.storage_bytes_valid():
+            self._repair_storage_bytes()
         if self._status_cache is not None:
             result = dict(self._status_cache)
             result["device_time"] = device_time
+            result["storage_bytes"] = self.storage_bytes()
             if result.get("active_line"):
                 active = dict(result["active_line"])
                 active["recording_sec"] = max(0, device_time - int(
@@ -128,13 +132,7 @@ class SummaryMixin:
             return result
         project = self._project()
         line = self._line(project)
-        storage_bytes = 0
-        for _number, path in self._segment_files():
-            try: storage_bytes += os.stat(path)[6]
-            except OSError: pass
-        try: storage_bytes += os.stat(self.index_path)[6]
-        except OSError: pass
-        storage_bytes += self.point_store.storage_bytes()
+        storage_bytes = self.storage_bytes()
         line_summaries = []
         if project:
             for recorded_line in project["lines"]:
@@ -198,7 +196,7 @@ class SummaryMixin:
                 })
         return controls
 
-    def live_status(self):
+    def live_status(self, compact=False):
         """Return the field-loop state without directory scans or full summaries."""
         if not self._loaded:
             return self._startup_view()
@@ -218,7 +216,19 @@ class SummaryMixin:
                           "h_sigma_m": sigma}
         active_project = None
         if project:
-            active_project = _frame_fields(self._project_frame_tally(project))
+            frames = self._project_frame_tally(project)
+            if compact:
+                rows = [["unknown", frames["unknown"]]] if "unknown" in frames else []
+                for name in frames:
+                    if len(rows) >= 2:
+                        break
+                    if name != "unknown":
+                        rows.append([name, frames[name]])
+                active_project = {"frames": {"preview": rows, "total": len(frames)},
+                                  "mixed_frames": len(frames) > 1,
+                                  "unknown_frames": len(frames) == 1 and frames.get("unknown", 0) > 0}
+            else:
+                active_project = _frame_fields(frames)
             active_project.update({"id": project["id"], "name": project["name"],
                                    "line_count": len(project["lines"]),
                                    "point_count": len(project["points"]),
@@ -245,7 +255,7 @@ class SummaryMixin:
                 "capacity": self.capacity(),
                 "persistence": {"last_append_ms": getattr(self, "last_append_ms", 0),
                                 "max_append_ms": getattr(self, "max_append_ms", 0),
-                                "pending_index_events": self._index_dirty_events},
+                                "pending_index_events": self._pending_point_events},
                 "active_project": active_project, "active_line": active_line,
                 "undo_candidate": self._undo_candidate(project) if project else None}
 
@@ -320,7 +330,7 @@ class SummaryMixin:
     def _project_frame_tally(self, project):
         """The kept frame tally of a project, built from line summaries when missing.
 
-        Cleared by load, restore and snapshot and rebuilt from the current line
+        Cleared by load and restore and rebuilt from the current line
         summaries on first read, then kept by _apply, so status() and
         live_status() read it without scanning any line. It counts the frames
         readers show: a frame assignment moves its measurements from "unknown"

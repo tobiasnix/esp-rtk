@@ -9,12 +9,31 @@ import ubinascii
 
 from cfg import (CONFIG, backoff_delay, config_file_protected, generate_ap_password,
                  commit_pending_config, retry_rollback, rollback_open,
-                 is_derived_password, is_factory_password, log, configured_networks,
+                 is_factory_password, log, configured_networks,
                  pending_config_active, rollback_pending_config, save_config)
+from cfg import set_ntrip_trial_source, ntrip_trial_active, ntrip_trial_tick
 from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle, throttle_note
 from field_diagnostics import recorder as field_recorder
 from identity import load_identity
 from state import app, clock_is_valid as _clock_valid, shutdown_event
+
+
+# Diagnostic projections saturate within a small integer; retry policy is unchanged.
+DIAGNOSTIC_MAX = 536870911
+
+
+def set_ntrip_error(code):
+    """One owner for the error code and its monotonic provenance (zero is valid)."""
+    app.stats["last_ntrip_error_code"] = code
+    app.stats["ntrip_error_uptime_sec"] = None if code is None else app.uptime_seconds()
+
+
+def ntrip_error_age_sec():
+    stamp = app.stats.get("ntrip_error_uptime_sec")
+    if app.stats.get("last_ntrip_error_code") is None or stamp is None:
+        return None
+    age = app.uptime_seconds() - stamp
+    return min(DIAGNOSTIC_MAX, age) if age >= 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -30,15 +49,15 @@ def order_networks(configured, scan):
     visible_names = set()
     for entry in scan:
         try:
-            visible_names.add(entry[0].decode("utf-8", "ignore"))
+            visible_names.add(entry[0].decode())   # not UTF-8: no profile (#143)
         except Exception:
             continue
 
-    sichtbar = [(s, p) for s, p in configured if s in visible_names]
-    return sichtbar or list(configured)
+    visible_networks = [(s, p) for s, p in configured if s in visible_names]
+    return visible_networks or list(configured)
 
 
-# A sync that was postponed because a recording was running (see _zeit_holen).
+# A sync that was postponed because a recording was running (see _sync_ntp_time).
 _ntp_deferred = False
 
 
@@ -48,7 +67,7 @@ def _drop_ntp_deferral():
     _ntp_deferred = False
 
 
-def _zeit_holen():
+def _sync_ntp_time():
     """Without this time.time() counts from 1.1.2000 and log lines can not be combined with other recordings. A failure is without consequences - all time measurements in the code are relative (ticks_diff). Never during a recording: ntptime.settime() blocks the loop; deferred and caught up on a connected station once the recording ends (NetworkManager._ntp_catch_up).
     """
     global _ntp_deferred
@@ -95,27 +114,27 @@ class NetworkManager:
     def __init__(self):
         self.wlan_sta = network.WLAN(network.STA_IF)
         self.wlan_ap = network.WLAN(network.AP_IF)
-        identity = load_identity(self.wlan_sta.config("mac"),
-                                 CONFIG.get("ap_pass"))
+        identity = load_identity(self.wlan_sta.config("mac"))
         app.identity = identity
         CONFIG["ap_ssid"] = identity["ap_ssid"]
         CONFIG["hostname"] = identity["hostname"]
         self._ensure_ap_password()
-        self.ap_active = False
-        self._sta_versuche = 0
+        self._sta_attempts = 0
         self._last_channel_switch = time.ticks_ms()
         self.scan_requested = False
         self.scan_results = None
         self.scan_error = None
         self.scan_completed_ms = None
-        self._last_sta_ssid = ""
+        self._wifi_profile = None
+        self._connect_scan_missing = None
+        self._connect_scan_sec = None
         self._last_sta_rssi = None
         self._last_sta_channel = None
         self._setup_since_ms = None
         # MicroPython initializes DHCP hostname and native mDNS upon
         # activation/connection, so an interface still active from the previous run
         # would not securely adopt the new stable name.
-        self._hostname_setzen()
+        self._set_hostname()
         try:
             if self.wlan_sta.active():
                 self.wlan_sta.active(False)
@@ -125,38 +144,36 @@ class NetworkManager:
     def _ensure_ap_password(self):
         """Ensure that the AP has a unique, unpredictable password.
 
-        Missing, factory-default, and deprecated MAC-derived passwords are
-        replaced with a random value, persisted, and printed during boot.
+        Missing passwords and passwords shared with the device code are
+        replaced with a random value and persisted. The value never passes
+        through log(): log() also feeds the RTC flight recorder and errors.log,
+        which /errors, /api/log and the support package serve (#3). It is
+        printed once on the serial console only; nothing redirects plain
+        print() output into a recorder (no os.dupterm, no webrepl). Device > Access and label or /api/label show it afterwards.
         """
-        try:
-            mac = self.wlan_ap.config("mac")
-        except Exception:
-            mac = b"\x00" * 6
-
         existing = CONFIG.get("ap_pass")
-        if (existing and existing != (app.identity or {}).get("device_code")
-                and not is_derived_password(existing, mac)):
+        if existing and existing != (app.identity or {}).get("device_code"):
             return
 
-        reason = ("was derived from the MAC" if existing
+        reason = ("was shared with the device code" if existing
                  else "was not configured")
         password = generate_ap_password()
         if config_file_protected():
             # config.json was unreadable at start-up and holds the real settings;
             # saving now would replace them with defaults. RAM only, as below.
             CONFIG["ap_pass"] = password
-            log("WARN", "WIFI", "AP password %s - config.json unreadable, not saved; valid "
-                "until the next boot: %s" % (reason, password))
-            return
-        if not save_config({"ap_pass": password}):
+            log("WARN", "WIFI", "AP password %s - generated; config.json unreadable, not "
+                "saved, valid until the next boot" % reason)
+        elif not save_config({"ap_pass": password}):
             # Deliberate exception to the rollback of save_config: the old value is
             # empty or predictable, so a random password for this boot only is still
             # the safer AP. The next boot generates another one.
             CONFIG["ap_pass"] = password
-            log("ERROR", "WIFI", "AP password %s - could not be saved, valid until the next "
-                "boot: %s" % (reason, password))
-            return
-        log("INFO", "WIFI", "AP password %s - replaced: %s" % (reason, password))
+            log("ERROR", "WIFI", "AP password %s - generated; could not be saved, valid "
+                "until the next boot" % reason)
+        else:
+            log("INFO", "WIFI", "AP password %s - generated and saved" % reason)
+        print("AP password (console only, see Device > Access and label): %s" % password)
 
     def request_scan(self):
         now = time.ticks_ms()
@@ -206,11 +223,11 @@ class NetworkManager:
         MicroPython raises "STA must be active" for scan() on an inactive
         interface. No connect() here, so nothing associates, the driver's
         automatic reconnection stays off and the AP is left alone. The station
-        stays active afterwards; _connect_sta_versuch finds it active.
+        stays active afterwards; _connect_sta_attempt finds it active.
         """
         try:
             if not self.wlan_sta.active():
-                self._hostname_setzen()
+                self._set_hostname()
                 self.wlan_sta.active(True)
                 await asyncio.sleep_ms(100)
             return True
@@ -227,8 +244,8 @@ class NetworkManager:
             self._ensure_ap_password()
 
             # Switching off modem powersave on the STA interface - stabilizes
-            # simultaneous AP operation. (0xa11140 from V9.0 was the CYW43/Pico-W
-            # constant and ineffective on the ESP32.)
+            # simultaneous AP operation. Use the platform constant rather than a
+            # CYW43/Pico-W value, which is ineffective on the ESP32.
             pm_none = getattr(network.WLAN, "PM_NONE", None)
             if pm_none is not None:
                 try:
@@ -243,13 +260,9 @@ class NetworkManager:
             kwargs = {"password": CONFIG["ap_pass"]}
             if auth is not None:
                 kwargs["authmode"] = auth
-            try:
-                self.wlan_ap.config(ssid=CONFIG["ap_ssid"], **kwargs)
-            except (ValueError, TypeError):
-                # Fallback for older firmware that only knows 'essid'
-                self.wlan_ap.config(essid=CONFIG["ap_ssid"], **kwargs)
+            self.wlan_ap.config(ssid=CONFIG["ap_ssid"], **kwargs)
 
-            # Custom-Builds can RFC-8910/DHCP Option 114 direkt setzen.
+            # Custom builds can set RFC-8910/DHCP Option 114 directly.
             # Standard MicroPython rejects the key; captive DNS and the sample endpoints
             # then continue to work.
             try:
@@ -263,7 +276,6 @@ class NetworkManager:
 
             ip_ap = self.wlan_ap.ifconfig()[0]
             app.stats["ap_ip"] = ip_ap
-            self.ap_active = True
             log("INFO", "WIFI", "Configuration AP started on %s" % ip_ap)
 
             # As long as the factory password is active, everyone knows it in radio
@@ -277,11 +289,10 @@ class NetworkManager:
             app.log_error("WIFI", "AP startup failed")
 
     def _stop_ap(self):
-        """Setup-Funkteil im Normalbetrieb freigeben."""
+        """Release the setup radio during normal operation."""
         try:
             if self.wlan_ap.active():
                 self.wlan_ap.active(False)
-            self.ap_active = False
             app.stats["ap_ip"] = "N/A"
         except Exception as e:
             log("WARN", "WIFI", "Could not stop AP: %s" % e)
@@ -298,7 +309,7 @@ class NetworkManager:
             self.wlan_ap.active(False)
             await asyncio.sleep_ms(200)
         try:
-            return await self._connect_sta_versuch()
+            return await self._connect_sta_attempt()
         finally:
             if disable_ap:
                 self._start_ap()
@@ -316,9 +327,9 @@ class NetworkManager:
 
         interval = int(CONFIG.get("ap_channel_switch_interval_sec", 60))
         if interval <= 0:
-            return False               # AP hat Vorrang, er geht nie weg
+            return False               # AP retains priority and stays active
 
-        if self._sta_versuche == 0:
+        if self._sta_attempts == 0:
             return True
         now = time.ticks_ms()
         interval = interval * 1000
@@ -327,8 +338,8 @@ class NetworkManager:
             return True
         return False
 
-    def _hostname_setzen(self):
-        """Has to happen VOR active(True), otherwise it only applies when the next connection is set up."""
+    def _set_hostname(self):
+        """Set before active(True) so it applies to the current connection."""
         name = CONFIG.get("hostname", "")
         if not name:
             return
@@ -339,8 +350,6 @@ class NetworkManager:
 
     def _remember_sta_link(self, ssid=None):
         """Keep the last useful radio values; most ports discard them on loss."""
-        if ssid:
-            self._last_sta_ssid = ssid
         try:
             self._last_sta_rssi = self.wlan_sta.status("rssi")
         except (AttributeError, OSError, ValueError):
@@ -374,7 +383,7 @@ class NetworkManager:
                 return False
         except OSError:
             return False
-        _zeit_holen()
+        _sync_ntp_time()
         return True
 
     def _adopt_restored_connection(self):
@@ -390,11 +399,42 @@ class NetworkManager:
             return False               # associated, but not yet an address
         app.stats["sta_ip"] = ip
         app.stats["net_mode"] = "STA+AP"
+        self._adopt_wifi_profile()
         app.wifi_connected_event.set()
         field_recorder.event("wifi_restored", {"profile": app.stats.get("wifi_profile")})
         log("INFO", "WIFI", "STA connection automatically restored: %s" % ip)
-        _zeit_holen()
+        _sync_ntp_time()
         return True
+
+    def _adopt_wifi_profile(self):
+        # Driver reconnect has no connection-round scan and may have changed SSID.
+        self._connect_scan_missing = self._connect_scan_sec = None
+        self._wifi_profile = None
+        try:
+            ssid = self.wlan_sta.config("essid")
+            if isinstance(ssid, bytes):
+                ssid = ssid.decode("utf-8")
+        except (AttributeError, OSError, ValueError):
+            ssid = None
+        if ssid:
+            self._wifi_profile = next(("network-%d" % (index + 1)
+                for index, item in enumerate(configured_networks()) if item[0] == ssid), None)
+        app.stats["wifi_profile"] = self._wifi_profile
+
+    def wifi_view(self):
+        profile = getattr(self, "_wifi_profile", None) if app.wifi_connected_event.is_set() else None
+        stamp = getattr(self, "_connect_scan_sec", None)
+        missing = getattr(self, "_connect_scan_missing", None)
+        age = None if stamp is None else app.uptime_seconds() - stamp
+        if age is not None and age < 0:
+            age = None
+        unseen = None
+        if profile and missing is not None and age is not None:
+            index = int(profile[8:])
+            unseen = [item for item in missing if int(item[8:]) < index]
+        return {"profile": profile,
+                "role": None if profile is None else "primary" if profile == "network-1" else "fallback",
+                "unseen": unseen, "scan_age_sec": None if age is None else min(DIAGNOSTIC_MAX, age)}
 
     async def _scan(self):
         """Wi-Fi scan, or none if it doesn't go. Takes about three seconds, measured by the device. It's only worth it from two configured networks -- a single one would pay you three seconds to find out what you're trying anyway. Never call this while recording (check app.recording_active() first).
@@ -421,12 +461,12 @@ class NetworkManager:
             except OSError:
                 pass
 
-            self._hostname_setzen()
+            self._set_hostname()
 
             log("INFO", "WIFI", "Connecting to configured STA network...")
             self.wlan_sta.connect(ssid, password)
         except Exception as e:
-            # Typisch: "Wifi Internal Error" nach fehlgeschlagenem Versuch.
+            # Typical: "Wifi Internal Error" after a failed attempt.
             # Re-initialize interface hard and report failure.
             log("ERROR", "WIFI", "Wi-Fi connect() failed: %s" % e)
             app.log_error("WIFI", "connect(): %s" % e)
@@ -448,15 +488,15 @@ class NetworkManager:
                 # persistent or serial logs.
                 log("INFO", "WIFI", "STA connected: %s" % ip_sta)
                 app.stats["sta_ip"] = ip_sta
+                self._wifi_profile = profile if profile != "unconfigured" else None
                 app.stats["wifi_ssid_active"] = ssid
-                app.stats["wifi_ssid_aktiv"] = ssid  # alias of wifi_ssid_active until the alias removal after the state package (#20)
                 app.stats["last_wifi_error"] = None
                 app.stats["wifi_status_code"] = None
                 self._remember_sta_link(ssid)
                 field_recorder.event("wifi_result", {"profile": profile, "result": "connected",
                                      "rssi": self._last_sta_rssi, "channel": self._last_sta_channel})
                 app.wifi_connected_event.set()
-                _zeit_holen()
+                _sync_ntp_time()
                 return True
             # Signs of life also during long series of experiments - otherwise the
             # watchdog holds the task incorrectly for hanging.
@@ -481,7 +521,7 @@ class NetworkManager:
             (status_code if status_code is not None else "unknown", error_code))
         return False
 
-    async def _connect_sta_versuch(self):
+    async def _connect_sta_attempt(self):
         """Try visible networks in configured priority order, never by RSSI.
 
         A connected fallback stays connected until it is lost. For multiple
@@ -490,16 +530,18 @@ class NetworkManager:
         networks = configured_networks()
         if not networks:
             return False
-        self._sta_versuche += 1
+        self._sta_attempts += 1
 
         try:
             if not self.wlan_sta.active():
-                self._hostname_setzen()
+                self._set_hostname()
                 self.wlan_sta.active(True)
                 await asyncio.sleep_ms(100)
 
             if self.wlan_sta.isconnected():
                 app.stats["sta_ip"] = self.wlan_sta.ifconfig()[0]
+                if not app.wifi_connected_event.is_set():
+                    self._adopt_wifi_profile()
                 app.wifi_connected_event.set()
                 return True
         except OSError as e:
@@ -511,8 +553,23 @@ class NetworkManager:
 
         # A scan blocks the loop for about three seconds; while recording all
         # configured networks are tried in their configured order instead.
+        self._connect_scan_missing = self._connect_scan_sec = None
+        self._wifi_profile = None
         if len(networks) > 1 and not app.recording_active():
-            networks = order_networks(networks, await self._scan())
+            scan = await self._scan()
+            if scan is not None:
+                # Bound new temporary state by configured profiles, not nearby APs.
+                missing = set(item[0] for item in networks)
+                for entry in scan:
+                    try:
+                        # A name that is not UTF-8 matches no profile (#143).
+                        missing.discard(entry[0].decode())
+                    except (AttributeError, IndexError, TypeError, UnicodeError):
+                        pass
+                self._connect_scan_missing = ["network-%d" % (index + 1)
+                    for index, item in enumerate(networks) if item[0] in missing]
+                self._connect_scan_sec = app.uptime_seconds()
+            networks = order_networks(networks, scan)
 
         # At most four nets per round, otherwise it will take too long.
         networks = networks[:4]
@@ -528,7 +585,6 @@ class NetworkManager:
 
         app.stats["sta_ip"] = "Failed"
         app.stats["wifi_ssid_active"] = ""
-        app.stats["wifi_ssid_aktiv"] = ""  # alias of wifi_ssid_active until the alias removal after the state package (#20)
         app.wifi_connected_event.clear()
 
         # Putting the driver to rest. wlan.connect() switches on the ESP32 the automatic
@@ -663,7 +719,7 @@ class NetworkManager:
                             sta_success = False
                             break
                 if sta_success:
-                    commit_pending_config(app.stats.get("wifi_ssid_aktiv"))
+                    commit_pending_config(app.stats.get("wifi_ssid_active"))
                 elif rollback_pending_config():
                     log("WARN", "WIFI", "Trying last known working Wi-Fi network.")
                     sta_success = await self._connect_sta()
@@ -683,8 +739,8 @@ class NetworkManager:
             self._enter_rollback_guard()
 
         # 3. MAINTENANCE LOOP
-        fehlversuche = 0 if sta_success else 1
-        naechster_versuch = 0
+        failures = 0 if sta_success else 1
+        next_attempt = 0
         while not shutdown_event.is_set():
             await asyncio.sleep(5)
             app.beat("network")
@@ -710,9 +766,9 @@ class NetworkManager:
                 # The driver reports the link; a deferred NTP sync runs only on a
                 # connected station.
                 self._ntp_catch_up()
-                self._remember_sta_link(app.stats.get("wifi_ssid_aktiv"))
-                fehlversuche = 0
-                naechster_versuch = 0
+                self._remember_sta_link(app.stats.get("wifi_ssid_active"))
+                failures = 0
+                next_attempt = 0
                 self._stop_ap()
                 app.set_access_state("ONLINE")
                 app.stats["net_mode"] = "STA"
@@ -726,34 +782,34 @@ class NetworkManager:
                 app.wifi_connected_event.clear()
                 app.stats["sta_ip"] = "N/A"
                 app.stats["last_wifi_error"] = "connection_lost"
-                fehlversuche = 0
+                failures = 0
                 # If it fails, it starts within the 30-s window of the recovery AP; an
                 # additional waiting time would add both times unnecessarily.
-                naechster_versuch = 0
+                next_attempt = 0
                 app.set_access_state("CONNECTING")
 
-            # Backoff statt starrem 5-s-Takt. wifi_reconnects counts bis
-            # V9.3 the loop passes, not the attempts.
-            if naechster_versuch > 0:
-                naechster_versuch -= 5
+            # Back off between attempts rather than retrying every five seconds.
+            # wifi_reconnects counts connection attempts.
+            if next_attempt > 0:
+                next_attempt -= 5
                 continue
 
             app.stats["wifi_reconnects"] += 1
             sta_success = await self._connect_sta()
             if sta_success:
-                fehlversuche = 0
-                naechster_versuch = 0
+                failures = 0
+                next_attempt = 0
                 self._stop_ap()
                 app.set_access_state("ONLINE")
                 app.stats["net_mode"] = "STA"
             else:
-                fehlversuche += 1
+                failures += 1
                 if not self.wlan_ap.active():
                     self._start_ap()
                 app.set_access_state("RECOVERY")
                 app.stats["net_mode"] = "AP_RECOVERY"
-                naechster_versuch = backoff_delay(fehlversuche, 60, 300)
-                field_recorder.event("wifi_backoff", {"delay_sec": naechster_versuch})
+                next_attempt = backoff_delay(failures, 60, 300)
+                field_recorder.event("wifi_backoff", {"delay_sec": next_attempt})
 
         log("INFO", "WIFI", "Network manager task stopped.")
 
@@ -768,7 +824,7 @@ class NetworkManager:
 # MSM families according to RTCM3: one block of 10 numbers per constellation, the offset
 # in it determines the family (MSM1..MSM7). 1071..1077 GPS, 1081..1087 GLONASS,
 # 1091..1097 Galileo, 1101..1107 SBAS, 1111..1117 QZSS, 1121..1127 BeiDou
-def msm_familie(number):
+def msm_family(number):
     """'MSM4', 'MSM5', 'MSM7' ... or None, if it is not an MSM message. The reason why this function exists is that Quectel documents for the LC29H MSM4 and MSM7 as input, but the ReNEP network sends MSM5.
     """
     if not 1071 <= number <= 1127:
@@ -783,6 +839,12 @@ WEEK_MS = 604_800_000
 DAY_MS = 86_400_000
 # A caster stream that still delivers data this long after its first block counts as a success.
 NTRIP_STABLE_STREAM_MS = 60000
+# Every stream read first waits for one full scheduler round (asyncio Stream.read
+# queues the socket before reading). With 512-byte reads the correction stream was
+# capped at the loop rate: about 3 KB/s under recording load, a caster backlog and a
+# correction age of up to 85 s in the field (#125). A read takes what is waiting, up to
+# this size, so one round can drain about a full TCP window.
+NTRIP_READ_BYTES = 4096
 # Index (number - 1070) // 10 of an MSM message number -> constellation.
 _MSM_SOURCES = ("GPS", "GLO", "GAL", "SBAS", "QZSS", "BDS", "IRNSS")
 # Service CRS (1300) and RTCM CRS (1302): the only types whose CRC is checked and
@@ -849,12 +911,17 @@ def _utc_sow_ms(tm=None):
 
 
 class RtcmCounter:
-    """Counts RTCM3 message types in the continuous stream and decodes the GNSS epoch of MSM messages to report the real age of the corrections. Works as a state automaton with a fixed 7-byte header buffer, allocated once: the correction data continues unchanged and without delay to the module, here only the frame format is read. Frame format: D3 | 6 bits reserved + 10 bits length | payload | 3 bytes CRC24Q. The message number is the first 12 bits of the payload; an MSM header continues with a 12-bit station id and a 30-bit epoch (payload bytes 3..6). The CRC is deliberately NOT checked for counting (the diagnostics probe does): frame synchronisation over the length field is enough for a statistic, and epochs failing a plausibility check are ignored. Only 1300 (service CRS) and 1302 (RTCM CRS) are CRC-checked, because their frame name may be adopted into the field setup (#38b); a CRC-valid announcement is decoded when its payload changed and belongs to the current stream (drop_crs). Once in the clock, the automaton stays in the clock; a 0xD3 in the payload can start a false frame, which washes out after a few frames. Everything is O(1) per byte and per summary().
+    """Counts RTCM3 messages and decodes MSM epoch age with a fixed 22-byte header.
+
+    Counts and diagnostic age retain their original plausibility-only semantics.
+    CRC24Q additionally validates CRS announcements and complete MSM sequences.
+    The latter prove previous service and candidate success for the NTRIP trial;
+    every MSM is checked even when no trial runs. No full frame is buffered.
 
     Epoch age: the device clock (UTC, 1 s resolution, valid only 2024..2099) is converted to the epoch's time scale (GPS/Galileo/QZSS/SBAS/IRNSS time of week = UTC + leap seconds, BeiDou = GPS - 14 s, GLONASS = Moscow day of week + ms of day), the age is the difference modulo a week (a day when GLONASS reports day 7), future epochs clamp to 0. The age is stored with the tick of its decode and grows with ticks_ms() afterwards. A clock step (NTP, or the RMC re-sync in gnss.py) between two valid times drops the cached age at once and the next MSM frame restores it, i.e. within about a second. The epoch cache holds the most recent MSM of any constellation.
     """
 
-    SEARCH, LENGTH, NUMBER, REST, EPOCH, CRS = 0, 1, 2, 3, 4, 5
+    SEARCH, LENGTH, NUMBER, REST, EPOCH, CRS, MSM = 0, 1, 2, 3, 4, 5, 6
 
     def __init__(self):
         self.counts = {}
@@ -870,8 +937,8 @@ class RtcmCounter:
         self._epoch_clock_steps = 0
         self._state = self.SEARCH
         # Header bytes of the current frame: two length bytes, then the payload up to
-        # the end of an MSM epoch field; _head_len of them are valid.
-        self._buf = bytearray(7)
+        # the fixed MSM masks; _head_len of them are valid during number decode.
+        self._buf = bytearray(22)
         self._head_len = 0
         self._payload_len = 0
         self._rest = 0
@@ -895,6 +962,18 @@ class RtcmCounter:
         self._rtcm_crs_uptime_ms = 0
         self.crs_crc_failures = 0
         self.crs_rejected = 0
+        # Continuous CRC proof, independent of the RTC and diagnostic age cache.
+        self.valid_msm_ms = None
+        self._valid_msm_uptime_sec = None
+        self.first_valid_msm_ms = None
+        self.valid_msm_epoch = None
+        self._msm_epochs = [None] * 7
+        self._msm_station = None
+        self._msm_bad = False
+        self._msm_cells = 0
+        self._msm_mask_end = 169
+        self._msm_satellites = 0
+        self._msm_signals = 0
 
     def reset_stream(self):
         """Call on a new connection: the parser restarts at a frame boundary and the
@@ -908,7 +987,28 @@ class RtcmCounter:
         self.last_epoch_age_ms = None
         self.last_epoch_ticks_ms = None
         self.last_epoch_source = None
+        self.reset_msm_sequence()
         self.drop_crs()
+
+    def reset_msm_sequence(self):
+        self._msm_station = None
+        self._msm_bad = False
+        for index in range(7):
+            self._msm_epochs[index] = None
+
+    def reset_msm_proof(self):
+        """A new config generation cannot inherit proof or a partial old frame.
+
+        Cached age and CRS belong to the retained stream and stay on fallback-only
+        changes; a real new connection still uses reset_stream().
+        """
+        self.valid_msm_ms = None
+        self._valid_msm_uptime_sec = None
+        self.first_valid_msm_ms = None
+        self.valid_msm_epoch = None
+        self.reset_msm_sequence()
+        self._state = self.SEARCH
+        self._head_len = self._payload_len = self._rest = 0
 
     def drop_crs(self):
         """Forget both CRS announcements: they belong to the stream that sent them."""
@@ -926,11 +1026,12 @@ class RtcmCounter:
         bytes go into the fixed _buf, the rest of a payload and the CRC are skipped
         by index arithmetic. A 1300/1302 frame instead runs byte by byte through the
         CRC (state CRS, the same byte count as REST), its payload start goes into
-        the fixed _crs_buf. No buffer is allocated per frame."""
+        the fixed _crs_buf. MSM uses the same running CRC plus bounded header/mask
+        counting. No buffer is allocated per frame."""
         n = len(data)
         self.bytes_total += n
         SEARCH, LENGTH, NUMBER, REST = self.SEARCH, self.LENGTH, self.NUMBER, self.REST
-        CRS = self.CRS
+        CRS, MSM = self.CRS, self.MSM
         state = self._state
         buf = self._buf
         head = self._head_len
@@ -979,9 +1080,18 @@ class RtcmCounter:
                                            + max(0, time.ticks_diff(now, app._uptime_at)))
                     if (1071 <= number <= 1137 and 1 <= number % 10 <= 7
                             and payload_len >= 7):
-                        # MSM header: keep collecting up to the end of the epoch field.
-                        state = self.EPOCH
+                        # CRC covers every MSM, including the prior-working proof.
+                        crc = _crc24q(_crc24q(0, 0xD3), lead)
+                        crc = _crc24q(_crc24q(crc, payload_len & 0xFF), buf[0])
+                        self._crc = _crc24q(crc, buf[1])
+                        self._crc_got = 0
+                        self._msm_cells = 0
+                        self._msm_mask_end = 169
+                        rest = payload_len - 2 + 3
+                        state = MSM
                     else:
+                        if 1071 <= number <= 1137 and 1 <= number % 10 <= 7:
+                            self._msm_bad = True  # even the short header is a damaged member
                         rest = payload_len - 2 + 3
                         head = 0
                         state = REST
@@ -994,6 +1104,31 @@ class RtcmCounter:
                             self._crc = _crc24q(crc, buf[1])
                             self._crc_got = 0
                             state = CRS
+            elif state == MSM:
+                position = payload_len + 3 - rest
+                if rest > 3:
+                    self._crc = _crc24q(self._crc, b)
+                    if position < 22:
+                        buf[position] = b
+                    if position == 6:
+                        self._decode_epoch((buf[0] << 4) | (buf[1] >> 4), buf)
+                    if position == 21:
+                        self._msm_satellites = sum(_crs_bits(buf, bit, 1)
+                                                   for bit in range(73, 137))
+                        self._msm_signals = sum(_crs_bits(buf, bit, 1)
+                                                for bit in range(137, 169))
+                        self._msm_mask_end = 169 + self._msm_satellites * self._msm_signals
+                    if position >= 21 and position * 8 < self._msm_mask_end:
+                        for bit in range(max(169, position * 8),
+                                         min(self._msm_mask_end, position * 8 + 8)):
+                            self._msm_cells += (b >> (7 - bit % 8)) & 1
+                else:
+                    self._crc_got = (self._crc_got << 8) | b
+                rest -= 1
+                if rest == 0:
+                    self._msm_frame(payload_len, lead)
+                    head = 0
+                    state = SEARCH
             elif state == CRS:
                 # Payload into the capture (first CRS_CAPTURE_BYTES), all of it
                 # through the CRC, then the three received CRC bytes.
@@ -1022,6 +1157,46 @@ class RtcmCounter:
         self._payload_len = payload_len
         self._rest = rest
         self._lead = lead
+
+    def _msm_frame(self, length, lead):
+        """Credit an observed complete, nonempty MSM sequence; never buffer a frame.
+
+        MMB=0 terminates a sequence across constellations. A damaged member poisons
+        that sequence until a terminal member, including a damaged terminal itself.
+        Epochs are compared within each constellation (their time scales differ).
+        """
+        buf = self._buf
+        number = (buf[0] << 4) | (buf[1] >> 4)
+        kind = number % 10
+        station = _crs_bits(buf, 12, 12)
+        epoch = _crs_bits(buf, 24, 30)
+        more = bool(buf[6] & 2)
+        system = (number - 1070) // 10
+        expected = (self._msm_mask_end
+                    + self._msm_satellites * (10, 10, 10, 18, 36, 18, 36)[kind - 1]
+                    + self._msm_cells * (15, 27, 42, 48, 63, 65, 80)[kind - 1])
+        valid = (not lead & 0xFC and self._crc == self._crc_got
+                 and length >= 22 and self._msm_cells > 0
+                 and length == (expected + 7) // 8)
+        if system == 1:  # GLONASS day-of-week plus milliseconds-of-day.
+            valid = valid and epoch & 0x7FFFFFF < DAY_MS
+        else:
+            valid = valid and epoch < WEEK_MS
+        if self._msm_station is None:
+            self._msm_station = station
+        previous = self._msm_epochs[system]
+        if (not valid or self._msm_station != station
+                or (previous is not None and previous != epoch)):
+            self._msm_bad = True
+        self._msm_epochs[system] = epoch
+        if not more and self._crc == self._crc_got:
+            if not self._msm_bad:
+                self.valid_msm_ms = time.ticks_ms()
+                self._valid_msm_uptime_sec = app.uptime_seconds()
+                if self.first_valid_msm_ms is None:
+                    self.first_valid_msm_ms = self.valid_msm_ms
+                self.valid_msm_epoch = (station, tuple(self._msm_epochs))
+            self.reset_msm_sequence()
 
     def _crs_frame(self, payload_len):
         """End of a 1300/1302 frame (E2, E6, E7a): a CRC failure keeps the previous
@@ -1212,23 +1387,20 @@ class RtcmCounter:
         """The one stale rule: an epoch older than ntrip_max_epoch_age_sec; no age is not stale."""
         return age_ms is not None and age_ms > CONFIG["ntrip_max_epoch_age_sec"] * 1000
 
-    def epoch_stale(self, now_ms=None):
-        return self.age_is_stale(self.epoch_age_ms(now_ms))
-
-    def summary(self):
-        """Report for /status and /rtcm."""
-        familien = []
+    def summary(self, compact=False):
+        """Report for /status and /rtcm; SSE skips the type-counter table."""
+        families = []
         for number in self.counts:
-            fam = msm_familie(number)
-            if fam and fam not in familien:
-                familien.append(fam)
+            fam = msm_family(number)
+            if fam and fam not in families:
+                families.append(fam)
         age = None
         if self.last_msg_ms is not None:
             age = round(time.ticks_diff(time.ticks_ms(), self.last_msg_ms) / 1000, 1)
         epoch_age = self.epoch_age_ms()
         return {
-            "messages": dict((str(k), v) for k, v in self.counts.items()),
-            "msm": sorted(familien),
+            "messages": None if compact else dict((str(k), v) for k, v in self.counts.items()),
+            "msm": sorted(families),
             "bytes_total": self.bytes_total,
             "last_msg_age_sec": age,
             "arrival_age_sec": age,
@@ -1286,6 +1458,31 @@ class NtripMachine:
         self._stale_since_ms = None
         # A plain attribute, not a property: run() checks it after every read.
         self.reload_requested = False
+        self._loaded_config = None
+        set_ntrip_trial_source(self.trial_eligible)
+
+    @staticmethod
+    def endpoint_values():
+        return tuple(CONFIG.get(key) for key in (
+            "ntrip_enabled", "ntrip_host", "ntrip_port", "ntrip_mount", "ntrip_user",
+            "ntrip_pass", "ntrip_fallback_host", "ntrip_fallback_port",
+            "ntrip_fallback_mount", "ntrip_fallback_user", "ntrip_fallback_pass"))
+
+    def trial_proven(self):
+        return (self._loaded_config == self.endpoint_values()
+                and self.rtcm.valid_msm_ms is not None and bool(self.endpoints)
+                and CONFIG.get("ntrip_enabled", True))
+
+    def msm_age_sec(self):
+        """Historical complete CRC epoch proof for this loaded configuration only."""
+        stamp = self.rtcm._valid_msm_uptime_sec
+        if stamp is None or not self.trial_proven():
+            return None
+        age = app.uptime_seconds() - stamp
+        return min(DIAGNOSTIC_MAX, age) if age >= 0 else None
+
+    def trial_eligible(self):
+        return self.trial_proven() and app.stats.get("ntrip_state") == "streaming"
 
     @staticmethod
     def configured_endpoints():
@@ -1334,15 +1531,24 @@ class NtripMachine:
         a fresh round, no backoff pending; the running attempt (if any) ends.
         """
         self.reload_requested = False
+        values = self.endpoint_values()
+        if self._loaded_config != values:
+            self._loaded_config = values
+            self.rtcm.reset_msm_proof()
         self.endpoints = self.configured_endpoints()
         app.stats["ntrip_config"] = self.config_state()
+        # Actual completed loads, not reload requests or connection attempts.
+        app.stats["ntrip_config_loads"] = min(
+            DIAGNOSTIC_MAX, app.stats.get("ntrip_config_loads", 0) + 1)
         if current is not None and current in self.endpoints:
+            ntrip_trial_tick(time.ticks_ms(), app.wifi_connected_event.is_set(), start=True)
             self.index = self.endpoints.index(current)
             return True
         self.index = 0
         self.retry_count = 0
+        app.stats["ntrip_attempt"] = None
         self.settled_state = "backoff"
-        app.stats["last_ntrip_error_code"] = None
+        set_ntrip_error(None)
         app.stats["ntrip_backoff_sec"] = 0
         if not self.endpoints:
             app.stats["ntrip_endpoint"] = None
@@ -1352,6 +1558,8 @@ class NtripMachine:
         return self.endpoints[self.index]
 
     def begin_attempt(self):
+        app.stats["ntrip_attempt"] = min(DIAGNOSTIC_MAX, self.retry_count + 1)
+        ntrip_trial_tick(time.ticks_ms(), app.wifi_connected_event.is_set(), start=True)
         self.stable = False
         self.first_data_ms = None
 
@@ -1371,14 +1579,15 @@ class NtripMachine:
     def park(self):
         # Parked: the state of the last attempt (backoff, or auth_error/mount_error
         # after a permanent error), no backoff pending, the reason in the code.
-        app.stats["last_ntrip_error_code"] = "retries_exhausted"
+        set_ntrip_error("retries_exhausted")
         app.stats["ntrip_backoff_sec"] = 0
         app.set_ntrip_state(self.settled_state)
 
     def release(self):
         # Released (by a Wi-Fi loss): a fresh count, and the parked reason goes with it.
         self.retry_count = 0
-        app.stats["last_ntrip_error_code"] = None
+        app.stats["ntrip_attempt"] = None
+        set_ntrip_error(None)
 
     def settle(self, outcome, permanent):
         """Settle one finished attempt; returns the seconds to wait before the next.
@@ -1388,6 +1597,7 @@ class NtripMachine:
         or a stale-backlog reconnect; a 200 alone is not success.
         """
         self.retry_count, succeeded = self.settle_attempt(self.retry_count, outcome, self.stable)
+        app.stats["ntrip_attempt"] = None if succeeded else min(DIAGNOSTIC_MAX, self.retry_count)
         self.index = 0 if succeeded else (self.index + 1) % len(self.endpoints)
         completed_round = self.index == 0
         settled_state = app.stats.get("ntrip_state")
@@ -1395,11 +1605,11 @@ class NtripMachine:
             settled_state = "backoff"
             app.set_ntrip_state("backoff")
         self.settled_state = settled_state
-        # 401/404 does not heal with a new attempt: the slowest beat, once the
-        # round is over (until V9.3 the client ran in a 5-s beat against it).
-        wartezeit = self.retry_wait(self.retry_count, completed_round, permanent)
-        app.stats["ntrip_backoff_sec"] = wartezeit
-        return wartezeit
+        # 401/404 errors need the longest retry delay once the endpoint round ends;
+        # retrying every five seconds cannot resolve them.
+        delay_sec = self.retry_wait(self.retry_count, completed_round, permanent)
+        app.stats["ntrip_backoff_sec"] = delay_sec
+        return delay_sec
 
     def clear_stale(self):
         """Forget the stale flag silently (new connection or connection end); the
@@ -1437,7 +1647,7 @@ class NtripMachine:
         age = self.rtcm.epoch_age_ms(now_ms)
         log("INFO", "NTRIP", "Correction epochs stale for %d s; reconnecting to drop the backlog."
             % (time.ticks_diff(now_ms, self._stale_since_ms) // 1000))
-        app.stats["last_ntrip_error_code"] = "stale_backlog"
+        set_ntrip_error("stale_backlog")
         app.stats["ntrip_retries"] += 1
         return {"reason": "stale_backlog",
                 "epoch_age_sec": None if age is None else round(age / 1000, 1)}
@@ -1468,7 +1678,7 @@ class NtripMachine:
         outcome is always a code here: only a shutdown or a cancellation (a BaseException
         the except clause in run() does not catch) leaves it empty, and neither is settled.
         """
-        app.stats["last_ntrip_error_code"] = outcome
+        set_ntrip_error(outcome)
         if stable or outcome == "stale_backlog":
             return 0, True
         app.stats["ntrip_retries"] += 1
@@ -1509,6 +1719,148 @@ class NtripClient:
         self._attempt_endpoint = None
         # Set once a reload closed the attempt's connection (see reload()).
         self._reload_closed = False
+        self._trial_task = None
+        self._running = False
+        self._source_task = None
+        self._source_token = None
+        self._source_result = None
+        self._source_stamp = None
+        self._source_config = None
+
+    def _invalidate_source(self):
+        self._source_token = None
+        self._source_result = self._source_stamp = self._source_config = None
+        if self._source_task is not None:
+            self._source_task.cancel()
+
+    def sourcetable_view(self):
+        if (self._source_result is None
+                or self._source_config != self.machine.endpoint_values()):
+            return None
+        result = dict(self._source_result)
+        age = app.uptime_seconds() - self._source_stamp
+        result["age_sec"] = min(DIAGNOSTIC_MAX, age) if age >= 0 else None
+        return result
+
+    async def _source_lookup(self, endpoint):
+        import sys
+        writer = source = None
+        previous = sys.modules.get("ntrip_source")
+        started = time.ticks_ms()
+        try:
+            import ntrip_source as source
+            if time.ticks_diff(time.ticks_ms(), started) >= 12000:
+                raise ValueError("timeout")
+            # asyncio's resolver may perform synchronous DNS. The deadline bounds
+            # cooperative I/O only, not a blocking platform resolver call.
+            reader, writer = await source.open_connection(endpoint["host"], endpoint["port"], started)
+            timing = source._SourceTableReader(reader, started)
+            request = dict(endpoint)
+            request["mount"] = ""  # source table, never GGA or rover coordinates
+            timing.seconds_left()
+            writer.write(self._build_request(request))
+            await asyncio.wait_for(writer.drain(), timing.seconds_left())
+            return await source.read_table(reader, started, endpoint["mount"], CONFIG,
+                                           app.identity or {})
+        finally:
+            try:
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+                    # MicroPython Stream.close alone does not close its socket.
+                    sock = getattr(writer, "s", None)
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(writer.wait_closed(), .1)
+                    except (Exception, asyncio.CancelledError):
+                        pass
+            finally:
+                writer = reader = timing = None
+                # Only this request's import; never evict a pre-existing/foreign
+                # module. Interned strings and first-use asyncio costs survive.
+                if previous is None and source is not None and sys.modules.get("ntrip_source") is source:
+                    del sys.modules["ntrip_source"]
+                source = None
+
+    async def read_sourcetable(self, role):
+        """One explicit lookup; no table fetch from boot, polling or live views."""
+        if self._source_task is not None:
+            raise ValueError("sourcetable_busy")
+        endpoint = next((item for item in self.machine.configured_endpoints()
+                         if item["label"] == role), None)
+        if endpoint is None:
+            raise ValueError("endpoint_unavailable")
+        token = object()
+        self._source_token = token
+        self._source_result = self._source_stamp = None
+        self._source_config = self.machine.endpoint_values()
+        result = {"source": "ntrip_str.misc", "endpoint": role, "frame": None,
+                  "state": "unknown", "note": None, "truncated": False,
+                  "redacted": False, "error": None, "age_sec": None}
+        task = self._source_task = asyncio.create_task(self._source_lookup(endpoint))
+        try:
+            try:
+                result.update(await asyncio.wait_for(task, 12))
+            except asyncio.CancelledError:
+                if self._source_token is token:
+                    raise
+                result["error"] = "configuration_changed"
+            except asyncio.TimeoutError:
+                result["error"] = "timeout"
+            except ValueError as error:
+                # Only fixed parser codes, never exception text from a provider.
+                code = error.args[0] if error.args else None
+                allowed = ("timeout", "table_limit", "header_limit", "record_limit",
+                           "incomplete_response", "invalid_response", "provider_refused",
+                           "invalid_framing", "invalid_content", "invalid_chunk",
+                           "incomplete_table", "invalid_text", "invalid_record", "ambiguous_mount")
+                result["error"] = code if code in allowed else "lookup_failed"
+            except Exception:
+                result["error"] = "lookup_failed"
+            if (self._source_token is not token
+                    or self._source_config != self.machine.endpoint_values()):
+                result.update(state="unknown", note=None, error="configuration_changed",
+                              truncated=False, redacted=False)
+                return result
+            self._source_stamp = app.uptime_seconds()
+            self._source_result = result
+            return self.sourcetable_view()
+        finally:
+            # MicroPython wait_for's external-cancellation path does not join
+            # its child. Keep the busy owner until socket/module cleanup ended.
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (Exception, asyncio.CancelledError):
+                    pass
+            if self._source_task is task:
+                self._source_task = None
+
+    def _ensure_trial_monitor(self):
+        if self._running and self._trial_task is None and ntrip_trial_active():
+            self._trial_task = asyncio.create_task(self._trial_monitor())
+
+    async def _trial_monitor(self):
+        try:
+            while ntrip_trial_active() and not shutdown_event.is_set():
+                ntrip_trial_tick(time.ticks_ms(), app.wifi_connected_event.is_set(),
+                                 valid=self.machine.trial_proven(),
+                                 valid_ms=self.rtcm.first_valid_msm_ms,
+                                 start=not self.machine.endpoints,
+                                 reason=app.stats.get("last_ntrip_error_code"))
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), 1)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._trial_task = None
 
     def reload(self):
         """Take over the saved caster settings without a restart; always True.
@@ -1521,7 +1873,9 @@ class NtripClient:
         announcement is dropped at once unless the running endpoint is kept, with or
         without an open connection (#38b E7).
         """
+        self._invalidate_source()
         self.machine.request_reload()
+        self._ensure_trial_monitor()
         if not NtripMachine.keeps(self._attempt_endpoint):
             self.rtcm.drop_crs()
         if (self._attempt_writer is not None and not self._reload_closed
@@ -1673,7 +2027,7 @@ class NtripClient:
             return False, "caster_error", code
         return False, "protocol_error", None
 
-    async def _sende_gga(self, writer):
+    async def _send_gga(self, writer):
         """Send the GGA sentence of the published fix to the caster, only while it is fresh.
 
         Fresh means younger than fix_stale_after_ms and carrying a fix. Otherwise nothing is
@@ -1712,17 +2066,39 @@ class NtripClient:
 
     async def _gga_due(self, writer):
         """Sends GGA when the interval has expired."""
-        intervall = CONFIG.get("ntrip_gga_interval_sec", 0)
-        if not intervall:
+        interval = CONFIG.get("ntrip_gga_interval_sec", 0)
+        if not interval:
             return False
         # Ticks, not the wall clock: an RTC step must not stall or burst the GGA.
         now = time.ticks_ms()
-        if self._last_gga is not None and time.ticks_diff(now, self._last_gga) < intervall * 1000:
+        if self._last_gga is not None and time.ticks_diff(now, self._last_gga) < interval * 1000:
             return False
         self._last_gga = now
-        return await self._sende_gga(writer)
+        return await self._send_gga(writer)
 
     async def run(self):
+        self._running = True
+        self._ensure_trial_monitor()
+        try:
+            await self._run()
+        finally:
+            self._running = False
+            source_task = self._source_task
+            self._invalidate_source()
+            if source_task is not None:
+                try:
+                    await source_task
+                except (Exception, asyncio.CancelledError):
+                    pass
+            task = self._trial_task
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def _run(self):
         log("INFO", "NTRIP", "Client started.")
         self._last_gga = None
         machine = self.machine
@@ -1861,6 +2237,7 @@ class NtripClient:
                     app.stats["last_ntrip_error"] = error_msg
                     raise Exception(error_msg)
 
+                app.stats["ntrip_attempt"] = None
                 app.set_ntrip_state("streaming")
                 self._flow["connections"] += 1
                 field_recorder.rtcm_boundary()
@@ -1876,7 +2253,7 @@ class NtripClient:
                 # request - VRS and Nearest Mountpoints deliver without them nothing at
                 # all.
                 self._last_gga = None
-                if await self._sende_gga(writer):
+                if await self._send_gga(writer):
                     self._last_gga = time.ticks_ms()
                 if machine.reload_requested and self._reload_ends_attempt(endpoint):
                     reloaded = True
@@ -1888,7 +2265,7 @@ class NtripClient:
                     self._flow["read_attempts"] += 1
                     try:
                         data = await asyncio.wait_for(
-                            reader.read(512),
+                            reader.read(NTRIP_READ_BYTES),
                             CONFIG["ntrip_read_timeout_sec"]
                         )
                     except asyncio.TimeoutError:
@@ -1935,7 +2312,7 @@ class NtripClient:
                         outcome = "eof"
                         break
 
-                    app.stats["last_ntrip_error_code"] = None
+                    set_ntrip_error(None)
                     last_data_ticks_ms = time.ticks_ms()
                     machine.ok_data(last_data_ticks_ms)
                     app.beat("ntrip")
@@ -2023,18 +2400,18 @@ class NtripClient:
                     payload.update(self._attempt_timing())
                     field_recorder.event("ntrip_end", payload)
                 elif outcome is not None and not shutdown_event.is_set():
-                    wartezeit = machine.settle(outcome, permanent_error)
-                    field_recorder.event("ntrip_backoff", {"delay_sec": wartezeit})
+                    delay_sec = machine.settle(outcome, permanent_error)
+                    field_recorder.event("ntrip_backoff", {"delay_sec": delay_sec})
                     self._flow_phase("backoff")
                     log("INFO", "NTRIP", "Retry in %ss (attempt %s)..."
-                        % (wartezeit, machine.retry_count))
+                        % (delay_sec, machine.retry_count))
                     # Sleep in slices so that the watchdog gets further signs of life
                     # during long breaks.
-                    geschlafen = 0
-                    while (geschlafen < wartezeit and not shutdown_event.is_set()
+                    slept = 0
+                    while (slept < delay_sec and not shutdown_event.is_set()
                            and not machine.reload_requested):
-                        await asyncio.sleep(min(5, wartezeit - geschlafen))
-                        geschlafen += 5
+                        await asyncio.sleep(min(5, delay_sec - slept))
+                        slept += 5
                         app.beat("ntrip")
         self._flow_phase("stopped")
         log("INFO", "NTRIP", "NTRIP client task stopped.")

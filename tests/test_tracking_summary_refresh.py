@@ -9,7 +9,6 @@ maintenance) and answer busy instead of falling back to a synchronous scan.
 import asyncio
 import hashlib
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -19,14 +18,14 @@ import support
 from support import state, web
 import measurement
 import tracking
-import test_tracking_summary_read_load as read_load
-from test_measurement import FakeReceiver
-from test_tracking_model import HeldGenerators
+import tracking_summary_read_load_fixtures as read_load
+from measurement_fixtures import FakeReceiver
+from tracking_model_fixtures import HeldGenerators
 
 
 FIX = read_load.FIX
-Writer = read_load.Writer
-reference_summary = read_load.TestTrackingSummaryReadLoad.reference_summary
+ResponseWriter = read_load.ResponseWriter
+reference_summary = read_load.TrackingSummaryReadLoadFixture.reference_summary
 uasyncio = sys.modules["uasyncio"]
 # Taken before any test patches it.
 line_summary = tracking.Tracker._line_summary
@@ -117,7 +116,7 @@ class Fixture:
 
     def make_undone_line(self, name):
         """129 route vertices and one undo: 128 left, "_summary" not in line."""
-        return read_load.TestTrackingSummaryReadLoad.make_undone_line(self, name)
+        return read_load.TrackingSummaryReadLoadFixture.make_undone_line(self, name)
 
 
 class TestSummaryRefresh(Fixture, HeldGenerators, unittest.IsolatedAsyncioTestCase):
@@ -142,7 +141,7 @@ class TestSummaryRefresh(Fixture, HeldGenerators, unittest.IsolatedAsyncioTestCa
         self.line_summary.side_effect = AssertionError("synchronous summary scan")
 
     async def request(self, tracker, method="GET", body=b"", path="/api/tracking"):
-        writer = Writer()
+        writer = ResponseWriter()
         with mock.patch.object(web, "tracker", tracker), \
                 mock.patch.object(web, "_admin_allowed", return_value=True):
             if path == "/api/diagnostics":

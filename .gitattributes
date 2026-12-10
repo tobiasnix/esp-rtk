@@ -1,0 +1,4 @@
+# Preserve byte-exact upstream OFL notices, including Sans CRLF/trailing spaces.
+# The source-manifest hashes and font tests verify these original license bytes.
+fonts/OFL-Sans.txt -text -diff
+fonts/OFL-Code.txt -text

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Live recording: lines, vertices, asset points, undo and the fix worker."""
 import time
-from tracking.common import (CHECKPOINT_BATCH_EVENTS, MAX_LINES_PER_PROJECT, OBJECT_TYPES,
-                             _STAKEOUT_ONLY, _now_seconds)
+import ujson
+from tracking.common import (CHECKPOINT_BATCH_EVENTS, IO_SLOTS, MAX_LINES_PER_PROJECT, OBJECT_TYPES,
+                             _STAKEOUT_ONLY, _retry_wait, _age_sec, _now_seconds, _sample_counts)
 from tracking.guards import (REQUEST_TAG_LIMIT, StorageBusy, UNDO_UNCHECKED, UndoCandidateChanged,
                              _new_inventory_epoch)
 from tracking.frames import _assignable, _frame_assignment
@@ -11,7 +12,136 @@ from tracking.fixes import (_distance_m, _gate_current, _setup_stamps, project_t
                             quality_check)
 
 
+# Accept/read/response chains need several scheduler turns between flash writes.
+# A zero-delay yield lets the next queued append interrupt every one of them.
+RECORD_IO_SERVICE_MS = 100
+
+
+def _record_quality(measurement, detail=False):
+    """Stored evidence only; compact unknown bits refer callers to HTTP detail."""
+    receiver = measurement.get("receiver_accuracy") or {}
+    n, r, _gst = _sample_counts(measurement)
+    values = (measurement.get("fix_quality"),
+              receiver.get("horizontal_sigma_mean_m", receiver.get(
+                  "horizontal_sigma_m", receiver.get("semi_major_sigma_m"))),
+              receiver.get("vertical_sigma_mean_m", receiver.get("altitude_sigma_m")),
+              n, r, (measurement.get("quality") or {}).get("accepted"))
+    if detail:
+        return dict(zip(("fix_quality", "h_sigma_m", "v_sigma_m", "samples",
+                         "rtk_fixed_samples", "accepted"), values))
+    result, unknown = {}, 0
+    for index, key in enumerate(("f", "h", "v", "n", "r", "a")):
+        value = values[index]
+        valid = value is None
+        if value is not None:
+            if index in (1, 2):
+                valid = (type(value) in (int, float) and value >= 0
+                         and value < float("inf"))
+                if valid:
+                    # float32 round(x, 3) overflows near FLT_MAX. Large values
+                    # already have coarser precision than a millimetre.
+                    value = round(value, 3) if value < 1000000 else value
+                    valid = value < float("inf") and (value < 1000000 or
+                            len(ujson.dumps(value)) <= 18)
+            elif index == 5:
+                valid = type(value) is bool
+            else:
+                valid = type(value) is int and 0 <= value <= (8 if index == 0 else 30)
+        if valid:
+            result[key] = value
+        else:
+            unknown |= 1 << index
+    if unknown:
+        result["x"] = unknown
+    return result
+
+
 class RecordingMixin:
+    def _notify(self, event):
+        """Report a durable line_paused or line_resumed journal event to on_event (#126).
+
+        _append calls it once the record is flushed. Never raises: building and
+        delivering the report share one boundary, and a failure is counted in
+        event_hook_errors. An observer must not change the tracker; if it does,
+        the change happens, but its own report is dropped and counted instead
+        of being delivered recursively."""
+        hook = self.on_event
+        if hook is None:
+            return
+        if self._notifying:
+            self.event_hook_errors += 1
+            return
+        self._notifying = True
+        try:
+            line_id = event["line_id"]
+            if event["event"] == "line_resumed":
+                hook("line_resumed", {"line_id": line_id})
+            else:
+                line = self._line(self._project(event["project_id"]), line_id)
+                hook("line_paused", {
+                    "reason": event.get("reason") or "manual", "used": self.feature_count(),
+                    "limit": self.feature_limit(), "line_id": line_id,
+                    "vertex_count": len(line["coordinates"]),
+                    "length_m": round(self._line_lengths.get(line_id, 0.0), 2)})
+        except Exception:
+            self.event_hook_errors += 1
+        finally:
+            self._notifying = False
+
+    def restart_diagnostics_window(self):
+        """Discard the per-sample window, for a field recording that starts now."""
+        window = self._diagnostics_window
+        window[0], window[1], window[2], window[3] = 0, None, 0, None
+        io = self._io_window
+        io[0] = io[1] = io[2] = io[3] = io[4] = None
+        self._index_writes_sampled = self.index_writes
+
+    def _note_append(self, stats, elapsed):
+        """Count one automatic append: since boot in stats, per sample in the window."""
+        stats["tracking_max_append_ms"] = max(stats.get("tracking_max_append_ms", 0), elapsed)
+        window = self._diagnostics_window
+        window[0] += 1
+        window[1] = elapsed if window[1] is None else max(window[1], elapsed)
+        if elapsed > 1000:
+            stats["tracking_appends_over_1000ms"] = stats.get("tracking_appends_over_1000ms", 0) + 1
+            window[2] += 1
+
+    def _note_checkpoint(self, stats, elapsed):
+        """Count one background checkpoint: the last in stats, the window's longest here."""
+        stats["tracking_background_checkpoint_ms"] = elapsed
+        window = self._diagnostics_window
+        window[3] = elapsed if window[3] is None else max(window[3], elapsed)
+
+    def diagnostics_sample(self):
+        """The tracking block of a field-diagnostics sample, None until the store is loaded.
+
+        used, limit, line_state, pause_reason and queue_depth are the values at the
+        call. appends, max_append_ms and appends_over_1000ms (automatic vertices)
+        and background_checkpoint_ms (the longest checkpoint) cover the time since
+        the previous call, which restarts them; the two maxima are None without one.
+        #41: io_max_ms (longest journal flush, index build and replacement,
+        statvfs and point flush) and index_writes cover the same window;
+        index_lag_events, storage_bytes_valid and rewrite_pending are gauges.
+        """
+        appends, longest, slow, checkpoint = self._diagnostics_window
+        io_max = dict(zip(IO_SLOTS, self._io_window))
+        index_writes = self.index_writes - self._index_writes_sampled
+        self.restart_diagnostics_window()
+        if not self._loaded:
+            return None
+        line = self._line(self._project())
+        return {"used": self.feature_count(), "limit": self.feature_limit(),
+                "line_state": line["state"] if line else None,
+                "pause_reason": line.get("pause_reason") if line else None,
+                "queue_depth": len(self._pending_fixes), "appends": appends,
+                "max_append_ms": longest, "appends_over_1000ms": slow,
+                "background_checkpoint_ms": checkpoint,
+                "hook_errors": self.event_hook_errors,
+                "io_max_ms": io_max, "index_writes": index_writes,
+                "index_lag_events": self._index_dirty_events,
+                "storage_bytes_valid": self.storage_bytes_valid(),
+                "rewrite_pending": self._rewrite_pending}
+
     def start_line(self, name, auto_distance_m=1.0, properties=None, fix=None,
                    recording_mode="survey"):
         project = self._project()
@@ -120,6 +250,47 @@ class RecordingMixin:
                       "point": point})
         return point
 
+    def capture_target(self, action, object_type=None):
+        """Admission precheck and target snapshot of a waiting capture (#128 D17, D40).
+
+        Raises the ValueError the storage call would raise for a target that is
+        known to refuse; returns (action, project_id, line_id,
+        project_generation, line_generation)."""
+        if action == "add_vertex":
+            line = self._line(self._project())
+            if not line or line["state"] != "recording":
+                raise ValueError("No line is currently recording.")
+            if self.feature_count() >= self.feature_limit():
+                raise ValueError("Tracking point limit reached.")
+        else:
+            if not self._project():
+                raise ValueError("Select a project first.")
+            if self.feature_count() >= self.feature_limit():
+                raise ValueError("Tracking point limit reached.")
+            if object_type == "stakeout":
+                raise ValueError(_STAKEOUT_ONLY)
+            if object_type not in OBJECT_TYPES:
+                raise ValueError("Unknown object type.")
+        return (action, self.active_project_id, self.active_line_id,
+                self.project_generation, self.line_generation)
+
+    def capture_target_error(self, snapshot):
+        """None while the snapshot's target holds, else (result, message) (#128 D40).
+
+        Assets watch the project generation only; vertices also the line."""
+        action, _project_id, line_id, project_generation, line_generation = snapshot
+        if self.project_generation != project_generation:
+            return ("target", "The active project changed while waiting. Nothing was stored.")
+        if action != "add_vertex" or self.line_generation == line_generation:
+            return None
+        line = self._line(self._project())
+        if line is None or self.active_line_id != line_id:
+            return ("target", "The active line changed while waiting. Nothing was stored.")
+        if line["state"] != "recording":
+            return ("capacity" if line.get("pause_reason") in ("capacity_limit", "storage_reserve")
+                    else "target", "The line stopped recording while waiting. Nothing was stored.")
+        return ("target", "The line was interrupted while waiting. Nothing was stored.")
+
     def _pause_for_capacity(self, reason="capacity_limit"):
         line = self._line(self._project())
         if line and line.get("state") == "recording":
@@ -128,7 +299,7 @@ class RecordingMixin:
             self._last_queued_coordinate = None
             self._append({"event": "line_paused", "project_id": self.active_project_id,
                           "line_id": line["id"], "at": _now_seconds(),
-                          "reason": reason})
+                          "reason": reason}, notify=True)
 
     def set_line_state(self, action, diagnostics=None):
         project, line = self._project(), self._line(self._project())
@@ -146,43 +317,63 @@ class RecordingMixin:
                  "line_id": line["id"], "at": _now_seconds()}
         if action == "finish" and diagnostics:
             event["diagnostics"] = diagnostics
-        self._append(event)
+        self._append(event, notify=action != "finish")
 
-    def undo_candidate(self):
+    def undo_candidate(self, detail=False):
         """The undo candidate of the active project (see _undo_candidate), None without a project."""
         project = self._project()
-        return self._undo_candidate(project) if project else None
+        return self._undo_candidate(project, detail=True) if project and detail else (
+            self._undo_candidate(project) if project else None)
 
-    def _undo_candidate(self, project):
-        candidates = []
+    def _undo_candidate(self, project, detail=False):
+        # Runs on every live poll: the scan over the object points compares the
+        # record_order integers and builds no key per point. The full key
+        # (record_order, "asset", id, None) decides only on an exact tie, which
+        # selects the same record as comparing the whole key for every point.
+        candidate, coordinate, selected, owner = None, None, None, None
+        best_order = best_point = None
         for point in project["points"]:
-            candidates.append((point["measurement"].get("record_order", 0),
-                               "asset", point["id"], None))
+            order = point["measurement"].get("record_order", 0)
+            if best_point is None or order > best_order or (
+                    order == best_order and point["id"] > best_point["id"]):
+                best_order, best_point = order, point
+        if best_point is not None:
+            candidate = (best_order, "asset", best_point["id"], None)
+            coordinate = best_point["coordinate"]
+            selected, owner = best_point["measurement"], best_point
         for line in project["lines"]:
             if line.get("state") != "finished" and line["measurements"]:
                 measurement = line["measurements"][-1]
-                candidates.append((measurement.get("record_order", 0),
-                                   "vertex", line["id"], line["id"]))
-        if not candidates:
+                key = (measurement.get("record_order", 0),
+                       "vertex", line["id"], line["id"])
+                if candidate is None or key > candidate:
+                    # The measurement above has already loaded this immutable
+                    # record into the point cache: no second flash decode.
+                    candidate, coordinate = key, line["coordinates"][-1]
+                    selected, owner = measurement, line
+        if candidate is None:
             return None
-        record_order, kind, feature_id, line_id = sorted(candidates)[-1]
+        record_order, kind, feature_id, line_id = candidate
         index = None
         if kind == "asset":
-            item = next((value for value in project["points"]
-                         if value["id"] == feature_id), None)
-            label = (item or {}).get("name") or "Object point"
+            label = owner.get("name") or "Object point"
         else:
-            line = self._line(project, line_id)
-            index = len((line or {}).get("measurements", []))
-            label = "%s · V-%d" % ((line or {}).get("name", "Line"), index)
+            index = len(owner["measurements"])
+            label = "%s · V-%d" % (owner.get("name", "Line"), index)
         key = (kind, feature_id, index, record_order)
         request_id = None
         for tagged, tag in self._request_tags:
             if tagged == key:
                 request_id = tag
-        return {"kind": kind, "feature_id": feature_id, "line_id": line_id,
+        result = {"kind": kind, "feature_id": feature_id, "line_id": line_id,
                 "label": label, "index": index, "record_order": record_order,
-                "request_id": request_id, "inventory_epoch": self.inventory_epoch}
+                "request_id": request_id, "inventory_epoch": self.inventory_epoch,
+                "coordinate": list(coordinate),
+                "quality": _record_quality(selected, detail)}
+        if detail:
+            result["age_sec"] = _age_sec(_now_seconds(), selected.get("recorded_at"))
+            result["object_type"] = owner.get("object_type") if kind == "asset" else None
+        return result
 
     def undo_last(self, expect=UNDO_UNCHECKED):
         """Remove the undo candidate; with expect only if it is still that candidate (#21c E7).
@@ -247,6 +438,9 @@ class RecordingMixin:
             epoch = _new_inventory_epoch()
         self.inventory_epoch = epoch
         self._request_tags = []
+        # Restore or reactivation exchanged the survey: every waiting capture's target is gone.
+        self.project_generation += 1
+        self.line_generation += 1
 
     def on_fix(self, fix):
         """enqueue_fix() plus the worker's write, for tools and tests."""
@@ -320,42 +514,62 @@ class RecordingMixin:
         self._last_queued_coordinate = coordinate
         return True
 
+    def _publish_storage_stats(self, stats):
+        """The storage counter's state for /status (#41 D33, R-46)."""
+        stats["tracking_storage_bytes_valid"] = self.storage_bytes_valid()
+        stats["tracking_storage_bytes_resyncs"] = self.storage_bytes_resyncs
+        stats["tracking_rewrite_deferrals"] = self.rewrite_deferrals
+        store = self.point_store
+        stats["tracking_point_writer_uncertain"] = store.writer_uncertain or store.end_unknown
+
+    def _idle_storage_job(self, retry):
+        """True when an idle pass runs a compaction: as in rc9, only for
+        CHECKPOINT_BATCH_EVENTS dirty events (a legacy conversion sets them).
+
+        A deferred point-store rewrite starts no compaction (#41 R-53); the
+        next regular compaction performs it. retry is the worker's own
+        [last failed compaction] in ticks_ms: a failed compaction waits
+        STORAGE_RETRY_MS. Explicit maintenance never sees this timer. No idle
+        index rewrite (#41 D1)."""
+        if not self._loaded or self._checkpoint_dirty_events < CHECKPOINT_BATCH_EVENTS:
+            return False
+        return not _retry_wait(time.ticks_ms(), retry[0])
+
+    def _idle_storage_done(self, app, retry, started, error=None):
+        """Book one idle compaction: back-off timers, counters and the error log."""
+        if error is not None:
+            retry[0] = time.ticks_ms()
+            app.stats["tracking_write_errors"] = app.stats.get("tracking_write_errors", 0) + 1
+            app.log_error("TRACK_CHECKPOINT", str(error))
+            return
+        self._checkpoint_dirty_events = 0
+        retry[0] = None
+        self._note_checkpoint(app.stats, max(0, time.ticks_diff(time.ticks_ms(), started)))
+
     async def run_worker(self):
         import uasyncio as asyncio
         from state import app, shutdown_event
+        retry = [None]
         while not shutdown_event.is_set():
             if self.storage_busy or self._install_pending:
                 await asyncio.sleep_ms(50)
                 continue
             if not self._pending_fixes:
                 app.stats["tracking_queue_depth"] = 0
-                if (self._index_dirty_events and self._index_dirty_since is not None and
-                        time.ticks_diff(time.ticks_ms(), self._index_dirty_since) >= 15000):
-                    started = time.ticks_ms()
-                    try:
-                        self._write_index()
-                        self._index_dirty_since = None
-                        app.stats["tracking_background_index_ms"] = max(
-                            0, time.ticks_diff(time.ticks_ms(), started))
-                    except Exception as error:
-                        app.stats["tracking_write_errors"] = (
-                            app.stats.get("tracking_write_errors", 0) + 1)
-                        app.log_error("TRACK_INDEX", str(error))
-                        self._index_dirty_since = time.ticks_ms()
-                if (self._loaded and
-                        self._checkpoint_dirty_events >= CHECKPOINT_BATCH_EVENTS):
+                if self._idle_storage_job(retry):
                     started = time.ticks_ms()
                     try:
                         async with self.maintenance("tracking_checkpoint",
                                                     allow_recording=True):
                             await self.compact_async()
-                        self._checkpoint_dirty_events = 0
-                        app.stats["tracking_background_checkpoint_ms"] = max(
-                            0, time.ticks_diff(time.ticks_ms(), started))
+                        self._idle_storage_done(app, retry, started)
                     except Exception as error:
-                        app.stats["tracking_write_errors"] = (
-                            app.stats.get("tracking_write_errors", 0) + 1)
-                        app.log_error("TRACK_CHECKPOINT", str(error))
+                        self._idle_storage_done(app, retry, started, error)
+                if not self.storage_bytes_valid():
+                    # An invalid counter or an unknown point-store end must not
+                    # wait for status polling (#41 review r2); same limiter.
+                    self._repair_storage_bytes()
+                self._publish_storage_stats(app.stats)
                 await asyncio.sleep_ms(50)
                 continue
             line = self._line(self._project())
@@ -380,13 +594,9 @@ class RecordingMixin:
             app.stats["tracking_queue_depth"] = len(self._pending_fixes)
             try:
                 self.add_vertex(fix, source="automatic")
-                app.stats["tracking_max_append_ms"] = max(
-                    app.stats.get("tracking_max_append_ms", 0), self.last_append_ms)
-                if self.last_append_ms > 1000:
-                    app.stats["tracking_appends_over_1000ms"] = (
-                        app.stats.get("tracking_appends_over_1000ms", 0) + 1)
+                self._note_append(app.stats, self.last_append_ms)
             except Exception as error:
                 app.stats["tracking_write_errors"] = (
                     app.stats.get("tracking_write_errors", 0) + 1)
                 app.log_error("TRACK", str(error))
-            await asyncio.sleep_ms(0)
+            await asyncio.sleep_ms(RECORD_IO_SERVICE_MS)

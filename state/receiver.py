@@ -2,6 +2,7 @@
 """Receiver part of the runtime state: ReceiverState owns the published fix, its freshness, the cached quality gate and the fix-quality timing.
 """
 import time
+import math
 
 from cfg import CONFIG, log
 from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle
@@ -11,6 +12,28 @@ from state.system import _instances
 # The receiver sends GGA before the same epoch's GST: a GGA whose only shortcoming is
 # the missing GST keeps the previous gate verdict this long while GST is arriving.
 GST_GRACE_MS = 2000
+# Gate reasons that only GST decides: a bare GGA cannot have the last two and has the first.
+GST_REASONS = ("gst_required", "gst_horizontal_error_too_high", "gst_vertical_error_too_high")
+
+
+def _holds_for_gst(previous, fix, quality, gst_state):
+    """True when the cached verdict previous stays while the bare fix waits for its GST.
+
+    That is the case when the receiver sends GST and the fix's verdict quality
+    differs from previous only by its missing GST. previous must not lack GST
+    itself (a dropout past the grace is not held again). The other reasons must
+    be exactly those of previous, so that a new non-GST failure applies at once;
+    a fix that only lost its GST ([gst_required]) is held as before (#105).
+    """
+    reasons = quality["reasons"]
+    if (fix.get("receiver_accuracy") or gst_state != "receiving" or previous is None
+            or "gst_required" in previous["reasons"] or "gst_required" not in reasons):
+        return False
+    if reasons == ["gst_required"]:
+        return True
+    others = [reason for reason in reasons if reason not in GST_REASONS]
+    before = [reason for reason in previous["reasons"] if reason not in GST_REASONS]
+    return sorted(others) == sorted(before)
 
 
 class ReceiverState:
@@ -19,7 +42,7 @@ class ReceiverState:
         self._last_update_ms = 0
         self._last_fix_status = None
         self._fix_qual = None
-        self._fix_qual_seit = None
+        self._fix_quality_since = None
         self._fix_qual_changed_ms = None
         self._last_rtk_fixed_ms = None
         # One cached gate verdict: _gate_quality is the last applied quality_check
@@ -31,6 +54,10 @@ class ReceiverState:
         self._gate_quality = None
         self._gate_receiver_accuracy = None
         self._gate_hold_since_ms = None
+        # Display-only complete estimate. It never enters a fix, gate or writer.
+        self._display_accuracy = None
+        self._display_accuracy_ms = None
+        self._display_accuracy_expired = False
         self._fix_ticks_ms = None
         # Sticky: set once the age was seen at or past the limit, cleared only by a
         # newly published fix. A full tick wrap (2**30 ms) would otherwise alias an old
@@ -96,6 +123,7 @@ class ReceiverState:
             self._fix_expired = False
             self._fix_seq += 1
             self._last_update_ms = current_ms
+            self._remember_display_accuracy(fix_data, current_ms, was_stale)
             self._notify_fix(fix_data, quality, current_ms)
             try:
                 from tracking import tracker
@@ -175,6 +203,7 @@ class ReceiverState:
         enriched = dict(self._last_fix)
         enriched["receiver_accuracy"] = dict(gst)
         self._last_fix = enriched
+        self._remember_display_accuracy(enriched, now_ms)
         self._fix_rev += 1
         quality = self._evaluate_gate(enriched, now_ms)
         # The publication time of the enriched GGA, never the GST's arrival.
@@ -188,6 +217,45 @@ class ReceiverState:
             log("ERROR", "TRACK", "Automatic tracking point failed: %s" % error)
             self.log_error("TRACK", str(error))
         return True
+
+    def _remember_display_accuracy(self, fix, now_ms, was_stale=False):
+        if was_stale or not fix.get("qual"):
+            self._display_accuracy_expired = True
+        accuracy = fix.get("receiver_accuracy") or {}
+        horizontal = accuracy.get("horizontal_sigma_m")
+        vertical = accuracy.get("altitude_sigma_m")
+        if (fix.get("qual") and fix.get("utc")
+                and accuracy.get("utc", fix["utc"]) == fix["utc"]
+                and all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(value) and value > 0
+                        for value in (horizontal, vertical))):
+            # Replayed GST/GGA for one UTC never rejuvenates that epoch.
+            if self._display_accuracy is None or self._display_accuracy["utc"] != fix["utc"]:
+                self._display_accuracy_ms = now_ms
+                self._display_accuracy_expired = False
+            self._display_accuracy = {"horizontal_sigma_m": horizontal,
+                                      "altitude_sigma_m": vertical, "utc": fix["utc"]}
+
+    def previous_receiver_accuracy(self, now_ms=None):
+        """Bounded, explicitly previous-epoch estimate for display only (#105).
+
+        The deadline follows the last complete estimate, never bare GGA traffic.
+        An incomplete current GST stays incomplete; it is never filled from history.
+        """
+        if now_ms is None:
+            now_ms = time.ticks_ms()
+        fix = self._last_fix
+        if (not fix or not fix.get("qual") or "receiver_accuracy" in fix
+                or self.fix_is_stale(now_ms) or self._display_accuracy_ms is None
+                or self._display_accuracy_expired
+                or self.stats.get("gst_output_state") != "receiving"):
+            return None
+        age = time.ticks_diff(now_ms, self._display_accuracy_ms)
+        if age < 0 or age >= GST_GRACE_MS:
+            # Sticky expiry also prevents a full tick wrap reviving old data.
+            self._display_accuracy_expired = True
+            return None
+        return dict(self._display_accuracy, age_ms=age)
 
     def _apply_gate(self, quality, fix, changed_ms):
         self._gate_hold_since_ms = None
@@ -208,15 +276,15 @@ class ReceiverState:
     def _evaluate_gate(self, fix, now_ms):
         """Judge a published fix; hold the verdict while only its GST is missing.
 
+        Only its GST is missing when the verdict differs from the cached one by
+        GST-derived reasons alone, also for a blocked fix (e.g. RTK FLOAT).
         Returns the quality_check verdict of this fix, also when it is held."""
         # Imported here to keep state.py independent during module startup.
         from tracking import quality_check
         quality = quality_check(fix)
         # A verdict that already lacks GST (a dropout past the grace) is not held
         # again: there is nothing better to show while waiting.
-        if (self._gate_quality is not None
-                and "gst_required" not in self._gate_quality["reasons"]
-                and self._awaits_gst(fix, quality)):
+        if _holds_for_gst(self._gate_quality, fix, quality, self.stats.get("gst_output_state")):
             if self._gate_hold_since_ms is None:
                 self._gate_hold_since_ms = now_ms
             return quality
@@ -250,7 +318,8 @@ class ReceiverState:
         from tracking import quality_check
         quality = quality_check(self._last_fix)
         if (self._gate_hold_since_ms is not None
-                and self._awaits_gst(self._last_fix, quality)):
+                and _holds_for_gst(self._gate_quality, self._last_fix, quality,
+                                   self.stats.get("gst_output_state"))):
             return
         self._apply_gate(quality, self._last_fix, now_ms)
 
@@ -283,44 +352,44 @@ class ReceiverState:
                 # The accuracy the held verdict was judged on, for a steady display.
                 "held_receiver_accuracy": dict(held) if pending and held else None}
 
-    def track_fix_quality(self, qual, jetzt_ms=None):
+    def track_fix_quality(self, qual, now_ms=None):
         """Perpetuates the dwell time in the previous fixed qualifier. Called at each GGA. The current qualifier appears immediately with 0 seconds, so that the display does not show something only at the second sentence.
         """
-        if jetzt_ms is None:
-            jetzt_ms = time.ticks_ms()
+        if now_ms is None:
+            now_ms = time.ticks_ms()
         counters = self.stats["fix_quality_seconds"]
 
         elapsed = 0
         if self._fix_qual is not None:
-            elapsed = time.ticks_diff(jetzt_ms, self._fix_qual_seit)
+            elapsed = time.ticks_diff(now_ms, self._fix_quality_since)
             if elapsed > 0:
                 key = str(self._fix_qual)
                 counters[key] = counters.get(key, 0) + elapsed // 1000
 
         if qual != self._fix_qual:
             self._fix_qual = qual
-            self._fix_qual_seit = jetzt_ms
-            self._fix_qual_changed_ms = jetzt_ms
+            self._fix_quality_since = now_ms
+            self._fix_qual_changed_ms = now_ms
             counters.setdefault(str(qual), 0)
         elif elapsed > 0:
             # Only go on when time was actually recorded - otherwise fractions under a
             # second were lost.
-            self._fix_qual_seit = jetzt_ms
+            self._fix_quality_since = now_ms
         if qual == 4:
-            self._last_rtk_fixed_ms = jetzt_ms
+            self._last_rtk_fixed_ms = now_ms
 
-    def quality_streaks(self, jetzt_ms=None):
+    def quality_streaks(self, now_ms=None):
         """Return compact continuous-quality timing for the field UI."""
-        if jetzt_ms is None:
-            jetzt_ms = time.ticks_ms()
+        if now_ms is None:
+            now_ms = time.ticks_ms()
         def seconds_since(stamp):
             if stamp is None:
                 return None
-            return max(0, time.ticks_diff(jetzt_ms, stamp) // 1000)
-        self._settle_gate_hold(jetzt_ms)
+            return max(0, time.ticks_diff(now_ms, stamp) // 1000)
+        self._settle_gate_hold(now_ms)
         gate_accepted = self._gate_accepted
         gate_streak = seconds_since(self._gate_changed_ms)
-        if self.fix_is_stale(jetzt_ms):
+        if self.fix_is_stale(now_ms):
             gate_accepted = False
             gate_streak = None
         return {

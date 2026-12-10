@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.device-page,.device-section-body,.device-section .kit-card,.device-state{display:grid;gap:var(--s3);min-width:0}
+.device-section{scroll-margin-top:calc(var(--tap) + var(--s2))}
+.device-state{margin:0}
+.device-page .data-row{display:flex;justify-content:space-between;gap:var(--s3);overflow-wrap:anywhere}
+.device-page .data-row>span{flex:none}
+.device-page .data-row>b{text-align:end}
+.device-page .kit-row-body{flex-basis:9rem}
+@media(min-width:900px){.device-page{grid-template-columns:auto minmax(0,1fr)}.device-page>*{grid-column:2;scroll-margin-top:0}.device-page>.kit-jump{grid-area:1/1/9}}
+.stream-key{display:block;user-select:all;overflow-wrap:anywhere;padding:var(--s3);min-height:48px}
+
+.stream-key:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.label-sheet .data-row{display:flex;justify-content:space-between;gap:var(--s3)}
+@media print{body *{visibility:hidden}.label-sheet,.label-sheet *{visibility:visible}.label-sheet{position:absolute;inset:0;max-width:none;box-shadow:none}.label-sheet .sheet-actions,.label-sheet .sheet-grip{display:none}}

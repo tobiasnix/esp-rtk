@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Board metrics for the status bar. Everything that the device gives about itself. The point is diagnosis in the field: a bad radio connection or a hot chip explain fades that you otherwise only see as "does not work".
 """
+import os
+from host_fakes import REPO
 import unittest
 import asyncio
 from unittest import mock
 
-from support import cfg, web
+from support import web
 
 
 class TestMetrics(unittest.TestCase):
@@ -65,5 +67,5 @@ class TestStatusContainsMetrics(unittest.TestCase):
 
     def test_system_block_is_expanding(self):
         # The status line of the surface reads it from /status.
-        with open("web.py") as fh:
+        with open(os.path.join(REPO, 'web.py')) as fh:
             self.assertIn("board_metrics()", fh.read())

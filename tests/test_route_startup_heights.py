@@ -5,7 +5,7 @@ import unittest
 
 from support import gnss
 import tracking
-from test_gnss_startup import position
+from fakes import position
 
 ALT_LOW, ALT_HIGH = tracking._COORDINATE_BOUNDS[2][:2]
 

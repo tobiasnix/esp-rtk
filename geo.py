@@ -15,6 +15,16 @@ and format_mm (for exports), and legacy_coordinate_to_e8 converts the float
 [lon, lat, alt] triples of older firmware at the storage boundary.
 """
 import math
+import sys
+
+try:
+    import micropython
+except ImportError:
+    class micropython:
+        """Keep the same parsers usable by CPython host tools."""
+        @staticmethod
+        def native(function):
+            return function
 
 COORD_DIGITS = 8
 # COORD_SCALE is the unit of every ``*_e8`` field (fixes, measurement means,
@@ -36,16 +46,74 @@ _INF = float("inf")
 # per GGA on the ESP32. MicroPython's isdigit is ASCII-only, so it is the whole
 # check there. CPython's accepts more (Unicode digits such as "\u0661" or "\u00b2",
 # which its int() also converts), so there ASCII is checked in addition.
+# Keep the wrapper native too, while retaining its replaceable global binding.
 if hasattr("", "isascii"):
     def _digits(text):
         """True when text is non-empty and every character is in "0".."9"."""
         return text.isdigit() and text.isascii()
 else:
+    @micropython.native
     def _digits(text):
         """True when text is non-empty and every character is in "0".."9"."""
         return text.isdigit()
 
 
+# The optional lexer only accumulates bounded positive 32-bit integers.
+# CPython and unusual coordinate forms retain the general exact parser.
+# Viper decorators are compiler syntax, not attributes of micropython.
+_coord_parts = None
+_coord_digits = _digits
+if sys.implementation.name == "micropython":
+    @micropython.viper
+    def _coord_parts(text, limit: int):
+        # str length never exceeds its UTF-8 buffer length. Restrict the loop
+        # before obtaining the pointer; every access below has index < size.
+        if type(text) is not str:
+            return None
+        size = int(len(text))
+        if size < 3 or size > 13:
+            return None
+        data = ptr8(text)  # noqa: F821 (MicroPython Viper builtin)
+        head = 0
+        deg = 0
+        minutes = 0
+        fraction = 0
+        scale = 1
+        point = False
+        for index in range(size):
+            char = int(data[index])
+            if char == 46:
+                if point or head < 3 or head > 5:
+                    return None
+                point = True
+            elif char >= 48 and char <= 57:
+                digit = char - 48
+                if point:
+                    fraction += 1
+                    if fraction > 7:
+                        return None
+                    scale *= 10
+                    # At most 99 whole minutes and seven fraction digits:
+                    # 999999999, still below the signed 32-bit boundary.
+                    minutes = minutes * 10 + digit
+                else:
+                    head += 1
+                    if head > 5:
+                        return None
+                    deg = deg * 10 + minutes // 10
+                    minutes = (minutes % 10) * 10 + digit
+            else:
+                return None
+        if (head < 3 or minutes >= 60 * scale or deg > limit
+                or (deg == limit and minutes != 0)):
+            return None
+        # After validation the numerator is at most 599999999 + 3. Return
+        # small parts; the caller does degree * COORD_SCALE with big ints.
+        minute_e8 = (minutes * (10000000 // scale) + 3) // 6
+        return (deg, minute_e8)
+
+
+@micropython.native
 def parse_decimal_fixed(text, digits):
     """Parse a decimal string into an integer scaled by 10 ** digits.
 
@@ -58,18 +126,22 @@ def parse_decimal_fixed(text, digits):
     slice only for a signed number; the scaling and the rounding are integer
     arithmetic on the single int() of the digits.
     """
-    if not isinstance(text, str) or len(text) > _MAX_TEXT:
+    if not isinstance(text, str):
+        return None
+    size = len(text)
+    if size > _MAX_TEXT:
         return None
     negative = text.startswith("-")
     if negative or text.startswith("+"):
         text = text[1:]
+        size -= 1
     point = text.find(".")
     digits_text = text.replace(".", "") if point >= 0 else text
     # At least one digit, and nothing but digits around the single point.
-    if len(text) - len(digits_text) > 1 or not _digits(digits_text):
+    if size - len(digits_text) > 1 or not _digits(digits_text):
         return None
     value = int(digits_text)
-    fraction = len(text) - point - 1 if point >= 0 else 0
+    fraction = size - point - 1 if point >= 0 else 0
     if fraction == digits:
         # The common case (545.412 at 3 digits): the digits are the result.
         scaled = value
@@ -85,6 +157,7 @@ def parse_decimal_fixed(text, digits):
     return -scaled if negative else scaled
 
 
+@micropython.native
 def parse_nmea_coord_e8(coord_str, hemi):
     """Convert an NMEA ``(d)ddmm.mmmm`` coordinate to integer e8 degrees.
 
@@ -99,11 +172,14 @@ def parse_nmea_coord_e8(coord_str, hemi):
     characters), minutes of 60 or more, or a position beyond 90 degrees (N/S)
     or 180 degrees (E/W).
 
-    Allocations per call (#36): one replace (none without a point) and two
-    slices, the degrees and the minutes of the text without its point; the
-    whole minutes are checked on the minute integer, not on a third slice.
+    The bounded MicroPython lexer returns two small integer parts without
+    slices. The general parser uses one replace (none without a point) and
+    two slices; the whole minutes are checked on the minute integer.
     """
-    if not isinstance(coord_str, str) or len(coord_str) > _MAX_TEXT:
+    if not isinstance(coord_str, str):
+        return None
+    size = len(coord_str)
+    if size > _MAX_TEXT:
         return None
     if hemi in ("N", "S"):
         limit = 90
@@ -111,21 +187,32 @@ def parse_nmea_coord_e8(coord_str, hemi):
         limit = 180
     else:
         return None
+    if (type(coord_str) is str and _coord_parts is not None
+            and _digits is _coord_digits
+            and COORD_SCALE == 100000000 and size <= 13):
+        parsed = _coord_parts(coord_str, limit)
+        if parsed is not None:
+            deg, minutes_e8 = parsed
+            value = deg * COORD_SCALE + minutes_e8
+            return -value if hemi in ("S", "W") else value
     point = coord_str.find(".")
     digits_text = coord_str.replace(".", "") if point >= 0 else coord_str
     # At most one point, and digits only around it.
-    if len(coord_str) - len(digits_text) > 1 or not _digits(digits_text):
+    if size - len(digits_text) > 1 or not _digits(digits_text):
         return None
     # 1 to 3 degree digits and two minute digits in front of the point.
-    head = point if point >= 0 else len(coord_str)
+    head = point if point >= 0 else size
     if not 3 <= head <= 5:
         return None
-    fraction = len(coord_str) - head - 1 if point >= 0 else 0
+    fraction = size - head - 1 if point >= 0 else 0
     deg = int(digits_text[:head - 2])
     minutes_num = int(digits_text[head - 2:])
-    # The whole minutes are minutes_num without its fraction digits. The limit
-    # itself is valid, but only with zero minutes.
-    if (minutes_num // 10 ** fraction >= 60 or deg > limit
+    # Compare scaled minutes with 60 without another division. Up to seven
+    # fraction digits, both this bound and the table entry stay in small ints.
+    # Longer inputs compute the power once and reuse it for the fallback below.
+    # The degree limit itself is valid, but only with zero minutes.
+    minutes_scale = _POW10[fraction] if fraction <= 7 else 10 ** fraction
+    if (minutes_num >= 60 * minutes_scale or deg > limit
             or (deg == limit and minutes_num)):
         return None
     scale = COORD_SCALE
@@ -140,7 +227,6 @@ def parse_nmea_coord_e8(coord_str, hemi):
         # The minutes in units of 1 / scale degrees are x = minutes_num * scale /
         # (60 * minutes_scale). Rounding half up once is floor(x + 1/2), which
         # over the common denominator 120 * minutes_scale needs integers only.
-        minutes_scale = 10 ** fraction
         minutes_e8 = ((2 * minutes_num * scale + 60 * minutes_scale)
                       // (120 * minutes_scale))
     value = deg * scale + minutes_e8

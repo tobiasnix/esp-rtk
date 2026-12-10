@@ -1,0 +1,10 @@
+{
+  "old": {
+    "en": "Export complete and checked ({size}). Share or download the file.",
+    "de": "Export vollständig und geprüft ({size}). Datei teilen oder herunterladen."
+  },
+  "current": {
+    "en": "Export received completely ({size}). Share or download the file.",
+    "de": "Export vollständig empfangen ({size}). Datei teilen oder herunterladen."
+  }
+}

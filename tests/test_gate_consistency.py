@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The gate verdict and streak tolerate the receiver's GGA-before-GST ordering."""
+
+from gate_consistency_fixtures import (
+    GGA,
+    GST
+)
 import time
 import unittest
 from unittest import mock
@@ -7,10 +12,6 @@ from unittest import mock
 from support import state, cfg
 import tracking
 
-GGA = {"lat": 50.0, "lon": 8.0, "alt": 123.4, "lat_e8": 5000000000, "lon_e8": 800000000,
-       "alt_mm": 123400, "qual": 4, "fix_status_text": "RTK_FIXED", "sats": 24, "hdop": 0.6,
-       "correction_age_sec": 0.5, "station_id": "0054"}
-GST = {"source": "NMEA_GST", "horizontal_sigma_m": 0.01, "altitude_sigma_m": 0.02}
 
 
 class TestGateConsistency(unittest.TestCase):
@@ -254,3 +255,70 @@ class TestGateConsistency(unittest.TestCase):
         self.gst("120004.00", 4100)                                   # GST is back
         self.assertTrue(self.app.gate_state()["accepted"])
         self.assertEqual(self.app.quality_streaks()["gate_streak_sec"], 0)
+
+    # #105: a bare GGA whose verdict differs from the previous one only by GST-derived
+    # reasons keeps that verdict while its GST is on its way, also when it is blocked.
+    def assertHeld(self, reasons):
+        gate = self.app.gate_state()
+        self.assertTrue(gate["pending_gst"])
+        self.assertEqual(gate["quality"]["reasons"], reasons)
+        self.assertEqual(gate["held_receiver_accuracy"]["horizontal_sigma_m"], GST["horizontal_sigma_m"])
+        self.assertConsistent()
+
+    def test_float_gga_keeps_the_previous_float_verdict_while_its_gst_is_pending(self):
+        self.gga("120000.00", 0, qual=5, fix_status_text="RTK_FLOAT"); self.gst("120000.00", 100)
+        self.assertEqual(self.app.gate_state()["quality"]["reasons"], ["rtk_fixed_required"])
+        self.gga("120001.00", 1000, qual=5, fix_status_text="RTK_FLOAT")
+        self.assertHeld(["rtk_fixed_required"])
+        self.assertFalse(self.app.gate_state()["accepted"])
+        self.gst("120001.00", 1100)
+        self.assertFalse(self.app.gate_state()["pending_gst"])
+        self.assertEqual(self.app.gate_state()["quality"]["reasons"], ["rtk_fixed_required"])
+
+    def test_dgps_gga_keeps_the_previous_dgps_verdict_while_its_gst_is_pending(self):
+        self.gga("120000.00", 0, qual=2, fix_status_text="DGPS"); self.gst("120000.00", 100)
+        self.gga("120001.00", 1000, qual=2, fix_status_text="DGPS")
+        self.assertHeld(["rtk_fixed_required"])
+
+    def test_held_verdict_keeps_its_gst_accuracy_reasons(self):
+        self.gga("120000.00", 0, qual=5, fix_status_text="RTK_FLOAT")
+        self.app.attach_gst(dict(GST, utc="120000.00", horizontal_sigma_m=9.0))
+        self.gga("120001.00", 1000, qual=5, fix_status_text="RTK_FLOAT")
+        gate = self.app.gate_state()
+        self.assertTrue(gate["pending_gst"])
+        self.assertEqual(gate["quality"]["reasons"], ["rtk_fixed_required", "gst_horizontal_error_too_high"])
+
+    def test_new_non_gst_failure_in_a_bare_gga_applies_at_once(self):
+        self.gga("120000.00", 0, qual=5, fix_status_text="RTK_FLOAT"); self.gst("120000.00", 100)
+        self.gga("120001.00", 1000, qual=5, fix_status_text="RTK_FLOAT", sats=3)
+        gate = self.app.gate_state()
+        self.assertFalse(gate["pending_gst"])
+        self.assertIn("too_few_satellites", gate["quality"]["reasons"])
+        self.assertIn("gst_required", gate["quality"]["reasons"])
+        self.assertConsistent()
+
+    def test_float_dropout_past_the_grace_is_not_held_again(self):
+        self.gga("120000.00", 0, qual=5, fix_status_text="RTK_FLOAT"); self.gst("120000.00", 100)
+        self.gga("120001.00", 1000, qual=5, fix_status_text="RTK_FLOAT")
+        self.gga("120002.00", 2000, qual=5, fix_status_text="RTK_FLOAT")
+        self.gga("120003.00", 3000, qual=5, fix_status_text="RTK_FLOAT")      # hold expired at 3000
+        self.assertEqual(self.app.gate_state()["quality"]["reasons"], ["rtk_fixed_required", "gst_required"])
+        self.assertFalse(self.app.gate_state()["pending_gst"])
+        self.gga("120004.00", 4000, qual=5, fix_status_text="RTK_FLOAT")
+        self.assertFalse(self.app.gate_state()["pending_gst"])
+        self.assertConsistent()
+
+    def test_accepted_hold_is_unchanged(self):
+        self.gga("120000.00", 0); self.gst("120000.00", 100)
+        self.gga("120001.00", 1000)
+        self.assertHeld([])
+        self.assertTrue(self.app.gate_state()["accepted"])
+
+    def test_listeners_and_the_writer_still_get_the_unheld_verdict(self):
+        calls = []
+        self.app.set_fix_listener(lambda fix, quality, pending, *rest: calls.append((quality["reasons"], pending)))
+        self.gga("120000.00", 0, qual=5, fix_status_text="RTK_FLOAT"); self.gst("120000.00", 100)
+        self.gga("120001.00", 1000, qual=5, fix_status_text="RTK_FLOAT")
+        self.assertTrue(self.app.gate_state()["pending_gst"])
+        self.assertEqual(calls[-1], (["rtk_fixed_required", "gst_required"], False))
+        self.assertEqual(self.tracker.enqueue_fix.call_args.args[1]["reasons"], ["rtk_fixed_required", "gst_required"])

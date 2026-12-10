@@ -8,7 +8,7 @@ import tempfile
 import time
 import tracemalloc
 
-import support  # noqa: F401 - installs the MicroPython compatibility modules
+import support
 import tracking
 
 

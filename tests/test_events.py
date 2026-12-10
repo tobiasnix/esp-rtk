@@ -6,11 +6,18 @@ BufferedWriter is the shared test writer of the event stream tests: like the rea
 StreamWriter it only counts bytes as transferred when drain() delivers them, and
 every drain can be delayed, blocked or made to fail.
 """
+
+from events_fixtures import (
+    BufferedWriter,
+    GGA,
+    Session,
+    Sources,
+    _data_of
+)
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import asyncio
 import inspect
 import json
-import os
-import sys
 import time
 import unittest
 from unittest import mock
@@ -18,78 +25,14 @@ from unittest import mock
 from support import cfg, main, state, web
 import ujson
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO not in sys.path:
-    sys.path.insert(0, REPO)
 
 import events
 import push
-from test_live_snapshot import WORST_ASCII_DEFAULTS, contract_env, normalised
+from live_snapshot_fixtures import WORST_ASCII_DEFAULTS, contract_env, normalised
 
 
-class BufferedWriter:
-    """A writer that transfers bytes only on drain().
-
-    block: an asyncio.Event; while it is set every drain waits.
-    raise_on_drain: an exception raised by every drain (None = no failure).
-    drain_script: {n: seconds | "block" | exception} for the n-th drain (1-based);
-        a number waits that long and then delivers, "block" never delivers (waits
-        until the test cancels it), an exception instance is raised.
-    fail_write_at: the n-th write() call raises MemoryError.
-    """
-
-    def __init__(self):
-        self.pending = bytearray()
-        self.sent = bytearray()
-        self.block = asyncio.Event()
-        self.raise_on_drain = None
-        self.drain_script = {}
-        self.fail_write_at = None
-        self.write_calls = 0
-        self.drain_calls = 0
-        self.drain_started = []
-        self.closed = False
-        self.pending_at_close = None
-
-    def write(self, data):
-        self.write_calls += 1
-        if self.fail_write_at is not None and self.write_calls == self.fail_write_at:
-            raise MemoryError
-        self.pending += data
-
-    async def drain(self):
-        self.drain_calls += 1
-        self.drain_started.append(time.monotonic())
-        step = self.drain_script.get(self.drain_calls)
-        if isinstance(step, BaseException):
-            raise step
-        if step == "block":
-            await asyncio.Event().wait()
-        elif step is not None:
-            await asyncio.sleep(step)
-        else:
-            if self.raise_on_drain is not None:
-                raise self.raise_on_drain
-            while self.block.is_set():
-                await asyncio.sleep(0.005)
-        self.sent += self.pending
-        self.pending = bytearray()
-
-    def close(self):
-        self.closed = True
-        self.pending_at_close = bytes(self.pending)
-
-    async def wait_closed(self):
-        pass
-
-    def get_extra_info(self, key):
-        return ("192.168.4.2", 5000) if key == "peername" else None
 
 
-def _data_of(frame_bytes):
-    """The text between 'data: ' and the closing blank line of one frame."""
-    text = frame_bytes.decode()
-    return text.split("data: ", 1)[1][:-2]
 
 
 class FrameEncodingTests(unittest.TestCase):
@@ -263,29 +206,8 @@ class BufferedWriterTests(unittest.TestCase):
         asyncio.run(run())
 
 
-GGA = {"utc": "120000.00", "lat": 50.0, "lon": 8.0, "alt": 100.0, "qual": 4, "sats": 20,
-       "hdop": 0.6, "fix_status_text": "RTK_FIXED", "lat_e8": 5000000000, "lon_e8": 800000000,
-       "alt_mm": 100000}
 
 
-class Sources:
-    """Counting stubs for the hub's live and version sources."""
-
-    def __init__(self):
-        self.live_calls = 0
-        self.version_calls = 0
-        self.version = (0, 0)
-        self.error = None
-
-    def live(self, now_ms):
-        self.live_calls += 1
-        if self.error is not None:
-            raise self.error
-        return {"n": self.live_calls, "now_ms": now_ms}
-
-    def fix_version(self):
-        self.version_calls += 1
-        return self.version
 
 
 class TestEventHub(unittest.TestCase):
@@ -516,25 +438,6 @@ class TestEventHub(unittest.TestCase):
 
 
 
-class Session:
-    """A counting session_ok stub.
-
-    valid(elapsed) decides each answer from the seconds since the stub was made;
-    every call is recorded as (elapsed, answer, writes so far on writer).
-    """
-
-    def __init__(self, valid=None, writer=None):
-        self.valid = valid or (lambda elapsed: True)
-        self.writer = writer
-        self.start = time.monotonic()
-        self.calls = []
-
-    def __call__(self):
-        elapsed = time.monotonic() - self.start
-        answer = self.valid(elapsed)
-        writes = self.writer.write_calls if self.writer is not None else None
-        self.calls.append((elapsed, answer, writes))
-        return answer
 
 
 class TestEventStream(unittest.TestCase):

@@ -6,6 +6,7 @@ import time
 import ujson
 import uasyncio as asyncio
 
+from fsutil import _ENOENT, replace_json, promote_file
 from state import app, shutdown_event, _instances
 from tracking import StorageReserveError, Tracker
 
@@ -19,6 +20,7 @@ PROFILES = {
     "tcp": ("wifi", "gnss", "ntrip", "http", "tcp"),
     "parallel": ("wifi", "gnss", "ntrip", "http", "ble", "tcp"),
 }
+SETUP_SERVICE_MS = 100
 SERVICE_GRACE_MS = 10000
 SERVICE_STARTUP_TIMEOUT_MS = 600000
 ERROR_COUNTERS = ("http_errors", "task_restarts", "tracking_queue_overflows",
@@ -57,21 +59,17 @@ def control_status():
 
 
 def _save_control(value):
-    temporary = CONFIG_PATH + ".tmp"
-    with open(temporary, "w") as target:
-        target.write(ujson.dumps(value))
-    with open(temporary) as source:
-        if ujson.loads(source.read()) != value:
-            raise OSError("Benchmark configuration verification failed.")
-    # A previous configuration remains recoverable until the replacement exists.
-    previous = CONFIG_PATH + ".previous"
-    try: os.remove(previous)
-    except OSError: pass
-    try: os.rename(CONFIG_PATH, previous)
-    except OSError: pass
-    os.rename(temporary, CONFIG_PATH)
-    try: os.remove(previous)
-    except OSError: pass
+    def write(path):
+        with open(path, "w") as target:
+            target.write(ujson.dumps(value))
+
+    def validate(path):
+        with open(path) as source:
+            if ujson.loads(source.read()) != value:
+                raise OSError("Benchmark configuration verification failed.")
+        return True
+
+    replace_json(CONFIG_PATH, write, validate, fs=os)
 
 
 def control(action, production_tracker, target=None, confirm=None, profile="parallel"):
@@ -125,7 +123,11 @@ def load_config():
             with open(candidate, "r") as source:
                 value = ujson.loads(source.read())
             found = True
-        except (OSError, ValueError, TypeError):
+        except OSError as error:
+            if not error.args or error.args[0] != _ENOENT:
+                raise
+            continue
+        except (ValueError, TypeError):
             continue
         if (isinstance(value, dict) and value.get("kind") == "parallel_tracking_benchmark"
                 and value.get("schema") == 1 and value.get("enabled") is False):
@@ -140,9 +142,10 @@ def load_config():
         if not isinstance(profile, str) or profile not in PROFILES:
             continue
         if candidate != CONFIG_PATH:
-            try: os.remove(CONFIG_PATH)
-            except OSError: pass
-            os.rename(candidate, CONFIG_PATH)
+            def validate(path):
+                with open(path, "r") as source:
+                    return ujson.loads(source.read()) == value
+            promote_file(candidate, CONFIG_PATH, fs=os, validate=validate)
         return {"target_points": int(value["target_points"]), "interval_ms": 1000,
                 "control": value.get("control", "usb"), "run_id": value.get("run_id"),
                 "profile": profile}
@@ -151,29 +154,77 @@ def load_config():
     return None
 
 
-def prepare(production_tracker):
+def _prepare_config(production_tracker):
     config = load_config()
     if config is None:
-        return None, None
+        return None
     # The benchmark is deliberately isolated from normal tracking files, but a
     # real active/archive inventory would make flash results ambiguous and raises
     # the risk of an operator confusing test and field data.
     if ((production_tracker.projects or production_tracker.archives)
             and config.get("control") != "wifi"):
         app.stats["parallel_benchmark_state"] = "refused_real_inventory"
-        return None, None
+        return None
     if production_tracker.has_open_recording():
         app.stats["parallel_benchmark_state"] = "refused_active_recording"
+        return None
+    return config
+
+
+def _create_inventory_steps(tracker):
+    # Keep the same three durable mutations and journal/index publications as
+    # prepare(), but let the event loop drain UART and service access in between.
+    if not tracker.archives and not tracker.projects:
+        project = tracker.create_project("Synthetic parallel benchmark")
+        yield None
+        tracker.select_project(project["id"])
+        yield None
+        tracker.start_line("Synthetic one-hertz line", 0.2)
+        yield None
+
+
+def prepare(production_tracker):
+    config = _prepare_config(production_tracker)
+    if config is None:
         return None, None
     tracker = Tracker(PREFIX, max_features=config["target_points"])
+    for _ in _create_inventory_steps(tracker):
+        pass
+    return _finish_prepare(production_tracker, tracker, config)
+
+
+async def prepare_async(production_tracker):
+    """Recover and create the isolated store with service windows at startup."""
+    config = _prepare_config(production_tracker)
+    if config is None:
+        return None, None
+    # Errors processed in the new service windows must remain qualification
+    # failures. Service progress still starts from the ready-state snapshot.
+    initial = _service_snapshot()
+    tracker = Tracker(PREFIX, max_features=config["target_points"],
+                      autoload=False, point_store_autoload=False)
+    try:
+        await asyncio.sleep_ms(SETUP_SERVICE_MS)
+        await tracker.initialize_async()
+        await asyncio.sleep_ms(SETUP_SERVICE_MS)
+        for _ in _create_inventory_steps(tracker):
+            app.beat("tracking")
+            await asyncio.sleep_ms(SETUP_SERVICE_MS)
+        return _finish_prepare(production_tracker, tracker, config, initial)
+    except BaseException:
+        # Cancellation can happen at every new service window. Keep committed
+        # metadata for ordinary recovery, but release this unpublished owner.
+        try: tracker.close()
+        except Exception: pass
+        raise
+
+
+
+def _finish_prepare(production_tracker, tracker, config, initial=None):
     if tracker.archives:
         app.stats["parallel_benchmark_state"] = "refused_test_archives"
         tracker.point_store.close()
         return None, None
-    if not tracker.projects:
-        project = tracker.create_project("Synthetic parallel benchmark")
-        tracker.select_project(project["id"])
-        tracker.start_line("Synthetic one-hertz line", 0.2)
     if len(tracker.projects) != 1 or not tracker.active_line_id:
         app.stats["parallel_benchmark_state"] = "invalid_test_inventory"
         tracker.point_store.close()
@@ -193,12 +244,14 @@ def prepare(production_tracker):
     tracker._parallel_initial_points = tracker.feature_count()
     tracker._parallel_production_points = production_tracker.feature_count()
     tracker._parallel_baseline = _service_snapshot()
+    if initial is not None:
+        for key in ERROR_COUNTERS:
+            tracker._parallel_baseline[key] = initial[key]
     tracker._parallel_evidence = dict((key, False) for key in
         ("wifi", "gnss", "ntrip", "ble", "tcp", "http"))
     tracker._parallel_last_progress = {}
     tracker._parallel_previous = dict(tracker._parallel_baseline)
     tracker._parallel_services_continuous = True
-    tracker._parallel_run_started = False
     return tracker, config
 
 
@@ -214,6 +267,8 @@ def _synthetic_fix(index):
 
 
 def _service_snapshot():
+    # This opt-in benchmark is the first production consumer of the lazy view.
+    stats = app.transport_stats
     ble = _instances.get("ble")
     try:
         from fanout import clients as tcp_clients
@@ -221,36 +276,36 @@ def _service_snapshot():
     except (ImportError, AttributeError):
         tcp_count = 0
     return {
-        "access_state": app.stats.get("access_state"),
-        "ntrip_state": app.stats.get("ntrip_state"),
-        "ntrip_bytes": app.stats.get("ntrip_bytes", 0),
-        "gnss_messages": app.stats.get("gnss_msgs", 0),
+        "access_state": stats.link.access_state,
+        "ntrip_state": stats.link.ntrip_state,
+        "ntrip_bytes": stats.link.ntrip_bytes,
+        "gnss_messages": stats.gga_parsed,
         "ble_clients": len(ble.connections) if ble else 0,
         "tcp_clients": tcp_count,
-        "ble_bytes": app.stats.get("ble_tx_bytes", 0),
-        "tcp_bytes": app.stats.get("tcp_tx_bytes", 0),
-        "http_errors": app.stats.get("http_errors", 0),
-        "http_requests": app.stats.get("http_requests", 0),
-        "task_restarts": app.stats.get("task_restarts", 0),
-        "tracking_queue_overflows": app.stats.get("tracking_queue_overflows", 0),
-        "nmea_queue_overflows": app.stats.get("queue_overflows", 0),
-        "ble_drops": app.stats.get("ble_drops", 0),
-        "tcp_drops": app.stats.get("nmea_tcp_drops", 0),
-        "ble_queue_overflows": app.stats.get("ble_queue_overflows", 0),
-        "ble_notify_retries": app.stats.get("ble_notify_retries", 0),
-        "ble_notify_timeouts": app.stats.get("ble_notify_timeouts", 0),
-        "ble_notify_errors": app.stats.get("ble_notify_errors", 0),
-        "ble_last_notify_errno": app.stats.get("ble_last_notify_errno"),
-        "ble_queue_max": app.stats.get("ble_queue_max", 0),
-        "tcp_queue_overflows": app.stats.get("tcp_queue_overflows", 0),
-        "tcp_write_timeouts": app.stats.get("tcp_write_timeouts", 0),
-        "tcp_write_errors": app.stats.get("tcp_write_errors", 0),
-        "tcp_write_max_ms": app.stats.get("tcp_write_max_ms", 0),
-        "tcp_queue_max": app.stats.get("tcp_queue_max", 0),
-        "tracking_write_errors": app.stats.get("tracking_write_errors", 0),
-        "uart_buffer_overflows": app.stats.get("uart_buffer_overflows", 0),
-        "gga_parse_errors": app.stats.get("gga_parse_errors", 0),
-        "nmea_crc_errors": app.stats.get("crc_errors", 0),
+        "ble_bytes": stats.ble_tx_bytes,
+        "tcp_bytes": stats.tcp_tx_bytes,
+        "http_errors": stats.http_errors,
+        "http_requests": stats.http_requests,
+        "task_restarts": stats.system.task_restarts,
+        "tracking_queue_overflows": stats.tracking_queue_overflows,
+        "nmea_queue_overflows": stats.queue_overflows,
+        "ble_drops": stats.ble_drops,
+        "tcp_drops": stats.nmea_tcp_drops,
+        "ble_queue_overflows": stats.ble_queue_overflows,
+        "ble_notify_retries": stats.ble_notify_retries,
+        "ble_notify_timeouts": stats.ble_notify_timeouts,
+        "ble_notify_errors": stats.ble_notify_errors,
+        "ble_last_notify_errno": stats.ble_last_notify_errno,
+        "ble_queue_max": stats.ble_queue_max,
+        "tcp_queue_overflows": stats.tcp_queue_overflows,
+        "tcp_write_timeouts": stats.tcp_write_timeouts,
+        "tcp_write_errors": stats.tcp_write_errors,
+        "tcp_write_max_ms": stats.tcp_write_max_ms,
+        "tcp_queue_max": stats.tcp_queue_max,
+        "tracking_write_errors": stats.tracking_write_errors,
+        "uart_buffer_overflows": stats.uart_buffer_overflows,
+        "gga_parse_errors": stats.gga_parse_errors,
+        "nmea_crc_errors": stats.crc_errors,
     }
 
 
@@ -349,6 +404,9 @@ def _write_result(tracker, state, started_ms):
         try: os.remove(temporary)
         except OSError: pass
         raise ValueError("Parallel benchmark result verification failed.")
+    # Result export is a separate lifecycle from the boot control file:
+    # no sidecar recovery or resume decision reads it. Keep its established
+    # publication here; #85c changes only the durable benchmark control.
     try: os.remove(RESULT_PATH)
     except OSError: pass
     os.rename(temporary, RESULT_PATH)
@@ -375,7 +433,6 @@ async def producer(tracker, config):
     if shutdown_event.is_set():
         return
     app.stats["parallel_benchmark_state"] = "running"
-    tracker._parallel_run_started = True
     next_index = tracker.feature_count() + 1
     failure = None
     while not shutdown_event.is_set() and tracker.feature_count() < target:

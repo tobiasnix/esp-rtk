@@ -13,11 +13,10 @@ import support
 from support import state  # noqa: F401 - MicroPython compatibility
 import cfg
 import tracking
-import test_frame_assignment as base
+import frame_assignment_fixtures as base
 from powercut import Injector, PowerCut
-from test_frame_assignment import (DGPS_FIX, EXAMPLE, SYNTHETIC, FrameFixture, digests,
-                                   legacy_backup)
-from test_restore_entry import fix
+from frame_assignment_fixtures import DGPS_FIX, EXAMPLE, SYNTHETIC, FrameFixture, digests, legacy_backup
+from restore_entry_fixtures import fix
 
 INVALID = "A frame assignment is invalid."
 DGPS_LEGACY = {"fix_quality": 2, "fix_status": "DGPS/SBAS"}
@@ -147,9 +146,9 @@ class FrameAssignmentRestoreTests(RecoveryFixture, unittest.TestCase):
             t.add_asset("tap", "", "", fix(46), link_to_active_line=False)
             kept = self.assign(other, "B", tracker=t)["frame_assignment"]["token"]
             self.assertEqual(list(t._frame_tokens), [other])
-            # Reactivation replaces the whole survey (a restore): the cache is emptied.
+            # Additive reactivation keeps the active project cache unchanged.
             self.run_async(t.reactivate_archive_async(archive["id"]))
-            self.assertEqual(t._frame_tokens, {})
+            self.assertEqual(list(t._frame_tokens), [other])
             # Each assignment says the same about the same points as before: same token.
             t.revoke_frame_assignment(pid, token)
             t.revoke_frame_assignment(other, kept)
@@ -369,7 +368,7 @@ class FrameAssignmentRestoreTests(RecoveryFixture, unittest.TestCase):
         lists the profiles once, in its header, and a replacement vertex
         names that profile.
         """
-        t = base.FrameAssignmentExportTests.two_lines(self, name, active=active)
+        t = base.FrameAssignmentExportTestsFixture.two_lines(self, name, active=active)
         assignment = t._project("p1")["frame_assignment"]
         t.add_asset("tap", "", "", fix(85), link_to_active_line=False)
         t.undo_last()
@@ -405,7 +404,7 @@ class FrameAssignmentRestoreTests(RecoveryFixture, unittest.TestCase):
         old = (self.line_b(t)[1], [3, 2])
         text, pulled, error = self.pull_with_a_change(
             t.iter_backup_ndjson(), position + 1,
-            lambda: (base.FrameAssignmentExportTests.replace_last_vertex(t) if replace
+            lambda: (base.FrameAssignmentExportTestsFixture.replace_last_vertex(t) if replace
                      else t.undo_last()))
         new = (self.line_b(t)[1], t._project("p1")["frame_assignment"]["lines"]["lb"])
         self.assertEqual(new[1], [2, 1])
@@ -445,7 +444,7 @@ class FrameAssignmentRestoreTests(RecoveryFixture, unittest.TestCase):
                              "replacement %s" % replace)
         # (b) A backup made completely after the change restores the shrunk scope.
         t = self.two_lines("after")
-        base.FrameAssignmentExportTests.replace_last_vertex(t)
+        base.FrameAssignmentExportTestsFixture.replace_last_vertex(t)
         copy = self.restored(backup_text(t), "after-copy")
         self.assertEqual((copy._project("p1")["frame_assignment"]["lines"],
                           copy._project("p1")["frame_assignment"]["points"]),
@@ -599,7 +598,10 @@ class FrameAssignmentPowerCutTests(RecoveryFixture, unittest.TestCase):
             shown = self.preview("p1", t)
             self.run_async(t.assign_frame_async("p1", EXAMPLE, "", shown["total"],
                                                 shown["scope_token"]))
-        self.assertEqual(self.cut_everywhere(folder, assign), {"before", "after"})
+        # #41 D1: the journal flush is the last write of the action (no index
+        # write follows), so every cut inside it restarts to "before"; the
+        # completed action is "after" (asserted in cut_everywhere).
+        self.assertEqual(self.cut_everywhere(folder, assign), {"before"})
 
     def test_a_power_cut_while_revoking_leaves_before_or_after(self):
         folder = self.prepared(True)
@@ -607,7 +609,10 @@ class FrameAssignmentPowerCutTests(RecoveryFixture, unittest.TestCase):
         def revoke(t):
             t.revoke_frame_assignment(
                 "p1", t.status()["projects"][0]["frame_assignment"]["token"])
-        self.assertEqual(self.cut_everywhere(folder, revoke), {"before", "after"})
+        # #41 D1: the journal flush is the last write of the action (no index
+        # write follows), so every cut inside it restarts to "before"; the
+        # completed action is "after" (asserted in cut_everywhere).
+        self.assertEqual(self.cut_everywhere(folder, revoke), {"before"})
 
     def test_a_power_cut_while_compacting_keeps_the_assignment(self):
         folder = self.prepared(True)

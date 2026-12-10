@@ -2,10 +2,12 @@
 """Gate display in the field app: the header pill names a blocked measurement gate, the checklist
 shows an unknown correction age as unknown, and each hero tile shows only the state of its own check.
 Display only; the device gate is unchanged."""
+
+import host_fakes  # noqa: F401 - initializes the host import path and device fakes
 import re
 import unittest
 
-import test_ui
+import ui_fixtures as test_ui
 
 APP_JS = test_ui.APP_JS
 APP_CSS = test_ui.APP_CSS
@@ -42,29 +44,32 @@ eq("connecting", state(reasonLive([], {current_fix: rtk}), "connecting"), "unkno
 """, extra_prefixes=self.PREFIXES, extra_exports=self.EXPORTS)
         self.assertEqual(out["failures"], [])
 
-    def test_pill_label_carries_the_gate_and_the_dot_keeps_the_link(self):
+    def test_pill_keeps_the_gate_out_of_sight(self):
+        # #110 R-10 Q2 (provisional, user check at rc8): the pill shows fix quality and link only; the gate stays in
+        # title/aria-label (and once in the hero). Class, symbol and data-link never come from the gate (#21b).
         body = section("function updateGlobalStatus(", "function setHeader(")
-        # The rule of #21b stays: class, symbol and data-link never come from the gate.
-        self.assertIn("never from the measurement gate", body)
+        self.assertIn("target.dataset.link=pill.state;symbol.textContent=pill.symbol;", body)
         apply_link = re.search(r"const applyLink=pill=>\{([^}]*)\}", body).group(1)
         self.assertNotIn("gate", apply_link.lower())
-        self.assertEqual(body.count("label.dataset.gate="), 3, "startup, connection error and the normal path")
+        self.assertNotIn("label.dataset.gate=", body)
+        self.assertNotIn("dataset.gate", body)
         self.assertIn("pillGate(live,link,stale)", body)
-        for key in ("ui.pill_gate_blocked", "ui.pill_measurement_blocked"):
-            self.assertIn('tr("%s"' % key, body)
-        dictionaries = test_ui.I18N_JS
-        for key in ("ui.pill_gate_blocked", "ui.pill_measurement_blocked"):
-            self.assertEqual(dictionaries.count('"%s"' % key), 2, key + " in the en and de dictionaries")
+        self.assertIn('tr("ui.pill_measurement_blocked"', body)
+        self.assertNotIn("ui.pill_gate_blocked", body)
+        self.assertNotIn('"ui.pill_gate_blocked"', test_ui.I18N_JS)
+        self.assertEqual(len(test_ui.dictionary_texts("ui.pill_measurement_blocked")), 2, "en and de")
 
-    def test_pill_label_colours_come_from_tokens(self):
-        self.assertIn('.live-state b[data-gate="blocked"]{color:var(--critical)}', APP_CSS)
-        self.assertIn('.live-state b[data-gate="unknown"]{color:var(--muted)}', APP_CSS)
-        self.assertNotIn('.live-state b[data-gate="ready"]', APP_CSS)
+    def test_pill_label_has_no_gate_colour(self):
+        from theme_fixtures import contrast, read_css, theme_tokens
+        self.assertNotIn(".live-state b[data-gate=", APP_CSS)
+        for theme, tokens in theme_tokens(read_css()).items():
+            self.assertEqual(tokens["--muted"], tokens["--text-muted"], theme)
+            self.assertGreaterEqual(contrast(tokens["--text-muted"], tokens["--surface"]), 4.5, theme)
 
 
 class TestUnknownCorrectionAge(unittest.TestCase):
-    WHY_PREFIXES = test_ui.TestPage.WHY_PREFIXES
-    WHY_EXPORTS = test_ui.TestPage.WHY_EXPORTS
+    WHY_PREFIXES = test_ui.PageFixture.WHY_PREFIXES
+    WHY_EXPORTS = test_ui.PageFixture.WHY_EXPORTS
 
     def test_corrections_row_is_unknown_without_an_age_under_node(self):
         if NODE is None:
@@ -113,15 +118,17 @@ eq("late corrections still warn", steps(null, [], {link: {receiver: "ok", correc
         model = APP_JS[APP_JS.index("function measureActionModel("):]
         model = model[:model.index("\n")]
         # Only a failing row closes the gate: an unknown row informs, it never blocks the hero or the actions.
-        self.assertIn('rows=gateRows(live),accepted=!rows.some(row=>row.state==="fail")', core)
+        self.assertIn('rows=gateRows(l),accepted=!rows.some(row=>row.state==="fail")', core)
         self.assertIn('accepted=!gateRows(l).some(row=>row.state==="fail")', model)
         self.assertNotIn('every(row=>row.state==="ok")', APP_JS)
 
     def test_unknown_row_renders_neutral(self):
-        node = APP_JS[APP_JS.index("function gateRowNode("):]
-        node = node[:node.index("\n")]
-        self.assertIn('unknown:"unknown"', node.replace(" ", ""))
-        self.assertIn(".condition.warn,.condition.unknown{color:var(--warn)}", APP_CSS)
+        core = section("function renderStatusCore(", "function measureActionModel(")
+        self.assertIn('state==="unknown"?"na":state', core)
+        self.assertIn('r.mark.update({state:mark})', core)
+        # Native Kit's n/a mark is neutral; the server unknown row still cannot fail the gate.
+        self.assertIn('.kit-mark{display:inline-flex;flex:none;color:var(--neutral-strong)', APP_CSS)
+        self.assertIn('na:"M12 2a10 10 0 1 0 .1 0M7 12h10"', APP_JS)
 
 
 class TestHeroMetricStates(unittest.TestCase):
@@ -173,41 +180,101 @@ eq("missing rows are unknown", g.metricStates([]), {horizontal: "unknown", verti
         self.assertEqual(out["failures"], [])
 
     def test_tiles_carry_id_and_state_from_the_rows(self):
-        mount = APP_JS[APP_JS.index("function mountStatus("):]
-        mount = mount[:mount.index("\n")]
-        for metric in ("horizontal", "vertical", "satellites", "corrections"):
-            self.assertIn('["%s",' % metric, mount)
-        self.assertIn('"data-metric":id', mount)
+        mount = test_ui.app_function_source("function mountStatus(")
+        self.assertIn('ui.metric("H 1σ (m)","—",{live:true})', mount)
+        self.assertIn('ui.metric("V 1σ (m)","—",{live:true})', mount)
+        self.assertIn('ui.metric(tr("ui.gate_row_corrections"', mount)
+        self.assertNotIn('ui.metric(tr("ui.gate_row_satellites"', mount)
+        # #112 B1: the tiles are composed by renderHeldMetrics from the hold register and the rows' states by name.
         core = section("function renderStatusCore(", "function measureActionModel(")
-        # The tile state comes from the same rows as the checklist: no second gate logic.
-        self.assertIn("metricStates(rows,stale)", core)
-        self.assertIn("dataset.state=", core)
-        states = APP_JS[APP_JS.index("function metricStates("):]
-        states = states[:states.index("\n")]
+        self.assertIn("renderHeldMetrics(l,now,rows,stale,lost)", core)
+        held = test_ui.app_function_source("function renderHeldMetrics(")
+        self.assertIn("metricStates(rows,stale)", held)
+        self.assertIn('"horizontal"', held)
+        self.assertIn('"vertical"', held)
+        self.assertIn('"corrections"', held)
+        states = test_ui.app_function_source("function metricStates(")
         self.assertNotIn("current_quality", states)
         self.assertNotIn("reasons:", states)
 
+    @unittest.skipIf(NODE is None, "node is unavailable")
+    def test_metric_updates_deliver_axis_values_labels_and_gate_states(self):
+        from held_value_fixtures import HOLD_PREFIXES
+        # #112 B1: the real renderHeldMetrics over the real hold register (source "live"); a late or held accuracy is
+        # grey with its note (format.held_gst while the device holds the frame), never a "previous" label suffix.
+        out = run_gate_node(r"""
+const show=(current,reasons,lost=false,t=10000)=>{
+  const live=reasonLive(reasons,{current_fix:current,system:{boot_id:"b1"}}),models=[];g.liveHoldReset();g.noteLiveAnswer(live,t);
+  g.refs={metrics:[0,1,2].map(()=>({update:model=>models.push(model)}))};
+  g.renderHeldMetrics(live,t,g.gateRows(live),g.fixIsStale(current),lost);return models;
+};
+const current={...fix,correction_age_sec:1.2,fix_age_ms:0};
+out.current=show(current,['gst_horizontal_error_too_high']);
+const previous={...current,utc:'120001.00',receiver_accuracy:undefined,previous_receiver_accuracy:{utc:'120000.00',age_ms:900,horizontal_sigma_m:.123,altitude_sigma_m:.234}};
+out.previous=show(previous,['rtk_fixed_required','gst_required']);
+const heldReasons=['rtk_fixed_required','gst_horizontal_error_too_high','gst_vertical_error_too_high'],held={...previous,pending_gst:true};
+out.held=show(held,heldReasons);
+out.late=show({...held,previous_receiver_accuracy:{...previous.previous_receiver_accuracy,age_ms:1500}},heldReasons);
+out.expired=show({...previous,previous_receiver_accuracy:{...previous.previous_receiver_accuracy,age_ms:2000}},['rtk_fixed_required','gst_required']);
+out.partial=show({...current,receiver_accuracy:{horizontal_sigma_m:.123,altitude_sigma_m:null}},['gst_required']);
+out.stale=show({...current,stale:true},[]);
+out.gst=dict.en['format.held_gst'];
+// One register over a sequence (no reset): the device holds the GGA frame (pending_gst), then GST turns late at 1500 ms.
+const step=(current,reasons,t,lost=false)=>{const live=reasonLive(reasons,{current_fix:current,system:{boot_id:"b1"}}),models=[];g.noteLiveAnswer(live,t);
+  g.refs={metrics:[0,1,2].map(()=>({update:model=>models.push(model)}))};g.renderHeldMetrics(live,t,g.gateRows(live),g.fixIsStale(current),lost);return models;};
+g.liveHoldReset();
+out.seq=[step({...current,fix_seq:11},[],20000),step({...held,fix_seq:12},heldReasons,20500),
+ step({...held,fix_seq:13,previous_receiver_accuracy:{...previous.previous_receiver_accuracy,age_ms:1500}},heldReasons,21100),
+ step({...held,fix_seq:13,previous_receiver_accuracy:{...previous.previous_receiver_accuracy,age_ms:1500}},heldReasons,33000,true)];
+""", extra_prefixes=HOLD_PREFIXES + ("let statusRefs=", "function renderHeldMetrics("),
+                            extra_exports=("liveHoldReset", "noteLiveAnswer", "fixIsStale", "renderHeldMetrics",
+                                           "set refs(value){statusRefs=value;}"))
+        self.assertEqual(out["failures"], [])
+        pick = lambda models, key: [item[key] for item in models]
+        self.assertEqual(pick(out["current"], "value"), ["0.051", "0.083", "1.2"])
+        self.assertEqual(pick(out["current"], "state"), ["fail", "ok", "ok"])
+        self.assertEqual(pick(out["current"], "label")[:2], ["H 1σ (m)", "V 1σ (m)"])
+        for case in ("current", "previous", "held", "late", "expired", "partial", "stale"):
+            self.assertFalse(any("previous" in item["label"] for item in out[case]), case + ": no label suffix")
+        # A held GGA frame (pending_gst) shows the GST frame it matches; without a held value nothing is shown as current.
+        self.assertEqual(pick(out["held"], "value")[:2], ["0.123", "0.234"])
+        self.assertEqual(pick(out["held"], "state")[:2], ["fail", "fail"])
+        for case in ("previous", "late", "expired", "partial", "stale"):
+            self.assertEqual(pick(out[case], "state")[:2], ["na", "na"], case)
+            self.assertFalse(any(item["held"] for item in out[case][:2]), case)
+        self.assertEqual(pick(out["partial"], "value")[:2], ["0.123", None])
+        self.assertEqual(pick(out["stale"], "state"), ["na", "na", "na"])
+        # One register over a sequence: from 1500 ms the late GST is held grey with the GST note, then with its age.
+        current, held_frame, late, lost = out["seq"]
+        self.assertEqual(pick(current, "state"), ["ok", "ok", "ok"])
+        self.assertEqual(pick(held_frame, "value")[:2], ["0.123", "0.234"])
+        self.assertEqual([pick(late, key)[:2] for key in ("value", "state", "note", "held")],
+                         [["0.123", "0.234"], ["stale", "stale"], [out["gst"], out["gst"]], [True, True]])
+        self.assertEqual(pick(lost, "state"), ["stale", "stale", "stale"])
+        self.assertTrue(lost[2]["held"] and lost[2]["note"] and lost[2]["note"] != out["gst"])
+
     def test_failed_and_unknown_tiles_are_named_in_words(self):
-        core = section("function renderStatusCore(", "function measureActionModel(")
-        self.assertIn('tr("ui.diagnostic_fail","Failed")', core)
-        self.assertIn('tr("ui.why_state_unknown","Unknown")', core)
-        mount = APP_JS[APP_JS.index("function mountStatus("):]
-        mount = mount[:mount.index("\n")]
-        self.assertIn('h("span",{class:"visually-hidden"})', mount)
+        # State cues now come from the native Kit SVG, with localized accessible words.
+        mark = APP_JS[APP_JS.index("function stateMark("):]
+        mark = mark[:mark.index("\n")]
+        self.assertIn('svg.setAttribute("aria-label",label("state."+model.state,model.state))', mark)
+        import json, subprocess
+        words=json.loads(subprocess.check_output([NODE, "-e", "console.log(JSON.stringify(require('./i18n.js').dictionaries))"],cwd=test_ui.ROOT,text=True))
+        for language in ("en", "de"):
+            for state in ("fail", "na", "stale"):
+                self.assertTrue(words[language]["kit.state."+state])
 
     def test_tile_colours_come_from_tokens(self):
-        self.assertIn('.readiness-hero .metric[data-state="fail"] b{color:var(--critical)}', APP_CSS)
-        self.assertIn('.readiness-hero .metric[data-state="unknown"] b{color:var(--warn)}', APP_CSS)
-        # Amber on the hero's tinted tile misses 4.5:1 in the light theme (4.37 on red, 4.50 on green): plain surface.
-        self.assertIn('.readiness-hero .metric[data-state="unknown"]{background:var(--surface)}', APP_CSS)
-        self.assertIn('.readiness-hero.blocked .metric[data-state="ok"] b{color:var(--ink)}', APP_CSS)
-        # A lost link greys the hero as before, whatever the last tile states were.
-        self.assertIn('.readiness-hero.stale-critical .metric[data-state] b{color:inherit}', APP_CSS)
-        self.assertLess(APP_CSS.index('.readiness-hero .metric[data-state="fail"] b'),
-                        APP_CSS.index('.readiness-hero.stale-critical .metric[data-state] b'))
-        # The hero itself keeps its colours.
-        self.assertIn(".readiness-hero.blocked{color:var(--critical)}", APP_CSS)
-        self.assertIn(".readiness-hero.ready{color:var(--ok)}", APP_CSS)
+        from theme_fixtures import contrast, read_css, theme_tokens
+        # Native metric numbers remain full-contrast text. Their state mark carries each axis verdict.
+        self.assertIn('color:var(--text)', APP_CSS)
+        self.assertIn('.kit-mark[data-state="fail"]', APP_CSS)
+        self.assertIn('.kit-mark{display:inline-flex;flex:none;color:var(--neutral-strong)', APP_CSS)
+        self.assertNotIn('.readiness-hero.stale-critical .signal', APP_CSS)
+        for theme,tokens in theme_tokens(read_css()).items():
+            self.assertGreaterEqual(contrast(tokens['--text'],tokens['--surface']),4.5,theme)
+            self.assertGreaterEqual(contrast(tokens['--critical-strong'],tokens['--surface']),3,theme)
+            self.assertGreaterEqual(contrast(tokens['--neutral-strong'],tokens['--surface']),3,theme)
 
 
 if __name__ == "__main__":

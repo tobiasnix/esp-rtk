@@ -14,8 +14,8 @@ from support import web
 import tracking
 from tracking import Tracker
 from pointstore import FlashPointStore
-from test_tracking import FIX
-from test_http import FakeWriter
+from fakes import FIX
+from http_fixtures import FakeWriter
 
 
 class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
@@ -224,9 +224,95 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tracker.maintenance_active())
         self.assertIsNone(web.app.maintenance_reason)
 
+    async def archived(self):
+        """One archive of a finished project; returns (archive id, its file)."""
+        project = self.project('Archived', 4)
+        archive_id = (await self.tracker.archive_project_async(project['id']))['id']
+        return archive_id, os.path.join(self.tracker.archive_dir, archive_id + '.ndjson')
+
+    async def test_delete_archive_is_maintenance(self):
+        archive_id, path = await self.archived()
+        with open(path, 'rb') as source:
+            data = source.read()
+        body = json.dumps({'action': 'delete_archive', 'archive_id': archive_id}).encode()
+
+        async def refused(status, code):
+            writer, request = self.tracking_request('/api/tracking', 'POST', body)
+            await request
+            self.assertIn(status, writer.buf)
+            self.assertEqual(self.error_code(writer), code)
+            with open(path, 'rb') as source:
+                self.assertEqual(source.read(), data)
+            self.assertEqual([item['id'] for item in self.tracker.archives], [archive_id])
+
+        with mock.patch.object(web, 'tracker', self.tracker), \
+                mock.patch.object(web, '_admin_allowed', return_value=True):
+            self.tracker.create_project('Recording')
+            self.tracker.start_line('Open', .2)
+            await refused(b'409 Conflict', 'recording_active')
+            self.tracker.set_line_state('finish')
+            with mock.patch.object(web.measurement_session, 'active', return_value=True):
+                await refused(b'409 Conflict', 'recording_active')
+            with mock.patch.object(web.stakeout.store, 'busy', True):
+                await refused(b'409 Conflict', 'storage_busy')
+            release, holding = asyncio.Event(), asyncio.Event()
+            compact = self.tracker.compact_async
+
+            async def held_compact(*args, **kwargs):
+                holding.set()
+                await release.wait()
+                return await compact(*args, **kwargs)
+
+            with mock.patch.object(self.tracker, 'compact_async', held_compact):
+                writer, request = self.tracking_request('/api/tracking', 'POST',
+                                                        b'{"action":"compact"}')
+                running = asyncio.create_task(request)
+                await holding.wait()
+                await refused(b'409 Conflict', 'storage_busy')
+                release.set()
+                await running
+            self.assertIn(b'200 OK', writer.buf)
+        self.assertFalse(self.tracker.maintenance_active())
+
+    async def test_an_archive_download_finishes_before_the_deletion_removes_the_file(self):
+        archive_id, path = await self.archived()
+        with open(path, 'rb') as source:
+            data = source.read()
+        gate = asyncio.Event()
+
+        class HeldWriter(FakeWriter):
+            async def drain(self):
+                await gate.wait()
+
+        store = web.stakeout.TargetStore(os.path.join(self.folder.name, 'stakeout'))
+        with mock.patch.object(web, 'tracker', self.tracker), \
+                mock.patch.object(web.stakeout, 'store', store), \
+                mock.patch.object(web, '_admin_allowed', return_value=True):
+            reader = HeldWriter()
+            download = asyncio.create_task(web._handle_tracking_request(
+                reader, '/api/tracking/export', 'GET', 'format=archive&archive_id=' + archive_id,
+                b'', False, {}))
+            await asyncio.sleep(.01)
+            deletion, request = self.tracking_request('/api/tracking', 'POST', json.dumps(
+                {'action': 'delete_archive', 'archive_id': archive_id}).encode())
+            deleting = asyncio.create_task(request)
+            await asyncio.sleep(.05)
+            self.assertFalse(deleting.done())
+            self.assertTrue(self.tracker.maintenance_active())
+            self.assertTrue(os.path.exists(path))
+            gate.set()
+            await asyncio.gather(download, deleting)
+        self.assertEqual(bytes(reader.buf).split(b'\r\n\r\n', 1)[1], data)
+        self.assertIn(b'200 OK', deletion.buf)
+        answer = json.loads(bytes(deletion.buf).split(b'\r\n\r\n', 1)[1])
+        self.assertEqual((answer['archive_id'], answer['stakeout_cleanup']),
+                         (archive_id, 'done'))
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(self.tracker.maintenance_active())
+
     async def test_measurement_blocks_maintenance_but_not_export(self):
         self.project('Measuring', 2)
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount): raise AssertionError('Read during a measurement')
         with mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True), \
@@ -238,7 +324,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                                                     query='format=backup')
             await request
             upload = FakeWriter()
-            await web._handle_tracking_import(Reader(), upload, b'', 100, False,
+            await web._handle_tracking_import(ScriptedReader(), upload, b'', 100, False,
                                                {'content-type': 'application/x-ndjson'})
         self.assertIn(b'409 Conflict', compact.buf)
         self.assertEqual(self.error_code(compact), 'recording_active')
@@ -319,7 +405,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_import_reason_coexists_with_another_maintenance(self):
         self.project('Coexist', 2)
         noted = []
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount):
                 noted.append(web.app.maintenance_reason)
                 return b''
@@ -328,7 +414,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         try:
             with mock.patch.object(web, 'tracker', self.tracker), \
                     mock.patch.object(web, '_admin_allowed', return_value=True):
-                await web._handle_tracking_import(Reader(), writer, b'', 100, False,
+                await web._handle_tracking_import(ScriptedReader(), writer, b'', 100, False,
                                                    {'content-type': 'application/x-ndjson'})
             self.assertIn(b'400 Bad Request', writer.buf)
             self.assertEqual(noted, ['tracking_restore'])
@@ -340,7 +426,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_import_receives_more_than_old_body_limit_without_whole_body_buffer(self):
         self.project('Restore', 96)
-        rows = list(self.tracker.iter_compact_archive(self.tracker.active_project_id))
+        list(self.tracker.iter_compact_archive(self.tracker.active_project_id))
         # Legal leading whitespace remains part of the source integrity digest;
         # increase via actual vertices instead of modifying the protected bytes.
         for index in range(96, 600):
@@ -351,7 +437,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.tracker.set_line_state('finish')
         raw = ''.join(self.tracker.iter_backup_ndjson()).encode()
         self.assertGreater(len(raw), 262144)
-        class Reader:
+        class ScriptedReader:
             at = 0
             async def read(inner, amount):
                 self.assertLessEqual(amount, 4096)
@@ -360,7 +446,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         writer = FakeWriter()
         with mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True):
-            await web._handle_tracking_import(Reader(), writer, b'', len(raw), False,
+            await web._handle_tracking_import(ScriptedReader(), writer, b'', len(raw), False,
                                                {'content-type': 'application/x-ndjson'})
         self.assertIn(b'200 OK', writer.buf)
         self.assertIn(b'"schema_version": 5', raw.split(b'\n', 1)[0])
@@ -449,12 +535,12 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_truncated_upload_preserves_data_and_cleans_upload(self):
         self.project('Keep', 4)
         before = self.tracker.backup()
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount): return b''
         writer = FakeWriter()
         with mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True):
-            await web._handle_tracking_import(Reader(), writer, b'{', 100, False,
+            await web._handle_tracking_import(ScriptedReader(), writer, b'{', 100, False,
                                                {'content-type': 'application/x-ndjson'})
         self.assertIn(b'400 Bad Request', writer.buf)
         self.assertEqual(self.tracker.backup(), before)
@@ -463,11 +549,11 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(self.tracker.path + '.upload.ndjson'))
 
     async def test_unauthenticated_upload_is_not_read(self):
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount): raise AssertionError('Read before authorization')
         writer = FakeWriter()
         with mock.patch.object(web, '_admin_allowed', return_value=False):
-            await web._handle_tracking_import(Reader(), writer, b'', 100, False, {})
+            await web._handle_tracking_import(ScriptedReader(), writer, b'', 100, False, {})
         self.assertIn(b'401 Unauthorized', writer.buf)
 
     async def test_oversized_record_rejected_with_bounded_reader(self):
@@ -481,7 +567,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         rows = list(self.tracker.iter_backup_ndjson())
         before = self.tracker.backup()
         before_files = sorted(os.listdir(self.folder.name))
-        def refuse(staging):
+        def refuse(staging, *attempt):
             # Staged and verified, but nothing of the live survey has moved.
             self.assertEqual(self.tracker.backup(), before)
             self.assertTrue(any('.restore.' in name for name in os.listdir(self.folder.name)))
@@ -509,7 +595,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         try: return reopened.backup()
         finally: reopened.point_store.close(); reopened._sync_journal(True)
 
-    async def test_cancel_at_any_step_keeps_the_original_or_completes_the_restore(self):
+    async def test_cancel_at_any_step_keeps_the_original_or_refuses_until_the_boot_completes(self):
         before, payload, staging = self.staged('Replacement')
         staging._sync_journal(True); staging.point_store.close()
         self.tracker._sync_journal(True); self.tracker.point_store.close()
@@ -527,37 +613,57 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
             copy = Tracker(os.path.join(folder.name, 'survey.restore'))
             steps = tracker._activate_staged_restore_steps(copy, payload)
             finished = True
-            try:
-                for index, _ in enumerate(steps, 1):
-                    if index == stop:
-                        finished = False
-                        break
-            finally: steps.close()
-            state = tracker.backup()
-            names = [p['name'] for p in state['projects']]
-            self.assertIn(names, (['Original'], ['Replacement']), stop)
+            with support.patch_module_global('tracking', 'log'):
+                try:
+                    for index, _ in enumerate(steps, 1):
+                        if index == stop:
+                            finished = False
+                            break
+                finally: steps.close()
+            refused = tracker._latch[0] == 11
+            # A refused tracker's RAM is stale; only the next start reads the survey.
+            state = None if refused else tracker.backup()
+            names = None if refused else [p['name'] for p in state['projects']]
             reopened = Tracker(tracker.path)
-            try: self.assertEqual(reopened.backup(), state, stop)
+            try:
+                if refused:
+                    # #146 P-T: cancelled between the commit rename attempt and the
+                    # adoption: refused for good (the device restarts); the next
+                    # start completes the published restore.
+                    self.assertEqual((tracker.is_loaded(), tracker.is_install_pending()),
+                                     (False, True), stop)
+                    self.assertEqual([p['name'] for p in reopened.backup()['projects']],
+                                     ['Replacement'], stop)
+                else:
+                    self.assertIn(names, (['Original'], ['Replacement']), stop)
+                    self.assertEqual(reopened.backup(), state, stop)
             finally: reopened.point_store.close(); reopened._sync_journal(True)
             tracker.point_store.close(); tracker._sync_journal(True)
             self.assertFalse(any('.restore.' in name for name in os.listdir(folder.name)), stop)
-            outcomes.append(names == ['Replacement'])
+            outcomes.append(1 if refused else 2 if names == ['Replacement'] else 0)
             if finished: break
-        self.assertFalse(outcomes[0]); self.assertTrue(outcomes[-1])
+        self.assertEqual((outcomes[0], outcomes[-1]), (0, 2))
+        self.assertIn(1, outcomes)
         self.assertEqual(outcomes, sorted(outcomes))
 
-    async def test_error_after_publication_completes_the_restore(self):
+    async def test_error_after_publication_refuses_without_an_installation_retry(self):
         before, payload, staging = self.staged('Replacement')
-        install, failures = Tracker._install_file, []
+        install, calls = Tracker._install_file, []
         def flaky(tracker, source, target):
-            if not failures:
-                failures.append(target); raise OSError('flash busy')
+            calls.append(target)
+            if len(calls) == 1: raise OSError('flash busy')
             return install(tracker, source, target)
-        with mock.patch.object(Tracker, '_install_file', flaky):
-            self.tracker._commit_staged_restore(staging, payload)
-        self.assertTrue(failures)
-        self.assertEqual([p['name'] for p in self.tracker.backup()['projects']], ['Replacement'])
-        self.assertEqual(self.reopened_backup(), self.tracker.backup())
+        with mock.patch.object(Tracker, '_install_file', flaky), \
+                support.patch_module_global('tracking', 'log'):
+            with self.assertRaisesRegex(OSError, 'flash busy'):
+                self.tracker._commit_staged_restore(staging, payload)
+        # #146 P-T: no second installation pass in this boot (rc18 retried once).
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((self.tracker.is_loaded(), self.tracker.is_install_pending()),
+                         (False, True))
+        self.assertEqual(list(self.tracker._latch), [11, 0])
+        self.assertTrue(os.path.exists(self.tracker.restore_commit_path))
+        self.assertEqual([p['name'] for p in self.reopened_backup()['projects']], ['Replacement'])
         self.assertFalse(os.path.exists(self.tracker.restore_commit_path))
 
     async def test_persistent_error_after_publication_stops_writes_until_boot(self):
@@ -729,7 +835,7 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 startup = await self.startup_state(tracker)
         finally: tracker.point_store.close(); tracker._sync_journal(True)
         self.assertEqual(startup, {'state': 'error', 'code': 'survey_recovery_failed',
-                                   'message': 'bad journal'})
+                                   'cause': 'unexpected', 'message': 'bad journal'})
 
     async def test_restore_upload_during_a_pending_install_asks_for_a_restart(self):
         before, payload, staging = self.staged('Replacement')
@@ -743,12 +849,12 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 self.tracker._commit_staged_restore(staging, payload)
         self.assertEqual(app_state.app.stats['tracking_startup']['code'],
                          'restore_install_pending')
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount): raise AssertionError('Read during a pending install')
         writer = FakeWriter()
         with mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True):
-            await web._handle_tracking_import(Reader(), writer, b'', 100, False,
+            await web._handle_tracking_import(ScriptedReader(), writer, b'', 100, False,
                                                {'content-type': 'application/x-ndjson'})
         self.assertIn(b'409 Conflict', writer.buf)
         body = json.loads(bytes(writer.buf).split(b'\r\n\r\n', 1)[1])
@@ -759,13 +865,13 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         from support import state as app_state
         self.tracker._loaded = False
         writer = FakeWriter()
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount): raise AssertionError('Read without a survey')
         with mock.patch.dict(app_state.app.stats, {'tracking_startup': {
                     'state': 'error', 'code': 'restore_commit_unreadable', 'message': 'x'}}), \
                 mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True):
-            await web._handle_tracking_import(Reader(), writer, b'', 100, False,
+            await web._handle_tracking_import(ScriptedReader(), writer, b'', 100, False,
                                                {'content-type': 'application/x-ndjson'})
         self.assertIn(b'503 Service Unavailable', writer.buf)
         body = json.loads(bytes(writer.buf).split(b'\r\n\r\n', 1)[1])
@@ -816,14 +922,14 @@ class StorageMaintenanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_import_cancelled_while_reading_releases_and_removes_upload(self):
         self.project('Import', 2)
         reading = asyncio.Event()
-        class Reader:
+        class ScriptedReader:
             async def read(self, amount):
                 reading.set()
                 await asyncio.sleep(10)
         with mock.patch.object(web, 'tracker', self.tracker), \
                 mock.patch.object(web, '_admin_allowed', return_value=True):
             task = asyncio.create_task(web._handle_tracking_import(
-                Reader(), FakeWriter(), b'', 100, False,
+                ScriptedReader(), FakeWriter(), b'', 100, False,
                 {'content-type': 'application/x-ndjson'}))
             await reading.wait()
             self.assertEqual(web.app.maintenance_reason, 'tracking_restore')

@@ -1,0 +1,20 @@
+{
+  "en": [
+    "Line limit reached",
+    "Point limit reached",
+    "The device did not accept the measurement.",
+    "The device did not accept the measurement.",
+    "The device did not accept the measurement.",
+    "The device did not accept the measurement.",
+    "The device did not accept the measurement."
+  ],
+  "de": [
+    "Liniengrenze erreicht",
+    "Punktgrenze erreicht",
+    "Das Gerät hat die Messung nicht angenommen.",
+    "Das Gerät hat die Messung nicht angenommen.",
+    "Das Gerät hat die Messung nicht angenommen.",
+    "Das Gerät hat die Messung nicht angenommen.",
+    "Das Gerät hat die Messung nicht angenommen."
+  ]
+}

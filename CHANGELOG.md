@@ -3,6 +3,178 @@
 Notable changes to the firmware, web interface, and device behaviour.
 The development history before the first public release is not published.
 
+## V17.0.0 – 2026-12-09
+
+The redesigned web interface brings measurement, projects, setup and diagnostics together. This release also improves recording through temporary device stalls and protects existing survey files when storage recovery fails.
+
+### Upgrade notes
+
+- Export your projects and make a full device backup before updating. Keep the backup until you have opened your surveys and checked their lines, points and archives. Updates from public V15.8.0 and later remain supported.
+- Open the device address to sign in with the device code. One sign-in page with the receiver name replaces the old setup and support pages and requires JavaScript. The setup network opens the connection editor, and old printed portal QR codes continue to sign in through a redirect. Use the local device address when your phone leaves the captive sign-in page.
+- The old setup form endpoint (`POST /save`), setup links with `?token=` and the old page assets are gone. Such bookmarks now open the device-code sign-in.
+- The V16.0.1 and V16.1.0 changelog entries describe development changes that were not released separately.
+- See docs/known-limitations.md for the weaknesses that are documented rather than fixed in this release.
+
+### Survey data and recovery
+
+- **Undo on a line.** Undo could fail while updating a recorded line, allowing the undone vertex to reappear after restart and leaving later vertices unreadable. Undo now removes the last vertex correctly on the device. If Undo failed on an earlier version, export that project before updating. [Public issue](https://github.com/tobiasnix/esp-rtk/issues/1)
+- **Unreadable point-file lists.** When the list is missing or unreadable and point files still contain data, the device preserves those files, refuses further recording and offers a raw survey download. A list that is still readable but omits existing point files remains a separate failure mode. Back up the device before trying to recover missing data.
+- After a failed survey write the device stops all survey writes and restarts itself; the survey reloads with every confirmed change. Interrupted rewrites, restores and archive reactivations are completed or rolled back at the next start; docs/known-limitations.md lists the cases that need manual recovery. The device distinguishes an unusable point-file list from recovery that needs more free flash space.
+- The device verifies and recovers the files that hold identity, BLE pairings and field-recorder state after interrupted writes. A factory reset clears retained field-recording recovery state.
+- Restoring a survey backup on Android keeps the file selection open until the phone delivers the file, and tells you when the selection was closed without one.
+
+### Measuring and field work
+
+- Measure shows readiness, accuracy and correction age with the recording controls. The **Why not?** view walks the chain from the app to the accuracy and names what currently blocks measuring. Field setup shows the device-wide method and the rules used to accept measurements.
+- The progress sheet of a point capture shows the actual sample count and elapsed time. Live values distinguish current data from the last available reading after a connection interruption.
+- The accuracy row stays steady while the device waits for the receiver's estimate of the current epoch. A late previous estimate is shown as previous and never as a pass.
+- A running route line rides through device stalls of up to 15 s instead of restarting its start check, and the correction stream is read in larger steps during recording. The field log records pauses, resets and capture outcomes. The clock is corrected only after three fresh GNSS time reports within 30 s agree; delayed reports are ignored.
+- Stakeout shows the selected target, progress and the list of remaining targets. Within 5 m of the target it switches to a one-metre grid. Target imports can carry a reference frame and epoch, including supported projected coordinates; a file without a frame takes the one from field setup.
+- Stake out (when no target is open) and the project's target list offer **Use measured points as targets**: the project's saved object points become stakeout targets without a file import. The original measurements stay unchanged, and repeating the action creates no duplicates.
+
+### Projects and maps
+
+- Search the current project list and open the archive in a separate view. A new project can be created without switching away from the active survey. Project details, actions and the target list stay usable while the map loads.
+- The project menu offers GeoJSON, point CSV and restorable archives. Archive and restore actions show progress and distinguish a refusal from an unknown outcome after connection loss.
+- Project details show recorded reference frames and subsequent assignments. A simplified map still lists every line; only the most recent points are drawn and listed.
+
+### Device, connections and diagnostics
+
+- Device settings show the receiver, storage and connection state. Guided configuration changes include reconnect and sign-in feedback after a restart. The device label and the support download live in the field app. The installed changelog is available without Internet access.
+- The tracking API can hold a point capture for up to 120 s until the measurement requirements are met (`wait_sec`); the field app does not use it yet. A capture answer the client does not take within 10 s closes the connection. `GET /api/tracking/raw` downloads the raw survey store.
+- Diagnostics show correction-stream age, RTCM message types and source-table information. The log supports live reading and the field-recording export reports an incomplete or interrupted download as a failure.
+- Language, appearance and screen wake settings use the shared controls; keeping the screen awake needs HTTPS and has no effect while the device serves HTTP. The interface supports dark and high-contrast themes and adapts between narrow screens and desktop layouts.
+
+### Security and privacy
+
+- The access-point password is never written to the log. A generated password is printed on the serial console and shown under Device > Access and label. The error log, the log view and the support package redact the current password. The configuration backup still contains its credentials in clear text and says so.
+
+## V16.1.0 – 2026-11-02
+
+Project maps load sooner, archived projects reactivate without rewriting existing
+measurements, and optional plan targets, imagery and a live survey overview are
+available. Updates from public V15.8.0 and later remain supported. Existing
+survey, point-store and archive data retain their upgrade paths.
+
+### Projects and maps
+
+- Reactivate an archived project by adding its own points. Existing active point
+  files remain unchanged. Progress stays visible through navigation and lost
+  responses; interrupted operations resume without duplicating points. The
+  archive and its index entry remain until activation is durably confirmed.
+- Show project metadata and actions while the map loads, with cancellation,
+  retry and explicit failure feedback. Sampled reads avoid repeated seeks and
+  synchronous full-line length scans. A bounded coordinate index accelerates
+  eligible maps while retaining the flash-reader fallback. Disconnected map
+  clients release their readers and iterators. Map transfers avoid redundant
+  pauses while retaining cooperative service handoffs.
+- Add a default-off Stakeout targets layer to project maps, with distinct target
+  symbols, progress states and links to stakeout. Missing progress stays unknown;
+  an unreadable target set leaves other sets available.
+- Add optional browser imagery to project and stakeout maps. The named default
+  is EOX Sentinel-2 cloudless 2016; custom public HTTPS WMS sources require visible
+  attribution. Imagery starts off, makes no device-proxy requests and leaves
+  measurements usable when Internet access fails.
+- Measure shows a Location map built from existing live data and at most 128
+  recent recorded points in the browser tab. Project, device and boot changes
+  clear its history; missing points remain gaps.
+
+### Reliability
+
+- Refuse survey startup when a pruned journal has no usable checkpoint, retaining
+  all checkpoint and point-store files. Complete-history recovery and validated
+  older checkpoint candidates remain supported; another compaction cannot
+  silently erase an unrecoverable survey.
+- Confirm three consecutive advancing GNSS RMC seconds with consistent drift and
+  receive timing before correcting a valid clock. Immediate initial clock
+  synchronization remains available. Delayed UART backlogs no longer qualify
+  as a fresh correction merely because their timestamps advance.
+- Use native GNSS parsing and checksum helpers on supported MicroPython builds,
+  with a bounded Viper coordinate lexer and the general parser for other input
+  forms. Preserve the existing numerical and malformed-input behavior.
+- Skip loading the optional synthetic benchmark at normal startup when its three
+  configuration candidates are absent. Configured benchmarks, recovery and the
+  authenticated endpoints remain available. Configured startup gives normal
+  services time between setup stages and keeps production mutations unavailable
+  until preparation completes. Startup errors remain part of its result.
+- Track explicit periodic garbage-collection duration in diagnostics and report
+  free IDF heap bytes instead of total region capacity. Individual recorder
+  storage calls can still block for several seconds; the remaining limit and
+  measurement boundaries are documented.
+- A factory reset also removes actual point-store generations, project archives,
+  imported stakeout targets and field recordings. It stops their writers first
+  and reports incomplete deletion; device identity and AP password remain.
+- Remove readers for private formats predating the first public release, while
+  retaining public upgrade support and recovery copies.
+
+### Host tools and documentation
+
+- Upload, backup, NMEA and benchmark tools require an explicit serial port;
+  discovery is available only as an explicit request. Uploading a folder that
+  is not a build checkout requires `--yes`. Build-only and help operations
+  remain device-free.
+- Stream backups under their own watchdog and check each file's size, retain
+  existing files on incomplete downloads, and preserve the selected monitor
+  port across reconnects. Host failures use consistent exit codes and stderr.
+- Keep the public flat tool layout. Uploading another checkout requires using
+  that checkout's own uploader; standalone board snapshots remain supported.
+- Share authentication, Raw REPL and benchmark lifecycle helpers. Status ignores
+  proxy environment variables, and NMEA capture attempts to restart the
+  application after every exit.
+- Document QGIS imports, height/reference fields,
+  antenna checks, streaming limits and external BLE validation.
+- The optional device acceptance harness defaults to read-only checks; explicitly
+  enabled mutation checks require an idle device and restore their settings.
+
+## V16.0.1 – 2026-10-31
+
+V16.0.1 collected fixes made after V16.0.0 and was not released separately.
+Field diagnostics recordings can now be deleted on the device, the project
+actions can be reached from the project list without loading the map and
+archived projects can be deleted, and three small fixes are included. The
+configuration and the survey data formats are unchanged from V16.0.0.
+
+### Projects
+
+- Project cards in the project list have an actions menu (⋯) with Rename,
+  Archive, Export and Delete; it needs no map, so large projects can be
+  managed when their map loads slowly.
+- The project page shows its actions when the map cannot be loaded.
+- Archived projects can be deleted from the archive list (name confirmation);
+  the API action `delete_archive` removes the archive file and its index
+  entry, then stakeout data no other project or archive uses.
+- Verify, reactivate and download of an unknown archive answer `404
+  archive_not_found` (verify and reactivate answered 400 before); verify
+  reports a missing archive file as `archive_missing`.
+- A start-up that finds only the temporary archive index (power cut while it
+  was written) adopts it instead of showing no archives.
+- A start-up that cannot read the archive index refuses archiving and archive
+  deletion (`503 tracking_storage_failed`) until the index can be read again;
+  before, the next archiving rewrote the index with only the new archive.
+
+- Known limitation: deleting an archive rewrites the archive index in one
+  step, as archiving always did; with very many archives this blocks the
+  device briefly.
+- Closing the export sheet with a finished GeoJSON file that was not shared or
+  downloaded yet asks "Discard the file?" first (Keep file / Discard file);
+  after sharing or downloading it closes without a question, and leaving the
+  view still drops the file without asking.
+
+### Diagnostics
+
+- Field diagnostics recordings can be deleted on the device: *Delete
+  recordings* on the Field diagnostics tab (Device → Diagnostics) asks for
+  confirmation with the size to be freed, and `POST /api/field-diagnostics`
+  accepts `{"action": "delete"}`; refused with 409 `diagnostics_busy` while
+  recording, exporting or deleting.
+- The diagnostics package carries `network.ntrip_config` and
+  `network.last_ntrip_error_code`, as announced for V16.0.0.
+
+### Measure
+
+- A running measurement judges each fix version once, also a refused one; the
+  reasons shown stay until the next fix version arrives.
+
 ## V16.0.0 – 2026-10-30
 
 V16.0.0 is the first public release since V15.8.1 and contains the internal
@@ -322,6 +494,8 @@ now hold up against stalls, lost answers and power cuts.
 - The field diagnostics record receiver silence, configuration reloads of the
   NTRIP client, clock steps and the service CRS, every sample carries the
   largest loop lag, and the recorder writes its buffers in small slices.
+  The first sample is due one full sampling interval after recording starts,
+  so its loop-lag window includes a complete interval.
 - The device log view keeps up to 1000 entries and its scroll position, and
   every GeoJSON export writes one log line with its result, size and timing.
 

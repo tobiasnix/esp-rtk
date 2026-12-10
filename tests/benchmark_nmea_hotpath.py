@@ -21,7 +21,7 @@ import time
 import tracemalloc
 from unittest import mock
 
-import support  # noqa: F401 - installs the MicroPython compatibility modules
+import support
 import device_nmea_benchmark
 import geo
 import gnss

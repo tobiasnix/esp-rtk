@@ -1,0 +1,21 @@
+{
+  "_comment": "Written-out expected texts of the wait hint (#128 M3, R-272 P2-6), independent of the dictionary. German lives here because the language gate forbids German prose in .py/.js sources.",
+  "en": {
+    "helps": "Waiting usually helps · ",
+    "label": {"fix": "Fix type", "corrections": "Corrections", "accuracy": "Accuracy H/V",
+              "satellites": "Satellites and geometry", "gst": "GST output", "position": "Position and height"},
+    "age": "Corrections {age} s old",
+    "cause": {"parked": "NTRIP stopped", "switched_off": "NTRIP off", "incomplete": "NTRIP not set up",
+              "unavailable": "NTRIP inactive", "waiting_wifi": "NTRIP waits for Wi-Fi", "auth_error": "NTRIP login refused",
+              "mount_error": "NTRIP mountpoint missing", "connection_error": "NTRIP error", "reconnecting": "NTRIP reconnecting"}
+  },
+  "de": {
+    "helps": "Warten hilft meist · ",
+    "label": {"fix": "Fix-Typ", "corrections": "Korrekturen", "accuracy": "Genauigkeit H/V",
+              "satellites": "Satelliten und Geometrie", "gst": "GST-Ausgabe", "position": "Position und Höhe"},
+    "age": "Korrekturen {age} s alt",
+    "cause": {"parked": "NTRIP gestoppt", "switched_off": "NTRIP aus", "incomplete": "NTRIP nicht eingerichtet",
+              "unavailable": "NTRIP inaktiv", "waiting_wifi": "NTRIP wartet auf WLAN", "auth_error": "NTRIP-Anmeldung abgelehnt",
+              "mount_error": "NTRIP-Mountpoint fehlt", "connection_error": "NTRIP-Fehler", "reconnecting": "NTRIP verbindet neu"}
+  }
+}

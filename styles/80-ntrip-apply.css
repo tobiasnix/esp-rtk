@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* #119 connections page: help next to the further networks, the scan button at its width, the hotspot footer. */
+.config-help{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-8);align-items:start}
+.config-help>.btn{min-width:var(--tap);margin-top:var(--space-24)}
+.config-section>.kit-button{justify-self:start}
+.config-foot{grid-column:1/-1;margin:0;font-size:var(--text-size-13);color:var(--text-2)}
+/* #119 V2: the caster steps and their two actions above the save buttons in the action bar. */
+.config-dock{display:grid;gap:var(--space-8);min-width:0}
+.config-dock-note{margin:0;font-size:var(--text-size-13)}
+.config-dock .inline-actions .btn{flex:1 1 auto}

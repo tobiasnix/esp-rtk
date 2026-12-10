@@ -41,6 +41,8 @@ PLAYWRIGHT_VERSION = "1.62.1"
 APP = "tests/app_v2_acceptance.js"
 # (name, node arguments, success marker printed on stdout)
 SUITES = (
+    ("session-map", (APP, "--session-map-only"), "session-map-browser=ok"),
+    ("archive-reactivation", ("tests/archive_reactivation_acceptance.js",), "archive-reactivation-browser=ok"),
     ("capacity-estimate", ("tests/capacity_estimate.js",), "capacity-estimate=ok"),
     ("api-request", ("tests/api_request_acceptance.js",), "PASS: header/body deadlines"),
     ("app", (APP,), "app-v2-local-acceptance=ok"),
@@ -52,9 +54,15 @@ SUITES = (
     ("log", (APP, "--log-only"), "log-browser=ok"),
     ("start-line", (APP, "--start-line-only"), "start-line-browser=ok"),
     ("project-loading", (APP, "--project-loading-only"), "project-loading=ok"),
+    ("project-actions", (APP, "--project-actions-only"), "project-actions-browser=ok"),
+    ("project-detail-regression", (APP, "--project-detail-only"), "project-detail-regression=ok"),
+    ("project-map-hits", (APP, "--project-map-hits-only"), "project-map-hits=ok"),
+    ("project-targets", (APP, "--project-targets-only"), "project-targets-browser=ok"),
+    ("imagery", (APP, "--imagery-only"), "imagery-browser=ok"),
     ("field-diagnostics", (APP, "--field-diagnostics-only"), "field-diagnostics-browser=ok"),
     ("mobile-layout", (APP, "--mobile-layout-only"), "mobile-layout-browser=ok"),
     ("status-gate", (APP, "--status-gate-only"), "status-gate-browser=ok"),
+    ("gst-display", ("tests/gst_display_acceptance.js",), "gst-display-browser=ok"),
     ("frame-assignment", (APP, "--frame-assignment-only"), "frame-assignment-browser=ok"),
     ("feedback", (APP, "--feedback-only"), "feedback-browser=ok"),
     ("navigation", (APP, "--navigation-only"), "navigation-browser=ok"),
@@ -72,13 +80,42 @@ FAILURE_TAIL_LINES = 80
 # Rough local run time per suite in seconds, only to balance --shard; a suite
 # missing here counts as SHARD_DEFAULT_SECONDS.
 SUITE_SECONDS = {
-    "feedback": 705, "guided-apply": 365, "status-gate": 292, "router-cache": 290,
-    "stakeout": 290, "app": 235, "frame-suggestion": 224, "live-stream": 139,
-    "stakeout-actions": 120, "frame-assignment": 100, "field-flow": 85, "a11y": 66,
-    "project-loading": 60, "export": 57, "navigation": 34, "capacity": 25,
-    "log": 23, "mobile-layout": 20, "i18n": 12, "start-line": 9,
+    "feedback": 705, "guided-apply": 390, "status-gate": 292, "router-cache": 290,
+    "stakeout": 92, "frame-assignment": 280, "app": 248, "frame-suggestion": 224, "live-stream": 139,
+    "stakeout-actions": 70, "field-flow": 85, "a11y": 66,
+    "project-detail": 217, "project-loading": 80, "export": 57, "navigation": 37, "capacity": 25,
+    "project-targets": 10, "stakeout-list": 26, "stakeout-guide": 3,
+    "imagery": 30,
+    "log": 23, "mobile-layout": 20, "i18n": 12, "start-line": 9, "project-actions": 5,
 }
 SHARD_DEFAULT_SECONDS = 60
+
+
+class SuiteDiscoveryError(ValueError):
+    """An acceptance suite cannot be named or scheduled unambiguously."""
+
+
+def discover_suites(root=REPO):
+    """Keep legacy suites and discover NN-name.js entry points, excluding lib/."""
+    folder = os.path.join(root, "tests", "acceptance")
+    suites = list(SUITES)
+    if not os.path.isdir(folder):
+        return tuple(suites)
+    names = {suite[0] for suite in suites}
+    slots = set()
+    for entry in sorted(os.listdir(folder)):
+        if entry.startswith(".") or entry in ("lib", "fixtures"):
+            continue
+        match = re.fullmatch(r"([0-9]{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.js", entry)
+        if not match or not os.path.isfile(os.path.join(folder, entry)):
+            raise SuiteDiscoveryError("tests/acceptance/%s: expected NN-name.js" % entry)
+        slot, name = match.groups()
+        if slot in slots or name in names:
+            raise SuiteDiscoveryError("tests/acceptance/%s: duplicate suite slot or name" % entry)
+        slots.add(slot)
+        names.add(name)
+        suites.append((name, ("tests/acceptance/" + entry,), name + "=ok"))
+    return tuple(suites)
 
 
 def shard_of(suites, index, count):
@@ -155,13 +192,16 @@ def run_suites(suites, env, html_path, timeout=1200, progress=None):
     results = []
     for name, args, marker in suites:
         started = time.monotonic()
+        suite_timeout = min(timeout, 590) if name == "visual" and run_env.get("RTK_VISUAL_PROFILE") == "ci" else timeout
         try:
             done = subprocess.run(["node", *args], cwd=REPO, env=run_env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=timeout)
+                                  stderr=subprocess.STDOUT, timeout=suite_timeout)
             output = done.stdout.decode("utf-8", "replace")
+            if name == "visual" and run_env.get("RTK_VISUAL_MODE", "final") != "final":
+                marker = "visual-%s=ok" % run_env["RTK_VISUAL_MODE"]
             ok = done.returncode == 0 and marker in output
         except subprocess.TimeoutExpired as exc:
-            output = (exc.stdout or b"").decode("utf-8", "replace") + "\ntimeout after %s s\n" % timeout
+            output = (exc.stdout or b"").decode("utf-8", "replace") + "\ntimeout after %s s\n" % suite_timeout
             ok = False
         result = (name, ok, time.monotonic() - started, output)
         results.append(result)
@@ -175,6 +215,10 @@ def _report(result):
     print("%s %s (%.1f s)" % ("PASS" if ok else "FAIL", name, seconds), flush=True)
     if not ok:
         print("\n".join(output.splitlines()[-FAILURE_TAIL_LINES:]), flush=True)
+    else:
+        for line in output.splitlines():
+            if line.startswith("NOTICE:"):
+                print(line, flush=True)
 
 
 def main(argv=None):
@@ -182,28 +226,53 @@ def main(argv=None):
     parser.add_argument("--install", action="store_true", help="npm-install the pinned Playwright and Chromium first")
     parser.add_argument("--with-deps", action="store_true", help="with --install: also install system libraries")
     parser.add_argument("--suite", action="append", default=[], metavar="NAME", help="run only this suite (repeatable)")
+    parser.add_argument("--exclude-suite", action="append", default=[], metavar="NAME", help="exclude a suite (repeatable)")
+    parser.add_argument("--visual-profile", choices=("ci", "full"), default="ci")
+    parser.add_argument("--visual-mode", choices=("final", "provisional", "foundation"), default="final")
+    parser.add_argument("--visual-manifest", help="reviewed finite coverage manifest for final mode")
+    parser.add_argument("--update-visual", action="store_true", help="Integrator: explicitly update visual references")
+    parser.add_argument("--visual-reason", help="required reviewable reason for a visual reference update")
+    parser.add_argument("--visual-artifacts", metavar="PATH", help="retain visual actual/diff/update artifacts here")
+    parser.add_argument("--timeout", type=int, default=1200, metavar="SECONDS", help="timeout per suite (CI visual runs are capped at 590 seconds)")
     parser.add_argument("--list", action="store_true", help="print the suite names and exit")
     parser.add_argument("--html", metavar="PATH", help="write the UI shell to PATH and keep it")
     parser.add_argument("--shard", metavar="K/N", help="run only shard K of N (balanced by SUITE_SECONDS)")
     opts = parser.parse_args(argv)
-    names = [name for name, _args, _marker in SUITES]
+    if opts.timeout <= 0:
+        parser.error("--timeout must be a positive number of seconds")
+    try:
+        suites = discover_suites()
+    except SuiteDiscoveryError as exc:
+        print("Suite discovery failed: %s" % exc, file=sys.stderr)
+        return 2
+    names = [name for name, _args, _marker in suites]
     if opts.list:
         print("\n".join(names))
         return 0
-    unknown = [name for name in opts.suite if name not in names]
+    if opts.visual_mode == "provisional" and opts.update_visual:
+        parser.error("provisional mode rejects --update-visual")
+    if opts.update_visual and not (opts.visual_reason or "").strip():
+        parser.error("--update-visual requires a nonempty --visual-reason")
+    if opts.visual_reason and not opts.update_visual:
+        parser.error("--visual-reason requires --update-visual")
+    if opts.update_visual and not opts.suite:
+        opts.suite = ["visual"]
+    unknown = [name for name in opts.suite + opts.exclude_suite if name not in names]
     if unknown:
         print("Unknown suite: %s (known: %s)" % (", ".join(unknown), ", ".join(names)), file=sys.stderr)
         return 2
     if shutil.which("node") is None:
         print("node not found: install Node.js 20 or newer", file=sys.stderr)
         return 2
-    selected = [suite for suite in SUITES if not opts.suite or suite[0] in opts.suite]
+    selected = [suite for suite in suites if (not opts.suite or suite[0] in opts.suite) and suite[0] not in opts.exclude_suite]
     if opts.shard:
         shard = parse_shard(opts.shard)
         if shard is None:
             print("Bad --shard %r: expected K/N with 1 <= K <= N" % opts.shard, file=sys.stderr)
             return 2
         selected = shard_of(selected, *shard)
+    if opts.update_visual and "visual" not in [suite[0] for suite in selected]:
+        parser.error("--update-visual must select the visual suite")
     prefix = install_dir()
     if opts.install:
         try:
@@ -212,11 +281,25 @@ def main(argv=None):
             print("Playwright installation failed: %s" % exc, file=sys.stderr)
             return 2
     env = node_env(os.environ, prefix, opts.install)
+    env["RTK_VISUAL_PROFILE"] = opts.visual_profile
+    env["RTK_VISUAL_MODE"] = opts.visual_mode
+    if opts.visual_manifest:
+        env["RTK_VISUAL_MANIFEST"] = os.path.abspath(opts.visual_manifest)
+    env.pop("RTK_VISUAL_UPDATE", None)
+    env.pop("RTK_VISUAL_REASON", None)
+    if opts.update_visual:
+        env["RTK_VISUAL_UPDATE"] = "1"
+        env["RTK_VISUAL_REASON"] = opts.visual_reason.strip()
+    if opts.visual_artifacts:
+        env["RTK_VISUAL_ARTIFACT_DIR"] = os.path.abspath(opts.visual_artifacts)
     found = playwright_version(env)
     if found is None:
         print("Playwright %s not found: run with --install or set NODE_PATH" % PLAYWRIGHT_VERSION, file=sys.stderr)
         return 2
     if found != PLAYWRIGHT_VERSION:
+        if any(suite[0] == "visual" for suite in selected):
+            print("Visual suite requires pinned Playwright %s (found %s)" % (PLAYWRIGHT_VERSION, found), file=sys.stderr)
+            return 2
         print("WARNING: Playwright %s found, %s expected" % (found, PLAYWRIGHT_VERSION), file=sys.stderr)
     try:
         push.build_assets(REPO)
@@ -230,10 +313,14 @@ def main(argv=None):
             os.makedirs(os.path.dirname(html_path), exist_ok=True)
             with open(html_path, "w", encoding="utf-8") as handle:
                 handle.write(ui.APP_V2)
+            login_path = os.path.splitext(html_path)[0] + "-login.html"
+            with open(login_path, "w", encoding="utf-8") as handle:
+                handle.write(ui.sign_in_page('Rover <7>'))
+            env["RTK_LOGIN_HTML"] = login_path
         except OSError as exc:
             print("Cannot write the UI shell to %s: %s" % (html_path, exc), file=sys.stderr)
             return 2
-        results = run_suites(selected, env, html_path, progress=_report)
+        results = run_suites(selected, env, html_path, timeout=opts.timeout, progress=_report)
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)

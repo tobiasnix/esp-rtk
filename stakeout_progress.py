@@ -9,8 +9,8 @@ backup validator refuse a point that fails it.
 
 What no point says lives in "<store root>/<project_id>/progress.jsonl": a
 header line (project ID and fingerprint), then one event per line (skip,
-reopen, active, order, set_removed, restored). Events carry absolute
-generations, so a line written twice folds the same. A Fold is the folded
+reopen, manual without position, active, order, set_removed, restored). Events
+carry absolute generations, so a line written twice folds the same. A Fold is the folded
 log of one project; the status of a target is derived from the fold and
 the project's stakeout points (derive). ProgressLog loads folds under the
 store's change lock, caches the fold of the active project and appends
@@ -66,15 +66,22 @@ def _gen(value):
     return type(value) is int and 0 <= value < GEN_LIMIT
 
 
+def _entry_gen(value):
+    return value[0] if isinstance(value, tuple) else value >> 1
+
+
 def derive(value, floor, point):
     """(status, mode, gen, point) of a target: value is its fold entry
-    (gen << 1 | skipped, 0 when untouched), floor the effective floor of its
-    set, point its index point or None. The generation is the highest of
+    (gen << 1 | skipped, or (gen, cmd) for unmeasured manual completion),
+    floor the effective floor of its set, point its index point or None. The generation is the highest of
     the three; the point confirms only at that generation."""
-    gen = max(value >> 1, floor)
+    gen = max(_entry_gen(value), floor)
     if point is not None and point["stakeout_gen"] >= gen:
         return "confirmed", point["measurement"]["source"][9:], point["stakeout_gen"], point
-    if value & 1 and value >> 1 == gen:
+    if isinstance(value, tuple):
+        if value[0] == gen:
+            return "confirmed", "manual", gen, None
+    elif value & 1 and value >> 1 == gen:
         return "skipped", None, gen, None
     return "open", None, gen, None
 
@@ -93,7 +100,9 @@ def _put(index, point):
 class Fold:
     """The folded progress log of one project.
 
-    entries {set_id: {key: gen << 1 | skipped}} holds touched targets only,
+    entries {set_id: {key: value}} holds touched targets only: integer
+    gen << 1 | skipped, or immutable (gen, cmd) for manual completion
+    without a position. These tuples also survive export snapshot copies.
     floors {set_id: floor} the floors of removed sets, base the project
     floor of the last restore, removed {set_id: imported_at | None} the
     committed set removals, _orders {set_id: set of reversed parts}. size is
@@ -171,7 +180,14 @@ class Fold:
             self.floors[set_id] = max(self.floors.get(set_id, 0), floor)
             self.removed[set_id] = imported_at
             return True
-        if ev != "skip" and ev != "reopen":
+        if ev == "manual" and not (
+                type(event.get("schema")) is int and event["schema"] == 1
+                and "point_id" in event and event["point_id"] is None
+                and valid_command(event.get("cmd"))
+                and ("t" not in event or type(event["t"]) is int and event["t"] >= 0)
+                and set(event).issubset(("ev", "schema", "tid", "gen", "cmd", "point_id", "t"))):
+            return False
+        if ev not in ("skip", "reopen", "manual"):
             return False
         parsed = stakeout.parse_tid(event.get("tid"))
         gen = event.get("gen")
@@ -180,9 +196,14 @@ class Fold:
         set_id, part, seq = parsed
         entries = self.entries.setdefault(set_id, {})
         key = stakeout.target_key(part, seq)
-        least = max(entries.get(key, 0) >> 1, self.floor_of(set_id))
-        if ev == "skip":
+        old = entries.get(key, 0)
+        least = max(_entry_gen(old), self.floor_of(set_id))
+        if ev == "manual":
             if gen >= least:
+                if not isinstance(old, tuple) or gen > old[0]:
+                    entries[key] = (gen, event["cmd"])
+        elif ev == "skip":
+            if gen >= least and not (isinstance(old, tuple) and gen == old[0]):
                 entries[key] = gen << 1 | 1
         elif gen > least:
             entries[key] = gen << 1
@@ -246,7 +267,7 @@ class Fold:
         return counts
 
     def rows(self, set_ids, points):
-        """(tid, status, gen, mode, point_id) of every target of set_ids that
+        """(tid, status, gen, mode, point_id, dist_m, dn_m, de_m) of each target that
         is not open at its set's effective floor, by set and target key."""
         index = self._index_of(points)
         for set_id in set_ids:
@@ -254,14 +275,17 @@ class Fold:
             for key in self._keys(set_id, index):
                 status, mode, gen, point = self._derive(set_id, key, index)
                 if status != "open" or gen != floor:
-                    yield (_tid(set_id, key), status, gen, mode, point and point["id"])
+                    yield (_tid(set_id, key), status, gen, mode, point and point["id"],
+                           point and point.get("stakeout_dist_m"),
+                           point and point.get("stakeout_dn_m"),
+                           point and point.get("stakeout_de_m"))
 
     def floor_for(self, set_id, points):
         """The floor a removal of set_id writes: 1 + the highest generation
         of its targets (entries, points, at least the effective floor)."""
         top = self.floor_of(set_id)
         for value in self.entries.get(set_id, {}).values():
-            top = max(top, value >> 1)
+            top = max(top, _entry_gen(value))
         for point in self._index_of(points).get(set_id, {}).values():
             top = max(top, point["stakeout_gen"])
         return top + 1
@@ -475,7 +499,8 @@ class ProgressLog:
         try:
             handle = open(self.path(fold.project_id), "ab")
             try:
-                handle.write(data)
+                if handle.write(data) != len(data):
+                    raise OSError("short progress write")
                 handle.flush()
             finally:
                 handle.close()
@@ -578,8 +603,12 @@ def _snapshot(fold):
     for set_id, entries in fold.entries.items():
         floor = fold.floor_of(set_id)
         for key, value in entries.items():
-            gen = value >> 1
-            if value & 1 and gen >= floor:
+            gen = _entry_gen(value)
+            if isinstance(value, tuple):
+                if gen >= floor:
+                    yield _dump({"ev": "manual", "schema": 1, "tid": _tid(set_id, key),
+                                 "gen": gen, "cmd": value[1], "point_id": None})
+            elif value & 1 and gen >= floor:
                 yield _dump({"ev": "skip", "tid": _tid(set_id, key), "gen": gen})
             elif gen > floor:
                 yield _dump({"ev": "reopen", "tid": _tid(set_id, key), "gen": gen})
@@ -670,7 +699,7 @@ def _refused(code, message, status, mode, gen):
                                   extra={"status": status, "mode": mode, "gen": gen})
 
 
-def decide(fold, action, tid, expect_gen, mode, points):
+def decide(fold, action, tid, expect_gen, mode, points, record_position=True, cmd=None):
     """The outcome (status, mode, gen, point, repeated) of action ("confirm"
     with mode, "skip" or "reopen") on tid expecting generation expect_gen;
     raises 409 target_changed, target_not_open or target_open. repeated
@@ -693,6 +722,16 @@ def decide(fold, action, tid, expect_gen, mode, points):
         if status == "open":
             return "skipped", None, gen, None, False
     elif status == "confirmed" and held == mode:
+        if mode == "manual":
+            if (point is not None) != record_position:
+                raise _refused("target_not_open", "The target is already confirmed with a "
+                               "different position policy.", status, held, gen)
+            if point is None:
+                set_id, part, seq = stakeout.parse_tid(tid)
+                saved = fold.entries[set_id][stakeout.target_key(part, seq)]
+                if cmd != saved[1]:
+                    raise _refused("target_not_open", "The target is already confirmed by "
+                                   "another command.", status, held, gen)
         return status, held, gen, point, True
     elif status == "open":
         return "confirmed", mode, gen, None, False
@@ -701,18 +740,40 @@ def decide(fold, action, tid, expect_gen, mode, points):
 
 def answer(tid, status, mode, gen, point, repeated):
     """The answer of a stakeout action; the offsets come from point (or null)."""
+    actual = quality = None
+    if point is not None:
+        # Import an already loaded tracking helper only when answering; no new
+        # boot dependency and the same sample interpretation as survey exports.
+        from tracking import _sample_counts
+        coordinate = point["coordinate"]
+        measurement = point["measurement"]
+        receiver = measurement.get("receiver_accuracy") or {}
+        actual = {"lon_e8": coordinate[0], "lat_e8": coordinate[1], "alt_mm": coordinate[2]}
+        quality = {"fix_quality": measurement.get("fix_quality"),
+                   "samples": _sample_counts(measurement)[0],
+                   "gst_h_sigma_max_m": receiver.get("horizontal_sigma_max_m",
+                                                     receiver.get("semi_major_sigma_m")),
+                   "spread_max_m": (measurement.get("accuracy_observation") or {}).get(
+                       "horizontal_max_deviation_m"),
+                   "correction_age_sec": measurement.get("correction_age_sec")}
     point = point or {}
     return {"persisted": True, "repeated": repeated, "tid": tid, "gen": gen,
             "status": status, "mode": mode, "point_id": point.get("id"),
             "dn_m": point.get("stakeout_dn_m"), "de_m": point.get("stakeout_de_m"),
             "dist_m": point.get("stakeout_dist_m"),
-            "tolerance_m": point.get("stakeout_tolerance_m")}
+            "tolerance_m": point.get("stakeout_tolerance_m"),
+            "actual": actual, "quality": quality}
 
 
 def _event(ev, fields):
     fields["t"] = stakeout.now_seconds()
     fields["ev"] = ev
     return fields
+
+
+def manual_event(tid, gen, cmd):
+    return _event("manual", {"schema": 1, "tid": tid, "gen": gen, "cmd": cmd,
+                             "point_id": None})
 
 
 def skip_event(tid, gen, cmd):

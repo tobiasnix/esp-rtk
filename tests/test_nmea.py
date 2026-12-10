@@ -62,7 +62,7 @@ class TestChecksum(unittest.TestCase):
         self.assertTrue(self.check("  %s \r\n" % GGA_WIKI))
 
     def test_proprietary_quilt_phrase(self):
-        # From the README chapter to the LC29H.
+        # LC29H command checksum; see the command channel in docs/technical.md.
         self.assertEqual(sentence("PQTMVERNO"), "$PQTMVERNO*58")
         self.assertTrue(self.check("$PQTMVERNO*58"))
 
@@ -401,7 +401,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestKeinNullIsland(unittest.TestCase):
+class TestNoNullIsland(unittest.TestCase):
     """Without a fix, no position must be indicated. An empty coordinate field once came out as 0.0 - i.e. exactly in the case of 'no fix' - and status.py, which checks on 'is not None', showed 0.0000000/0.0000000 as a real position. An empty or unreadable coordinate field must never appear as 0.0/0.0.
     """
 

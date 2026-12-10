@@ -26,6 +26,8 @@ try:
 except ImportError:  # MicroPython
     import uhashlib as hashlib
 import geo
+from fsutil import (_ENOENT, hex_lower as _hex, move_file, promote_file,
+                    AtomicUncertain)
 from cfg import log
 
 SCHEMA = 1
@@ -57,10 +59,11 @@ MAX_FEATURES = 5000
 MAX_SOURCE_BYTES = 4194304
 MAX_PROJECT_ID = 64
 MAX_SET_FILE_BYTES = 393216
-# Set file layout 2 (the API SCHEMA stays 1): the body (the head, one line per
+# Set file layout 3 (the API SCHEMA stays 1): the body (the head, one line per
 # part and per target) and a trailer of exactly TRAILER_BYTES that carries the
-# summary a listing reads (_store_set_file, _read_trailer).
-FILE_LAYOUT = 2
+# summary a listing reads (_store_set_file, _read_trailer). Layout 3 adds
+# explicit frame metadata and a summary checksum; layout 2 stays readable.
+FILE_LAYOUT = 3
 TRAILER_BYTES = 4096
 # Every target line is shorter (in both encodings, pinned by a test), so one
 # target can be found by scanning lines from targets_offset in such pieces.
@@ -71,6 +74,9 @@ SCAN_PIECE = 2048
 # (web_routing.STAKEOUT_IMPORT_LIMIT): the parse alone of a 256 KiB package
 # exceeds the device's block budget, so a larger one is refused unparsed.
 MAX_IMPORT_BYTES = 131072
+# Reserved internal source label, not a basename. Keeps old set readers
+# compatible without changing the trailer or the on-flash format.
+PROJECT_POINTS_SOURCE = "/project-points"
 PART_KINDS = ("point", "multipoint", "line")
 SKIP_REASONS = ("unsupported_geometry", "null_geometry", "empty_coordinates")
 # Long local work yields once it has run SLICE_MS since the operation's last
@@ -134,13 +140,12 @@ _TRAILER_HEAD = b',\n"summary": '
 _TRAILER_END = b"}\n"
 # The integer members of a summary and of its source, with their ranges.
 # coords counts stored vertices, 0 for a set of points and multipoints.
-_SUMMARY_INTS = (("layout", FILE_LAYOUT, FILE_LAYOUT), ("imported_at", 0, _UINT32),
+_SUMMARY_INTS = (("layout", 2, FILE_LAYOUT), ("imported_at", 0, _UINT32),
                  ("parts", 1, MAX_PARTS_PER_SET), ("targets", 1, MAX_TARGETS_PER_SET),
                  ("coords", 0, MAX_COORDS_PER_SET),
                  ("body_bytes", 1, MAX_SET_FILE_BYTES - TRAILER_BYTES))
 _SOURCE_INTS = (("bytes", 0, MAX_SOURCE_BYTES), ("features", 0, MAX_FEATURES),
                 ("skipped_total", 0, MAX_FEATURES))
-_ENOENT = 2  # errno of a missing file, on MicroPython and POSIX hosts
 _EEXIST = 17  # errno of an existing directory, likewise
 _DIRECTORY = 0x4000  # the entry type os.ilistdir gives a directory
 _BAD_REQUEST = "400 Bad Request"
@@ -210,11 +215,6 @@ def _lower_hex(text):
         if char not in _HEX:
             return False
     return True
-
-
-def _hex(data):
-    """data (bytes) as lowercase hex digits."""
-    return "".join("%02x" % byte for byte in data)
 
 
 def valid_set_id(value):
@@ -449,6 +449,8 @@ def _source_head(value):
     """The checked source summary without its skipped entries, and the raw list."""
     source = _object(value, "source")
     filename = _text(source.get("filename", _MISSING), 0, MAX_FILENAME, "source.filename")
+    if filename == PROJECT_POINTS_SOURCE:
+        raise _invalid("source.filename", "This source name is reserved for project points.")
     size = _int(source.get("bytes", _MISSING), 0, MAX_SOURCE_BYTES, "source.bytes")
     features = _int(source.get("features", _MISSING), 0, MAX_FEATURES, "source.features")
     raw = source.get("skipped", _MISSING)
@@ -583,6 +585,25 @@ def _finish(set_id, parts, targets, rows):
         target["seq"] = seq
 
 
+def _frame_fields(value):
+    """Normalize optional set frame metadata without inferring a frame."""
+    result = []
+    for key, limit in (("reference_frame", 40), ("reference_frame_epoch", 16)):
+        text = value.get(key)
+        if text is not None:
+            if not isinstance(text, str) or len(text) > limit or _controlled(text):
+                raise _invalid(key, "%s must be null or at most %d characters without "
+                               "control characters." % (key, limit))
+            text = text.strip() or None
+        result.append(text)
+    frame, epoch = result
+    if frame is not None and frame.lower() in ("unknown", "mixed"):
+        raise _invalid("reference_frame", "The frame names unknown and mixed are reserved.")
+    if frame is None and epoch is not None:
+        raise _invalid("reference_frame_epoch", "An epoch requires a reference frame.")
+    return frame, epoch
+
+
 async def validate_import(payload, meter=None):
     """Check an import package and build the set it describes (the plan).
 
@@ -602,6 +623,7 @@ async def validate_import(payload, meter=None):
     if not valid_project_id(project_id):
         raise _invalid("project_id", "project_id must be 1 to %d characters from "
                                      "A-Z, a-z, 0-9, - and _." % MAX_PROJECT_ID)
+    frame, epoch = _frame_fields(package)
     raw_source = package.get("source", _MISSING)
     source, raw = _source_head(raw_source)
     for index, entry in enumerate(raw):
@@ -648,7 +670,8 @@ async def validate_import(payload, meter=None):
     set_id = set_id_for(rows)
     _finish(set_id, parts, targets, rows)
     return {"project_id": project_id, "set_id": set_id, "source": source,
-            "parts": parts, "targets": targets}
+            "parts": parts, "targets": targets, "reference_frame": frame,
+            "reference_frame_epoch": epoch}
 
 
 # --- Set files ------------------------------------------------------------
@@ -676,17 +699,7 @@ def _move(source, target):
     """Rename source to target: True when it moved (also when the rename
     raised after moving), False when it did not, None when that cannot be
     told."""
-    try:
-        os.rename(source, target)
-        return True
-    except OSError:
-        pass
-    try:
-        if _present(source):
-            return False
-        return True if _present(target) else None
-    except OSError:
-        return None
+    return move_file(source, target, os)
 
 
 def _discard(path):
@@ -796,19 +809,22 @@ async def _write_pieces(target, chunks, digest, recheck, meter, limit):
 
 def _commit(tmp, path, timing, meter):
     """Rename tmp to path, the commit; a rename that raises counts when path
-    exists and tmp is gone (it moved), otherwise tmp is removed: 507."""
+    exists and tmp is gone. Definite failure removes tmp; unknown outcomes
+    retain it for inspection. Both errors report 507."""
     started = time.ticks_ms()
     try:
-        os.rename(tmp, path)
+        promote_file(tmp, path, os)
+    except AtomicUncertain as error:
+        # An unknown outcome is not permission to delete the surviving source.
+        raise _write_failed("The target set commit is uncertain (%s)." % error)
     except OSError as error:
-        if not _exists(path) or _exists(tmp):
-            _discard(tmp)
-            raise _write_failed("The target set could not be committed (%s)." % error)
+        _discard(tmp)
+        raise _write_failed("The target set could not be committed (%s)." % error)
     meter.note("dir", started)
     _lap(timing, "rename", started)
 
 
-# --- Set file layout 2 ------------------------------------------------------
+# --- Set file layout 3 ------------------------------------------------------
 
 def _counted(mark, text):
     """text as UTF-8 bytes, their count added to mark[0]."""
@@ -818,7 +834,7 @@ def _counted(mark, text):
 
 
 def _body_chunks(doc, mark):
-    """The body of the layout-2 set file of doc as UTF-8 pieces.
+    """The body of the set file of doc as UTF-8 pieces.
 
     The head (doc without parts and targets, its closing brace cut off),
     then one ujson.dumps line per part and per target, ",\n" between the
@@ -926,6 +942,7 @@ async def _store_set_file(path, doc, timing=None, recheck=None, meter=None):
                 summary["body_bytes"] = body
                 summary["body_sha256"] = _hex(expected)
                 summary["targets_offset"] = mark[1]
+                summary["summary_sha256"] = _summary_digest(summary)
                 writing = time.ticks_ms()
                 trailer = _trailer(summary)
                 meter.note("serialize", writing)
@@ -984,6 +1001,27 @@ async def _store_set_file(path, doc, timing=None, recheck=None, meter=None):
     return summary
 
 
+def _summary_digest(summary):
+    """Layout-3 SHA over every metadata field: sorted, typed, length-prefixed
+    UTF-8 scalars, source flattened in sorted order. Independent of JSON
+    whitespace/escaping and dictionary order on host and MicroPython."""
+    digest = hashlib.sha256()
+    for key in sorted(summary):
+        if key == "summary_sha256":
+            continue
+        values = summary[key]
+        fields = sorted(values) if key == "source" else (key,)
+        for field in fields:
+            value = values[field] if key == "source" else values
+            name = (key + "." + field if key == "source" else key).encode()
+            data = (b"n" if value is None else
+                    b"s" + value.encode() if isinstance(value, str) else
+                    b"i" + str(value).encode())
+            digest.update(str(len(name)).encode() + b":" + name)
+            digest.update(str(len(data)).encode() + b":" + data)
+    return _hex(digest.digest())
+
+
 def _summary_ok(summary, project_id, set_id, size):
     """True when summary fits the set file of set_id in project_id of size bytes.
 
@@ -1001,7 +1039,14 @@ def _summary_ok(summary, project_id, set_id, size):
     body = summary["body_bytes"]
     offset = summary["targets_offset"]
     digest = summary["body_sha256"]
-    return (len(summary) == 12 and len(source) == 4
+    fields = 12
+    if summary["layout"] == 3:
+        fields = 15
+        frame, epoch = _frame_fields(summary)
+        if (frame != summary["reference_frame"] or epoch != summary["reference_frame_epoch"]
+                or summary["summary_sha256"] != _summary_digest(summary)):
+            return False
+    return (len(summary) == fields and len(source) == 4
             and valid_set_id(set_id) and summary["set_id"] == set_id
             and valid_project_id(project_id) and summary["project_id"] == project_id
             and type(offset) is int and 0 < offset < body
@@ -1090,7 +1135,8 @@ def _summary(doc):
                        "features": source["features"],
                        "skipped_total": source["skipped_total"]},
             "parts": len(doc["parts"]), "targets": len(doc["targets"]),
-            "coords": coords}
+            "coords": coords, "reference_frame": doc.get("reference_frame"),
+            "reference_frame_epoch": doc.get("reference_frame_epoch")}
 
 
 def _entry(summary):
@@ -1100,7 +1146,9 @@ def _entry(summary):
     return {"summary": {"set_id": summary["set_id"], "state": "ok",
                         "imported_at": summary["imported_at"], "source": summary["source"],
                         "parts": summary["parts"], "targets": summary["targets"],
-                        "coords": summary["coords"]},
+                        "coords": summary["coords"],
+                        "reference_frame": summary.get("reference_frame"),
+                        "reference_frame_epoch": summary.get("reference_frame_epoch")},
             "fingerprint": summary["project_created_at"],
             "body": summary["body_bytes"], "digest": summary["body_sha256"],
             "offset": summary["targets_offset"]}
@@ -1678,6 +1726,120 @@ class TargetStore:
 
     # --- import ---------------------------------------------------------
 
+    async def _copied_point_ids(self, project_id, fingerprint, meter):
+        """Read source point IDs from intact, device-created sets only."""
+        copied = set()
+        for entry in await self._entries(project_id, meter):
+            summary = entry["summary"]
+            if not _visible(entry, fingerprint) or summary["state"] == "incomplete":
+                continue
+            set_id = summary["set_id"]
+            if summary["state"] != "ok":
+                raise StakeoutError("set_damaged", "Remove the damaged target set first.",
+                                    _CONFLICT, set_id=set_id)
+            if summary["source"]["filename"] != PROJECT_POINTS_SOURCE:
+                continue
+            path = self.set_path(project_id, set_id)
+            digest = hashlib.sha256()
+            rest = b""
+            at = seen = 0
+            try:
+                with open(path, "rb") as source:
+                    while at < entry["body"]:
+                        block = source.read(min(SCAN_PIECE, entry["body"] - at))
+                        if not block:
+                            raise ValueError
+                        digest.update(block)
+                        if at + len(block) > entry["offset"]:
+                            lines = (rest + block[max(0, entry["offset"] - at):]).split(b"\n")
+                            rest = lines.pop()
+                            if len(rest) > TARGET_LINE_MAX:
+                                raise ValueError
+                            for line in lines:
+                                row = ujson.loads(line.rstrip(b","))
+                                copied.add(_text(row["props"]["point_id"], 1,
+                                                 MAX_PROP_VALUE, "point_id"))
+                                seen += 1
+                        at += len(block)
+                        await _pause(meter)
+                if rest != b"]" or seen != summary["targets"] or (
+                        _hex(digest.digest()) != entry["digest"]):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, StakeoutError):
+                raise self._damage(project_id, path, set_id)
+        return copied
+
+    async def use_project_points(self, project_id, rows, check_project, capacity,
+                                 charge, remeasure, prepare):
+        """Copy the next batch of saved object points into a regular target set.
+
+        A set has one reference frame/epoch and at most MAX_TARGETS_PER_SET
+        targets. Later taps take the remaining points without touching existing
+        targets or progress. The original measurements are never written here.
+        """
+        async with self.mutation():
+            fingerprint = check_project(project_id)
+            await prepare(project_id)
+            meter = _BlockMeter()
+            copied = await self._copied_point_ids(project_id, fingerprint, meter)
+            pacer = _Pacer(meter)
+            targets = []
+            frame = None
+            remaining = 0
+            digest = hashlib.sha256()
+            digest.update(b"project_points\n")
+            for point, reference in rows:
+                if pacer.due("targets"):
+                    await pacer.pause()
+                point_id = point["id"]
+                if point_id in copied:
+                    continue
+                if frame is None:
+                    frame = reference
+                if reference != frame or len(targets) >= MAX_TARGETS_PER_SET:
+                    remaining += 1
+                    continue
+                lon, lat, alt = _coord(list(point["coordinate"]), "coordinate")
+                point_id = _text(point_id, 1, MAX_PROP_VALUE, "point_id")
+                name = "".join(ch for ch in point["name"] if not _controlled(ch)).strip()
+                targets.append({"name": name[:MAX_NAME] or point_id,
+                                "coord_index": len(targets), "lat_e8": lat, "lon_e8": lon,
+                                "alt_import": alt, "props": {"point_id": point_id}})
+                digest.update((point_id + "\n").encode())
+            _same_project(check_project, project_id, fingerprint)
+            if not targets:
+                return {"project_id": project_id, "targets": 0, "remaining": 0}
+            try:
+                frame, epoch = _frame_fields({"reference_frame": frame[0],
+                                              "reference_frame_epoch": frame[1]})
+            except StakeoutError:
+                raise StakeoutError("project_points_frame_invalid", "The stored frame or "
+                                    "epoch does not fit the target set format.")
+            count = len(targets)
+            set_id = "so-" + _hex(digest.digest()[:4])
+            part = {"kind": "multipoint", "name": "Measured points", "feature_index": 0,
+                    "geometry_index": 0, "coords_e8": [], "coords_total": count,
+                    "coords_thinned": False, "part_id": set_id + "/1"}
+            for index, target in enumerate(targets):
+                target.update(part_id=part["part_id"], seq=index + 1,
+                              tid="%s/%d" % (part["part_id"], index + 1))
+                if pacer.due("targets"):
+                    await pacer.pause()
+            source = {"filename": PROJECT_POINTS_SOURCE, "bytes": 0,
+                      "features": count, "skipped": [], "skipped_total": 0}
+            plan = {"project_id": project_id, "set_id": set_id, "source": source,
+                    "parts": [part], "targets": targets,
+                    "reference_frame": frame, "reference_frame_epoch": epoch}
+            mark = self.removed.get(project_id, {}).get(set_id)
+            imported_at = now_seconds()
+            if mark is not None:
+                imported_at = max(imported_at, mark + 1)
+            answer = await self.add_set(plan, imported_at, fingerprint, capacity,
+                                        {key: 0 for key in TIMING_KEYS}, meter,
+                                        check_project, charge, remeasure)
+            answer["remaining"] = remaining
+            return answer
+
     async def add_set(self, plan, imported_at, fingerprint, capacity, timing, meter=None,
                       check_project=None, charge=None, remeasure=None):
         """Store a validated plan as a new set and return the import answer.
@@ -1757,7 +1919,9 @@ class TargetStore:
         doc = {"kind": "stakeout_set", "schema": SCHEMA, "project_id": project_id,
                "project_created_at": fingerprint, "set_id": set_id,
                "imported_at": imported_at, "source": plan["source"],
-               "parts": plan["parts"], "targets": plan["targets"]}
+               "parts": plan["parts"], "targets": plan["targets"],
+               "reference_frame": plan.get("reference_frame"),
+               "reference_frame_epoch": plan.get("reference_frame_epoch")}
         started = time.ticks_ms()
         for directory in (self.root, self.project_path(project_id)):
             try:
@@ -2048,6 +2212,23 @@ class TargetStore:
         self._blocked.add(project_id)
         self.invalidate(project_id)
 
+    def check_project_delete(self, project_id):
+        """Raise what begin_project_delete would refuse, without a change.
+
+        For a deletion whose stakeout step only runs after a commit of its
+        own (delete_archive): a blocked project (409
+        stakeout_recovery_pending), an import or an open download of the
+        project (409 storage_busy) and a folder an earlier deletion set
+        aside (409 stakeout_cleanup_pending). Nothing is renamed; a project
+        ID that is no valid stakeout ID has no folder (no-op). The caller
+        must not yield between this check and the rename.
+        """
+        if not valid_project_id(project_id):
+            return
+        self.refuse_blocked(project_id)
+        self._refuse_busy(project_id)
+        self._refuse_pending(project_id)
+
     def begin_project_delete(self, project_id):
         """Set the sets of project_id aside before its deletion is journaled.
 
@@ -2138,6 +2319,18 @@ class TargetStore:
                 "tries again." % (directory, error))
             return False
 
+    def root_names(self):
+        """The names in the root: () without a root, None when it cannot be listed.
+
+        The tracker lists it again before a new project id while the start-up
+        reconcile could not (identifier evidence, #133 R-68)."""
+        try:
+            return os.listdir(self.root)
+        except Exception as error:
+            if isinstance(error, OSError) and _errno(error) == _ENOENT:
+                return ()
+            return None
+
     async def reconcile_deletions(self, tracker):
         """Settle the project deletions a restart interrupted (start-up hook).
 
@@ -2153,7 +2346,10 @@ class TargetStore:
         are WARNs and never raised. Until it has looked at every entry of
         the root (a missing root has none), every project counts as blocked:
         a root that cannot be listed leaves it so until the next start,
-        without keeping the survey from loading.
+        without keeping the survey from loading. Returns the names the root
+        listing gave (() for a missing root, None when it cannot be listed):
+        the tracker takes the project folders among them as identifier
+        evidence (#133 D7).
         """
         from state import app
 
@@ -2193,5 +2389,6 @@ class TargetStore:
             beat()
             await asyncio.sleep_ms(SERVICE_PAUSE_MS)
         self._unresolved = False
+        return names
 
 store = TargetStore()

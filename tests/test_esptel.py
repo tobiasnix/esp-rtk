@@ -3,7 +3,7 @@
 import unittest
 from unittest import mock
 
-from support import cfg, state
+from support import state
 import esptel
 
 

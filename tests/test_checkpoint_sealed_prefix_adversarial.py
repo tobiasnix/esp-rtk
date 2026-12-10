@@ -18,7 +18,7 @@ from unittest import mock
 from support import state  # MicroPython compatibility only
 import pointstore
 import tracking
-from test_tracking import FIX
+from fakes import FIX
 
 
 class TestSealedPrefixAdversarial(unittest.IsolatedAsyncioTestCase):
@@ -238,7 +238,7 @@ class TestCheckpointRetirementAdversarial(unittest.IsolatedAsyncioTestCase):
     async def test_checkpoint_rejection_keeps_every_covered_journal_byte_and_cache(self):
         before = self.journals()
         cache = copy.deepcopy(getattr(self.tracker.point_store, "_verified_prefix", None))
-        with mock.patch.object(tracking.Tracker, "_load_checkpoint", return_value=0):
+        with mock.patch.object(tracking.Tracker, "_load_checkpoint_async", return_value=0):
             with self.assertRaises(ValueError):
                 await self.tracker.compact_async()
         for path, content in before.items():

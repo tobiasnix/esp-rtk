@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import asyncio
+
+from support import FakeStreamWriter
 import contextlib
 import json
 import os
@@ -28,6 +30,7 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
             for index in range(1, 65):
                 tracker.add_vertex(parallel_benchmark._synthetic_fix(index), source='automatic')
             tracker.point_store.close()
+            tracker.point_store._clear_geometry()
             for cold in (False, True):
                 for path, query in (
                     ('/api/tracking/map', 'limit=50'),
@@ -69,18 +72,11 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
 
         clock, given the decodes so far, is ticks_ms during the request.
         """
-        class Writer:
-            def __init__(self):
-                self.buf = bytearray()
-
-            def write(self, value):
-                self.buf.extend(value)
-
-            async def drain(self):
-                pass
+        ResponseWriter = FakeStreamWriter
 
         tracker.point_store.close_cache()
-        writer, batches, reads, total = Writer(), [], [0], [0]
+        tracker.point_store._clear_geometry()  # Exercise flash-read fallback.
+        writer, batches, reads, total = ResponseWriter(), [], [0], [0]
         decode = tracker.point_store._decode
 
         def decode_point(value, include_measurement=True):
@@ -125,7 +121,9 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
             expected_geojson = tracking_reference.geojson(tracker)
 
             for path, query, expected, clock in (
-                ('/api/tracking/map', 'limit=50', expected_map, None),
+                # Maps yield by elapsed work time. A deterministic 5 ms per
+                # decode makes the 100 ms map budget observable on the fast host.
+                ('/api/tracking/map', 'limit=50', expected_map, lambda decodes: 5 * decodes),
                 ('/api/tracking/line', 'line_id=%s&offset=79&limit=50' % line['id'],
                  expected_detail, None),
                 # The export yields by elapsed time; the fast host needs a clock.
@@ -137,8 +135,10 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
                     # Coordinates travel as exact decimal text, never as stored integers.
                     self.assertRegex(raw.decode(), r'"coordinates":\[\[-?\d+\.\d{8},-?\d+\.\d{8},-?\d+\.\d{3}\]')
                 self.assertGreater(sum(batches), 16, path)
-                # Four vertices plus the preceding vertex of a detail page.
-                self.assertLessEqual(max(batches), 5, path)
+                # Map permits 100 ms plus one 5-ms next() step. Detail/export
+                # retain their 20-ms/four-vertex budget plus one preceding step.
+                max_decodes = 21 if path == '/api/tracking/map' else 5
+                self.assertLessEqual(max(batches), max_decodes, path)
                 self.assertGreater(len(batches), 2, path)
             self.assertEqual(expected_map['lines'][0]['vertex_count'], 129)
             self.assertEqual(len(expected_map['lines'][0]['coordinates']), 50)
@@ -167,17 +167,14 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
             tracker.point_store.close()
 
     async def test_missing_line_and_project_fail_before_success_headers(self):
-        class Writer:
-            def __init__(self): self.buf = bytearray()
-            def write(self, value): self.buf.extend(value)
-            async def drain(self): pass
+        ResponseWriter = FakeStreamWriter
 
         with tempfile.TemporaryDirectory() as tmp:
             tracker = Tracker(os.path.join(tmp, 'tracking'))
             with mock.patch.object(web, 'tracker', tracker), \
                     mock.patch.object(web, '_admin_allowed', return_value=True):
                 for path in ('/api/tracking/line', '/api/tracking/export'):
-                    writer = Writer()
+                    writer = ResponseWriter()
                     await web._handle_tracking_request(writer, path, 'GET', '', b'', False, {})
                     self.assertTrue(bytes(writer.buf).startswith(b'HTTP/1.0 404 Not Found'))
                     self.assertNotIn(b'200 OK', writer.buf)
@@ -201,10 +198,7 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
             tracker.point_store.close()
 
     async def test_read_error_after_headers_aborts_without_a_second_response(self):
-        class Writer:
-            def __init__(self): self.buf = bytearray()
-            def write(self, value): self.buf.extend(value)
-            async def drain(self): pass
+        ResponseWriter = FakeStreamWriter
 
         with tempfile.TemporaryDirectory() as tmp:
             tracker = Tracker(os.path.join(tmp, 'tracking'))
@@ -222,7 +216,8 @@ class TestTrackingReadsLoad(unittest.IsolatedAsyncioTestCase):
                     ('/api/tracking/map', 'limit=50'),
                 ):
                     tracker.point_store.close_cache()
-                    writer = Writer()
+                    tracker.point_store._clear_geometry()  # Exercise flash-read fallback.
+                    writer = ResponseWriter()
                     with self.assertRaisesRegex(ValueError, 'Invalid record'):
                         await web._handle_tracking_request(writer, path, 'GET', query, b'', False, {})
                     self.assertEqual(bytes(writer.buf).count(b'HTTP/1.0 '), 1)

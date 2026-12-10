@@ -14,13 +14,14 @@ const fs = require("fs"),
   root = process.cwd();
 const i18n = require(root + "/i18n.js");
 const appHtml = fs.readFileSync(process.env.RTK_APP_HTML || "/tmp/app-v2-local.html", "utf8");
-// The sign-in page the device serves without a session (ui.APP_V2_LOGIN), from the repository.
-const loginHtml = childProcess.execFileSync("python3", ["-c", "import sys\nsys.path.insert(0, 'tests')\nimport ui\nsys.stdout.write(ui.APP_V2_LOGIN)"],
+// The sign-in page the device serves without a session (ui.sign_in_page('Rover <7>')), from the repository.
+const loginHtml = childProcess.execFileSync("python3", ["-c", "import sys\nsys.path.insert(0, 'tests')\nimport ui\nsys.stdout.write(ui.sign_in_page('Rover <7>'))"],
   { cwd: root, encoding: "utf8" });
 const ORIGIN = "http://rtk-test.invalid";
-const TYPES = { ".js": "application/javascript", ".css": "text/css" };
+const TYPES = { ".js": "application/javascript", ".css": "text/css", ".woff2": "font/woff2" };
 // /qr.js: the connections page (#24-UI) draws the access QR codes beside the form.
-const ASSETS = ["/app.js", "/i18n.js", "/app.css", "/pages.js", "/base.css", "/pages.css", "/qr.js"];
+const ASSETS = ["/app.js", "/i18n.js", "/app.css", "/pages.js", "/base.css", "/pages.css", "/qr.js",
+  "/fonts/fira-sans-400.woff2", "/fonts/fira-sans-600.woff2", "/fonts/fira-code-600.woff2"];
 const text = (language, key) => i18n.dictionaries[language][key];
 const literal = (language, value) => language === "de" ? i18n.v2de[value] : value;
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -42,7 +43,7 @@ const SECRET_FLAGS = { wifi_pass: "wifi_pass_set", ntrip_pass: "ntrip_pass_set",
 function newDevice(options = {}) {
   const device = Object.assign({ config: clone(FIELD), bootId: "a1b2c3d4", staged: {}, stagingSerial: 0, restartFlag: false,
     puts: [], putDelayMs: 0, applyCalls: [], configGets: 0, failConfigGets: 0, withoutStaging: false, putAnswer: null,
-    ntripState: "streaming", ntripTimer: null, unmocked: [],
+    ntripState: "streaming", ntripTimer: null, ntripLoads: 10, ntripSerial: 0, ntripTrial: null, msmAge: 0, ntripHandoverFails: false, unmocked: [],
     auth: false, sessionValid: true, down: false, neverBack: false, holdWindow: false, loginLoads: 0, signIns: 0,
     authedDuringHold: 0, requests: [], refused: [], probes: [], liveCalls: 0, rebootCount: 0, bootAt: Date.now() - 120000,
     applyMode: "ok", applyAnswer: null, restartOnApply: true, downAfterMs: 1000, downMs: 3000, pendingMs: 2000,
@@ -52,6 +53,7 @@ function newDevice(options = {}) {
     restoreCalls: [], rebootCalls: [], restoreSections: ["connections", "measurement", "field_setup"], restoreKept: [],
     restoreAnswer: null, rebootAnswer: null, timers: [], headerSentMs: null, bodySentMs: null,
     hostname: "rtk-test.local", accessBefore: "ONLINE", signInBodies: [] }, options);
+  if(!device.config.ntrip_enabled||!device.config.ntrip_host||device.ntripState!=="streaming")device.msmAge=null;
   device.result = options.result || { schema_version: 2, status: "none", details: {}, uptime_sec: 0, boot_id: device.bootId, apply_id: null };
   device.later = (ms, fn) => { device.timers.push(setTimeout(fn, ms)); };
   device.revision = () => device.bootId + "-" + device.stagingSerial;
@@ -62,7 +64,9 @@ function newDevice(options = {}) {
     : key === "wifi_networks" ? !value.some(item => typeof item.password === "string")
       && JSON.stringify(device.maskedNetworks(value)) === JSON.stringify(device.config.wifi_networks) : false;
   device.stage = body => {
-    const before = JSON.stringify(device.staged), applied = [];
+    const before = JSON.stringify(device.staged), applied = [], loadBefore = device.ntripLoads,
+      previousSource = device.config.ntrip_mount, canTrial = !!(device.config.ntrip_enabled && device.config.ntrip_host);
+    let trial;
     for (const [key, value] of Object.entries(body)) {
       if (REBOOT_KEYS.includes(key)) {
         if (device.sameAsCurrent(key, value)) delete device.staged[key]; else device.staged[key] = value;
@@ -73,15 +77,25 @@ function newDevice(options = {}) {
     }
     if (JSON.stringify(device.staged) !== before) device.stagingSerial += 1;
     if (applied.some(key => key.startsWith("ntrip_"))) {
-      device.ntripState = "connecting";
+      // docs/internal/M3_NTRIP_PROOF_CONTRACT.md: acceptance revision is separate
+      // from completed reload and the complete CRC-valid epoch for that loaded tuple.
+      device.ntripState = "connecting";device.ntripSerial += 1;device.msmAge = null;
+      const applies=canTrial&&device.config.ntrip_enabled;
+      trial={applies,window_sec:applies?60:0,load_before:loadBefore,revision:device.bootId+":"+device.ntripSerial};
+      device.ntripTrial=applies?{state:"running",remaining_sec:60,previous_label:previousSource,reason:null}:null;
       clearTimeout(device.ntripTimer);
-      device.ntripTimer = setTimeout(() => { device.ntripState = "streaming"; }, 3000);
+      if(!device.ntripHandoverFails)device.ntripTimer = setTimeout(() => {
+        device.ntripLoads += 1; // This synthetic reload has now completed for effective config.
+        device.ntripState = device.config.ntrip_enabled?"streaming":"disabled";
+        device.msmAge = device.config.ntrip_enabled&&device.config.ntrip_host?0:null; // Complete valid current-source epoch, not transport alone.
+        if(device.ntripTrial)device.ntripTrial={...device.ntripTrial,state:"confirmed",remaining_sec:0};
+      }, 3000);
     }
     return { applied: applied.sort(), staged: Object.keys(device.staged).sort(), pending: Object.keys(device.staged).length > 0,
-      restart_required: device.restartRequired(), staging_revision: device.revision() };
+      restart_required: device.restartRequired(), staging_revision: device.revision(), ...(trial?{trial}:{}) };
   };
   device.configBody = () => {
-    const body = clone(device.config);
+    const body = {...clone(device.config),ntrip_revision:device.bootId+":"+device.ntripSerial};
     if (!device.withoutStaging) body.staging = { revision: device.revision(), keys: Object.keys(device.staged).sort(),
       restart_required: device.restartRequired() };
     return body;
@@ -97,6 +111,10 @@ function newDevice(options = {}) {
       if ("wifi_networks" in device.staged) device.config.wifi_networks = device.maskedNetworks(device.staged.wifi_networks);
     }
     device.staged = {}; device.bootAt = Date.now();
+    clearTimeout(device.ntripTimer);device.ntripLoads=0;device.ntripSerial=0;device.ntripTrial=null;device.msmAge=null;
+    const loadingBoot=device.bootId;
+    if(Number.isFinite(device.loadingMs))device.later(device.loadingMs,()=>{if(device.bootId!==loadingBoot)return;device.ntripLoads=1;
+      device.msmAge=device.config.ntrip_enabled&&device.config.ntrip_host&&device.ntripAfter==="streaming"?0:null;});
     if (applyId === undefined) return;
     device.result = { schema_version: 2, status: "pending", details: {}, uptime_sec: 3, boot_id: device.bootId, apply_id: applyId };
     device.later(device.pendingMs, () => {
@@ -123,6 +141,7 @@ function newDevice(options = {}) {
       active_project: null, active_line: device.activeLine,
       system: { boot_id: device.bootId, uptime_sec: booted ? 3 + Math.floor(since / 1000) : 120, version: "VTEST", display_name: "RTK-TEST" },
       network: { access_state: booted ? (typeof device.accessAfter === "function" ? device.accessAfter(since) : device.accessAfter) : device.accessBefore,
+        ntrip_config_loads:device.ntripLoads,ntrip_trial:device.ntripTrial,msm_age_sec:device.msmAge,
         ntrip_state: booted ? device.ntripAfter : device.ntripState, ntrip_config: booted ? (typeof device.ntripConfigAfter === "function" ? device.ntripConfigAfter(since) : device.ntripConfigAfter) : "ready" },
       tracking_startup: { state: booted && since < device.loadingMs ? "loading" : "ready" } };
     if (live.network.access_state === undefined) delete live.network.access_state;
@@ -146,7 +165,7 @@ async function deviceAnswer(device, { method, path, query, body, raw, cookie }) 
   const hasCookie = /(^|;\s*)rtk_session=t(;|$)/.test(cookie || ""), api = path.startsWith("/api/") || path === "/status";
   if (device.holdWindow && hasCookie && api && path !== "/api/session" && !(method === "POST" && ORDERS.includes(path))) device.authedDuringHold += 1;
   if (device.down) { device.refused.push(method + " " + path); return "refuse"; }
-  if (ASSETS.includes(path)) return { status: 200, headers: { "content-type": TYPES[path.slice(path.lastIndexOf("."))] }, body: fs.readFileSync(root + path, "utf8") };
+  if (ASSETS.includes(path)) return { status: 200, headers: { "content-type": TYPES[path.slice(path.lastIndexOf("."))] }, body: fs.readFileSync(root + path, path.endsWith(".woff2") ? undefined : "utf8") };
   const authed = !device.auth || hasCookie && device.sessionValid;
   device.requests.push({ method, path, at: Date.now(), authed });
   if (path === "/") {
@@ -226,9 +245,12 @@ async function deviceAnswer(device, { method, path, query, body, raw, cookie }) 
     return new Promise(resolve => { device.releaseHeldStatus = code => resolve(code === 401 ? json({ error: "unauthorized" }, 401) : json({ system: { display_name: "RTK-TEST", version: "VTEST", uptime_sec: 120 } })); });
   }
   if (path === "/status") return json({ system: { display_name: "RTK-TEST", version: "VTEST", uptime_sec: 120 },
-    board: device.live().board, stats: { wifi_ssid_aktiv: "Field" }, fix: { qual: 1, fix_status_text: "GPS_FIX", sats: 12 } });
+    board: device.live().board, stats: { wifi_ssid_active: "Field" }, fix: { qual: 1, fix_status_text: "GPS_FIX", sats: 12 } });
   if (path === "/gnss" && method === "GET") return { status: 200, headers: { "content-type": "text/plain" }, body: "$GNTXT,ok*00" };
   if (path === "/api/tracking") return json({ projects: [], active_project_lines: [] });
+  // The storage owner's observation (plan #116 E0), asked once when Maintenance mounts: a free device has no line 0.
+  if (path === "/api/tracking/line" && method === "GET" && query === "project_id=0&line_id=0&limit=1")
+    return json({ error: "line_not_found", message: "Line not found." }, 404);
   if (path === "/api/field-setup") return json({ values: { antenna_height_m: 2, reference_frame: "", reference_frame_epoch: "" },
     defaults: { antenna_height_m: 1.8, reference_frame: "", reference_frame_epoch: "" } });
   if (path === "/api/measurement-gate") return json({ deviations: [], values: {}, defaults: {} });
@@ -281,8 +303,25 @@ async function serverAdapter(device) {
 // A page on the configuration route; beforeunload dialogs are counted and dismissed (the page stays).
 // auth: the browser holds the session cookie; init: a script for every document (before the app); wait: for the form
 // (or the selector it names).
+// Reach an actual visible Device navigation link through explicit shell parents.
+// A dirty configuration returns its canonical parent link without navigating;
+// the caller still clicks and answers the normal discard guard. Once clean,
+// continue through Connections to the actual Device link.
+async function visibleDeviceLink(page) {
+  for (let depth=0;depth<=4;depth++) {
+    const link=page.locator('a[href="/#device"]:visible').first();
+    if(await link.count())return link;
+    assert(depth<4,"Device must be reachable through the registered shell parents");
+    const back=page.locator("#view-back:visible");
+    assert.strictEqual(await back.count(),1,"a subpage exposes its parent link");
+    const before=await page.evaluate(()=>({hash:location.hash,title:document.querySelector("#view-title").textContent}));
+    if(await page.locator('.configuration-layout[data-dirty="true"]').count())return back;
+    await back.click();
+    await page.waitForFunction(previous=>location.hash!==previous.hash&&document.querySelector("#view-title").textContent!==previous.title&&document.querySelector("#app-main").getAttribute("aria-busy")==="false",before,{timeout:5000});
+  }
+}
 async function openPage(browser, device, { language = "en", width = 390, origin = ORIGIN, route = true, auth = device.auth,
-  init = null, clock = false, wait = true, hash = "#device/configuration" } = {}) {
+  init = null, clock = false, wait = true, hash = "#device/connections/edit" } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 } });
   await context.addInitScript(value => localStorage.setItem("rtk-language", value), language);
   if (init) await context.addInitScript(init.fn, init.arg);
@@ -309,11 +348,20 @@ const button = (page, name) => page.getByRole("button", { name, exact: true });
 const statusText = async page => (await status(page).textContent()).trim();
 const waitStatus = (page, wanted, timeout = 2000) => page.waitForFunction(value =>
   document.querySelector("form.configuration-layout p.notice[role=status]").textContent.includes(value), wanted, { timeout });
-const check = (view) => button(view.page, text(view.language, "ui.guided_check_changes"));
+const check = (view) => button(view.page, text(view.language, "ntrip.save_connect"));
 
 // A1: dirty follows the difference to the saved values; the link guard and the marker follow it.
 async function a1Dirty(browser, language) {
   const device = newDevice(), view = await openPage(browser, device, { language }), page = view.page, label = "A1 " + language;
+  // A canonical focus change keeps the form and adds only the requested history entry.
+  await assertConfigRoute(page, label + ": connection editor");
+  for (const hash of [CONFIG_HASH + "/ntrip", CONFIG_HASH]) {
+    const entries = await page.evaluate(() => history.length);
+    await page.evaluate(value => { location.hash = value; }, hash);
+    await page.waitForFunction(value => location.hash === value && document.querySelector("form.configuration-layout"), hash);
+    assert.strictEqual(await page.locator("#view-title").textContent(), text(language, "shell.connections_edit"), label + ": " + hash + " title");
+    assert(await page.evaluate(() => history.length) <= entries + 1, label + ": " + hash + " adds at most one entry");
+  }
   assert.strictEqual(await dirty(page), "false", label + ": clean on open");
   assert.strictEqual(await page.locator(".unsaved-marker").isVisible(), false, label + ": marker hidden");
   await page.locator('input[name="ntrip_mount"]').fill("OTHER");
@@ -328,7 +376,7 @@ async function a1Dirty(browser, language) {
   await button(page, literal(language, "Use network")).click();
   await page.waitForFunction(() => document.querySelector('input[name="wifi_ssid"]').value === "Visible");
   assert.strictEqual(await dirty(page), "true", label + ": a scanned network marks dirty");
-  await page.locator('a[href="/#device"]:visible').first().click();
+  await (await visibleDeviceLink(page)).click();
   await page.waitForSelector("dialog[open]");
   assert.strictEqual((await page.locator("dialog[open] h2").textContent()).trim(), literal(language, "Discard unsaved changes?"));
   await button(page, text(language, "action.cancel")).click();
@@ -394,23 +442,31 @@ async function a3NoChange(browser) {
   await finish(view, device, "A3");
 }
 
-// A4: a caster change takes effect at once; the NTRIP step is watched; the page is clean afterwards.
+const waitNtripConfirmed = (page,language="en") => page.waitForFunction(expected=>{
+  const panel=document.querySelector(".ntrip-progress"),form=document.querySelector(".configuration-layout");
+  return panel&&panel.textContent.includes(expected)&&form.dataset.dirty==="false";
+},text(language,"ntrip.confirmed"),{timeout:9000});
+const fieldsLocked = page => page.locator(".configuration-layout .kit-field input,.configuration-layout .kit-field textarea,.configuration-layout .kit-field select")
+  .evaluateAll(nodes=>nodes.length>0&&nodes.every(node=>node.disabled));
+
+// A4: the accepted caster change restarts only NTRIP; bound correction proof makes the page clean.
 async function a4CasterOnly(browser, language) {
   const device = newDevice(), view = await openPage(browser, device, { language }), page = view.page, label = "A4 " + language;
   await page.locator('input[name="ntrip_mount"]').fill("OTHER");
   await check(view).click();
   const review = page.locator('.config-review[data-restart="false"]');
   await review.waitFor({ state: "visible" });
-  assert((await review.textContent()).includes(text(language, "ui.guided_review_now")), label + ": 'takes effect at once' text");
+  assert((await review.textContent()).includes(text(language, "ntrip.preview_now")), label + ": connection restart without Wi-Fi/device restart text");
   assert.strictEqual(await review.getByRole("button").count(), 2, label + ": Save and Back to editing");
   await button(page, text(language, "ui.guided_save")).click();
-  await waitStatus(page, literal(language, "Configuration saved and in effect; no restart needed."));
+  await waitStatus(page, text(language, "ntrip.checking_effective"));
+  await waitNtripConfirmed(page,language);
   assert.deepStrictEqual(device.puts.map(item => item.body), [{ ntrip_mount: "OTHER" }], label + ": only the changed value is sent");
   assert.strictEqual(device.puts[0].query, "staging_revision=a1b2c3d4-0", label + ": the seen revision is sent");
   assert.strictEqual(device.applyCalls.length, 0, label + ": no apply");
-  await page.locator('.config-step[data-step="ntrip"][data-state="ok"]').waitFor({ timeout: 9000 });
+  assert.deepStrictEqual(await page.locator(".ntrip-progress .kit-steps li").evaluateAll(nodes=>nodes.map(node=>node.dataset.state)),Array(4).fill("done"),label+": validation, apply, connection and correction proof complete");
   assert.strictEqual(await dirty(page), "false", label + ": clean after the save");
-  await page.locator('a[href="/#device"]:visible').first().click();
+  await (await visibleDeviceLink(page)).click();
   await page.waitForFunction(() => location.hash === "#device");
   assert.strictEqual(await page.locator("dialog[open]").count(), 0, label + ": no discard question");
   await finish(view, device, label);
@@ -452,42 +508,59 @@ async function a6MaskedNetworks(browser) {
   await finish(view, device, "A6");
 }
 
-// A7: help text comes from the dictionaries; the backup left the form for Maintenance (#24-UI E19), the form keeps a link.
+// A7: help text comes from the dictionaries; the backup left the form for Maintenance (#24-UI E19), Device overview keeps the Maintenance route (#69).
 async function a7Texts(browser, language) {
   const device = newDevice(), view = await openPage(browser, device, { language }), page = view.page, label = "A7 " + language;
-  assert.strictEqual((await page.locator('textarea[name="wifi_networks"] ~ small').textContent()).trim(), text(language, "ui.network_format_help"), label + ": network help");
+  assert.strictEqual((await page.locator('textarea[name="wifi_networks"] ~ small').textContent()).trim(), text(language, "ntrip.networks_help"), label + ": network help (one line; the format follows behind ?)");
   assert.strictEqual(await page.locator(".config-backup").count(), 0, label + ": no backup section in the form");
   assert.strictEqual(await page.locator('form.configuration-layout a[href="/api/config/backup"]').count(), 0, label + ": no download in the form");
   assert.strictEqual(await button(page, text(language, "ui.guided_backup_restore")).count(), 0, label + ": no restore in the form");
-  const link = page.locator('.connections-backup-link a[href="/#device/maintenance"]');
-  assert.strictEqual((await link.textContent()).trim(), text(language, "ui.connections_backup_link"), label + ": link to Maintenance");
+  await (await visibleDeviceLink(page)).click();
+  await page.locator('.device-overview[data-ready="true"]').waitFor();
+  // #118: maintenance is a section of the device page, reached through the jump bar.
+  const link = page.locator('.kit-jump [data-jump="maintenance"]');
+  assert.strictEqual((await link.textContent()).trim(), text(language, "ui.route_maintenance"), label + ": actual jump to Maintenance");
   await link.click();
   const backup = page.locator('[data-card="config-backup"]');
   await backup.waitFor();
+  await page.waitForFunction(() => location.hash === "#device/maintenance");
   assert.strictEqual(new URL(page.url()).hash, "#device/maintenance", label + ": on Maintenance");
-  assert.strictEqual((await backup.locator(".kicker").textContent()).trim(), text(language, "ui.guided_backup_kicker"), label + ": kicker");
+  assert.deepStrictEqual(await backup.locator("[data-backup-section]").evaluateAll(nodes=>nodes.map(node=>node.dataset.backupSection)),["connections","credentials","measurement","field_setup","stakeout"],label+": actual backup schema sections");
   assert.strictEqual((await backup.locator("h2").textContent()).trim(), text(language, "ui.maintenance_backup_title"), label + ": title");
-  assert.deepStrictEqual((await backup.locator("p.muted").allTextContents()).map(item => item.trim()),
-    [text(language, "ui.guided_backup_help"), text(language, "ui.maintenance_secrets"), text(language, "ui.maintenance_survey_hint")], label + ": scope, secrets, survey data");
-  assert(text("en", "ui.guided_backup_help").includes("measurement rules"), label + ": the English scope names the measurement rules");
+  const scope=["maint.connections","maint.credentials",null,null,"maint.stakeout"].map(key=>key&&text(language,key));
+  scope[2]=["ui.rules_title","ui.method_title"].map(key=>text(language,key)).join(" · ");
+  scope[3]=["ui.route_field_setup","ui.antenna_height_short","ui.frame_short","ui.reference_frame_epoch"].map(key=>text(language,key)).join(" · ");
+  assert.deepStrictEqual((await backup.locator("[data-backup-section]").allTextContents()).map(item=>item.trim()),scope,label+": connections, credentials, measurement, frame and stakeout scope");
+  assert.strictEqual((await backup.locator(".kit-callout > div").textContent()).trim(),text(language,"maint.private"),label+": private-file warning");
+  assert((await backup.textContent()).includes(text(language,"maint.excluded")),label+": projects, stakeout sets, BLE PIN and stream key are excluded");
+  assert(text("en", "ui.rules_title").includes("Measurement rules"), label + ": the English scope names the measurement rules");
   assert.strictEqual(await backup.locator('a[href="/#projects"]').count(), 1, label + ": link to the survey data backup");
-  assert.deepStrictEqual(await backup.locator(".btn").allTextContents(), [text(language, "ui.guided_backup_download"), text(language, "ui.guided_backup_restore")], label + ": buttons");
-  assert.strictEqual(await backup.locator('a.btn[href="/api/config/backup"]').count(), 1, label + ": download link");
+  assert.deepStrictEqual(await backup.locator(".inline-actions > .btn").allTextContents(), [text(language, "maint.backup"), text(language, "ui.guided_backup_restore")], label + ": buttons");
+  assert.strictEqual(await backup.getByRole("button",{name:text(language,"maint.backup"),exact:true}).count(),1,label+": file-producing backup action");
+  assert.strictEqual(await backup.locator('a[href="/api/config/backup"]').count(),0,label+": backup is confirmed as a file rather than direct navigation");
+  assert.strictEqual(await backup.locator(".kit-callout button:visible").count(),0,label+": informational warning exposes no action");
   const restart = page.locator('[data-card="restart"]');
   assert.strictEqual((await restart.locator("h2").textContent()).trim(), text(language, "ui.maintenance_restart_title"), label + ": restart title");
-  assert.strictEqual((await restart.locator("p").textContent()).trim(), text(language, "ui.maintenance_restart_scope"), label + ": restart consequences");
+  assert.deepStrictEqual((await restart.locator("p").allTextContents()).map(item=>item.trim()),[text(language,"maint.restart_scope"),text(language,"maint.restart_reason")],label+": restart consequences and reason");
   assert.deepStrictEqual(await restart.locator(".btn").allTextContents(), [text(language, "ui.device_restart")], label + ": restart button");
   await finish(view, device, label);
 }
 
-// A8: a saved password leaves an empty diff, also when the follow-up GET fails.
+// A8: a saved password clears only after confirmed proof/readback; a failed GET retains it until retry.
 async function a8SavedPassword(browser, failingGet) {
   const device = newDevice(), view = await openPage(browser, device), page = view.page, label = "A8" + (failingGet ? " (GET fails)" : "");
   await page.locator('input[name="ntrip_pass"]').fill("newsecret1");
   await check(view).click();
   device.failConfigGets = failingGet ? 1 : 0;
   await button(page, text("en", "ui.guided_save")).click();
-  await waitStatus(page, "Configuration saved and in effect; no restart needed.");
+  await waitStatus(page, text("en","ntrip.checking_effective"));
+  if(failingGet){
+    await page.locator(".ntrip-progress").getByRole("button",{name:text("en","ntrip.check_effective"),exact:true}).waitFor();
+    assert.strictEqual(await page.locator('input[name="ntrip_pass"]').inputValue(),"newsecret1",label+": uncertain readback retains candidate password");
+    assert.strictEqual(await dirty(page),"true",label+": uncertain readback retains dirty state");
+    await page.locator(".ntrip-progress").getByRole("button",{name:text("en","ntrip.check_effective"),exact:true}).click();
+  }
+  await waitNtripConfirmed(page);
   assert.strictEqual(await page.locator('input[name="ntrip_pass"]').inputValue(), "", label + ": the password field is empty");
   assert.strictEqual(await dirty(page), "false", label + ": clean");
   if (!failingGet) {
@@ -504,9 +577,10 @@ async function a9LockedWhileSaving(browser) {
   await page.locator('input[name="ntrip_mount"]').fill("OTHER");
   await check(view).click();
   await button(page, text("en", "ui.guided_save")).click();
-  assert.strictEqual(await page.locator("fieldset.config-fields").evaluate(node => node.disabled), true, "A9: fields locked");
+  assert.strictEqual(await fieldsLocked(page), true, "A9: fields locked");
   assert.strictEqual(await page.locator('input[name="ntrip_host"]').isEditable(), false, "A9: input not editable");
-  await waitStatus(page, "Configuration saved and in effect; no restart needed.", 6000);
+  await waitStatus(page, text("en","ntrip.checking_effective"), 6000);
+  await waitNtripConfirmed(page);
   assert.strictEqual(await page.locator('input[name="ntrip_host"]').isEditable(), true, "A9: editable again");
   assert.strictEqual(await dirty(page), "false", "A9: clean");
   await finish(view, device, "A9");
@@ -586,7 +660,8 @@ async function a13WithoutStaging(browser) {
   await page.locator('input[name="ntrip_mount"]').fill("OTHER");
   await check(view).click();
   await button(page, text("en", "ui.guided_save")).click();
-  await waitStatus(page, "Configuration saved and in effect; no restart needed.");
+  await waitStatus(page, text("en","ntrip.checking_effective"));
+  await waitNtripConfirmed(page);
   assert.strictEqual(device.puts[0].query, "", "A13: no revision in the request");
   await finish(view, device, "A13");
 }
@@ -595,7 +670,13 @@ async function a13WithoutStaging(browser) {
 const MARKER_KEY = "rtk-restart-watch", OWN_ID = "0123456789abcdef";
 const panel = page => page.locator("section.restart-watch");
 const panelText = async page => ((await panel(page).count()) ? await panel(page).textContent() : "") || "";
-const step = (page, name, state) => page.locator(`section.restart-watch li[data-step="${name}"][data-state="${state}"]`);
+const step = (page, name, state) => {
+  const labels = name === "wifi" || name === "storage" ? [text("en", "ui.guided_step_" + name), text("de", "ui.guided_step_" + name)] : [name.toUpperCase()];
+  const title = new RegExp("^(?:" + labels.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")$");
+  let row = page.locator("section.restart-watch .restart-progress li").filter({has: page.locator("b").filter({hasText:title})});
+  row = row.locator(state === "wait" ? ':scope:is([data-state="active"],[data-state="pending"])' : ':scope[data-state="' + ({ok:"done",off:"done",fail:"fail"})[state] + '"]');
+  return state === "off" ? row.filter({has:page.locator('.kit-mark[data-state="off"]')}) : row;
+};
 const marker = page => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), MARKER_KEY);
 const panelButton = (view, key) => panel(view.page).getByRole("button", { name: text(view.language, key), exact: true });
 const resultText = async page => (await page.locator("section.restart-watch .restart-result").textContent()).trim();
@@ -614,11 +695,9 @@ async function saveWifi(view, ssid = "NewNet", { click = true } = {}) {
   await page.locator('.config-review[data-restart="true"]').waitFor({ state: "visible" });
   if (click) await button(page, text(view.language, "ui.guided_save_restart")).click();
 }
-// Old links (#device/configuration) still open the form; the app replaces the alias by the canonical route in place.
-const CONFIG_HASH = "#device/connections/internet", CONFIG_HASHES = ["#device/configuration", CONFIG_HASH];
+const CONFIG_HASH = "#device/connections/edit";
 async function assertConfigRoute(page, message) {
-  assert(CONFIG_HASHES.includes(new URL(page.url()).hash), message + ": " + page.url());
-  await page.waitForFunction(hash => location.hash === hash, CONFIG_HASH, { timeout: 5000 });
+  assert.equal(new URL(page.url()).hash, CONFIG_HASH, message);
 }
 async function signIn(page) {
   await page.locator("#v2-device-code").waitFor({ timeout: 20000 });
@@ -631,9 +710,31 @@ const plant = fields => ({ fn: ([key, value]) => {
   if (sessionStorage.getItem("__planted")) return;
   sessionStorage.setItem("__planted", "1");
   sessionStorage.setItem(key, JSON.stringify(Object.assign({ started_ms: Date.now() }, value)));
-}, arg: [MARKER_KEY, Object.assign({ v: 1, kind: "apply", route: "device/configuration", phase: "requested", apply_id: OWN_ID,
+}, arg: [MARKER_KEY, Object.assign({ v: 1, kind: "apply", route: "device/connections/edit", phase: "requested", apply_id: OWN_ID,
   boot_id: "a1b2c3d4", host: "rtk-test.local", target_ssid: "NewNet", attempt: { keys: ["wifi_pass", "wifi_ssid"], wifi_ssid: "NewNet" } }, fields)] });
 const runClock = async (page, total, chunk = 1000) => { for (let done = 0; done < total; done += chunk) await page.clock.runFor(chunk); };
+// B14's local replies run on the host clock. Consume each native watch read
+// before advancing again, so acceleration cannot manufacture an API timeout.
+async function runClockAfterReads(page, total) {
+  const reads = new Set(), requested = request => {
+    if (request.method() !== "GET" || !["/api/session", "/api/ui/live"].includes(new URL(request.url()).pathname)) return;
+    reads.add(request.response().then(async response => ({ response, error: response && await response.finished() })));
+  };
+  page.on("request", requested);
+  try {
+    for (let done = 0; done < total; done += 1000) {
+      await runClock(page, 1000);
+      do {
+        const pending = [...reads];
+        for (const { response, error } of await Promise.all(pending)) {
+          assert(response && response.status() === 200 && error === null, "B14: the local watch read completed successfully");
+        }
+        for (const read of pending) reads.delete(read);
+        await page.evaluate(() => Promise.resolve());
+      } while (reads.size);
+    }
+  } finally { page.off("request", requested); }
+}
 const NEWNET = { status: "connected", details: { ssid: "NewNet" } };
 
 // B1: save and restart, hold through the restart, one reload to the sign-in page, then steps and the own result.
@@ -649,14 +750,22 @@ async function b1Success(browser, language) {
   assert.strictEqual(stored.apply_id, apply.apply_id, label + ": the marker keeps the apply id");
   assert.strictEqual(stored.boot_id, "a1b2c3d4", label + ": the marker keeps the boot id before the request");
   await step(page, "http", "wait").waitFor();
+  // #119 V3: before the session is back the list is HTTP and the sign-in that lies ahead, nothing after it.
+  const rows = () => page.evaluate(() => [...document.querySelectorAll("section.restart-watch .restart-progress li")].map(li => [li.dataset.state, li.textContent]));
+  let seen = await rows();
+  assert.strictEqual(seen.length, 2, label + ": two rows before the sign-in");
+  assert(seen[1][1].includes(text(language, "restart.signin_ahead")), label + ": the sign-in lies ahead");
   const since = page.locator("section.restart-watch .restart-since"), first = await since.textContent();
   await sleep(1300);
   assert.notStrictEqual(await since.textContent(), first, label + ": the elapsed time runs");
   await page.locator('section.restart-watch[data-phase="back"]').waitFor({ timeout: 15000 });
+  seen = await rows();
+  assert.deepEqual(seen.map(([state]) => state), ["done", "active"], label + ": the sign-in runs once the session is gone");
+  assert(seen[1][1].includes(text(language, "restart.signin_detail")), label + ": the session ended");
   assert.strictEqual(device.loginLoads, 0, label + ": no sign-in page while the device restarts");
   await page.locator("#v2-device-code").waitFor({ timeout: 10000 });
   assert.strictEqual(device.loginLoads, 1, label + ": one reload to the sign-in page");
-  assert(CONFIG_HASHES.includes(new URL(page.url()).hash), label + ": the sign-in page keeps the route: " + page.url());
+  assert.equal(new URL(page.url()).hash, CONFIG_HASH, label + ": the sign-in page keeps the route");
   await signIn(page);
   await assertConfigRoute(page, label + ": back on the configuration");
   await step(page, "http", "ok").waitFor({ timeout: 15000 });
@@ -671,13 +780,16 @@ async function b1Success(browser, language) {
       item.className = "feedback-item"; item.textContent = "dock"; dock.append(item); dock.hidden = false;
       scrollTo(0, document.documentElement.scrollHeight);
       const d = dock.getBoundingClientRect(), w = watch.getBoundingClientRect();
-      const seen = { position: style.position, z: Number(style.zIndex), dockBottom: d.bottom, panelTop: w.top,
+      const seen = { position: style.position, dockBottom: d.bottom, panelTop: w.top,
+        panelBottom: w.bottom, mainTop: document.getElementById("app-main").getBoundingClientRect().top,
+        dockBefore: Boolean(dock.compareDocumentPosition(watch) & Node.DOCUMENT_POSITION_FOLLOWING),
         fits: document.documentElement.scrollWidth <= innerWidth };
       item.remove(); dock.hidden = true; scrollTo(0, 0);
       return seen;
     });
-    assert.strictEqual(layout.position, "fixed", label + ": the panel stays in view");
-    assert(layout.z < 80, label + ": below the toast (z-index 80), got " + layout.z);
+    assert.strictEqual(layout.position, "static", label + ": the restart notice stays in document flow");
+    assert(layout.dockBefore, label + ": feedback precedes restart information in reading order");
+    assert(layout.panelBottom <= layout.mainTop + 0.5, label + ": restart information does not cover content " + JSON.stringify(layout));
     assert(layout.dockBottom <= layout.panelTop + 0.5, label + ": the feedback dock stays above the panel " + JSON.stringify(layout));
     assert(layout.fits, label + ": no horizontal scrolling");
   }
@@ -686,7 +798,7 @@ async function b1Success(browser, language) {
   await page.locator('.field-setup-layout [data-card="field-setup"]').waitFor({ state: "visible" });
   assert.strictEqual(await panel(page).count(), 0, label + ": the panel is closed");
   assert.strictEqual(await marker(page), null, label + ": the marker is gone");
-  await page.locator('a[href="/#device"]:visible').first().click();
+  await (await visibleDeviceLink(page)).click();
   await page.waitForFunction(() => location.hash === "#device");
   assert.strictEqual(await page.locator("dialog[open]").count(), 0, label + ": no discard question");
   await finish(view, device, label);
@@ -762,7 +874,7 @@ async function b3Timeout(browser) {
   await runClock(page, 91000, 2000);
   await page.locator('section.restart-watch[data-outcome="timeout"]').waitFor({ timeout: 10000 });
   assert.strictEqual(await resultText(page), "No answer after 90 s – connect the phone to ‘NewNet’ and reload the page.");
-  assert.strictEqual(await panel(page).locator('a[href="http://rtk-test.local/#device/connections/internet"]').count(), 1, "B3: portal link");
+  assert.strictEqual(await panel(page).locator('a[href="http://rtk-test.local/#device/connections/edit"]').count(), 1, "B3: portal link");
   assert.strictEqual(device.loginLoads, 0, "B3: no reload");
   const tried = device.refused.filter(item => item === "GET /api/ui/live").length;
   // After the watch the app tries the live stream (#27) first; against the unreachable device it falls back to polling on the
@@ -801,7 +913,7 @@ async function b4Refused(browser) {
   await panel(page).waitFor();
   assert.strictEqual(device.applyCalls.length, 2);
   assert.strictEqual(device.applyCalls[1].staging_revision, "a1b2c3d4-1", "B4: the read revision");
-  await page.locator('a[href="/#device"]:visible').first().click();
+  await (await visibleDeviceLink(page)).click();
   await page.waitForFunction(() => location.hash === "#device");
   assert.strictEqual(await page.locator("dialog[open]").count(), 0, "B4: no discard question");
   await page.locator("main .restart-hold").waitFor();
@@ -832,13 +944,17 @@ async function b6NoRestart(browser) {
   await panel(page).waitFor();
   // The watch reloads the page without asking once the session is gone: no new edit may start while it runs.
   await runClock(page, 4000);
-  assert.strictEqual(await page.locator("fieldset.config-fields").evaluate(node => node.disabled), true, "B6: fields locked during the watch");
+  assert.strictEqual(await fieldsLocked(page), true, "B6: fields locked during the watch");
   assert.strictEqual(await page.locator('input[name="ntrip_host"]').isEditable(), false, "B6: input not editable during the watch");
-  assert.strictEqual(await check(view).isDisabled(), true, "B6: no new check during the watch");
+  assert.strictEqual(await check(view).count(), 0, "B6: shell removes save actions during the watch");
+  const writesDuringWatch=device.puts.length;
+  await page.evaluate(()=>document.querySelector("form.configuration-layout").requestSubmit());
+  assert.strictEqual(await page.locator(".config-review:visible").count(),0,"B6: guarded form submission opens no review during the watch");
+  assert.strictEqual(device.puts.length,writesDuringWatch,"B6: guarded form submission sends no new write during the watch");
   await runClock(page, 18000);
   await page.locator('section.restart-watch[data-outcome="not_restarted"]').waitFor({ timeout: 10000 });
   assert.strictEqual(await resultText(page), text("en", "ui.guided_outcome_not_restarted"));
-  await page.waitForFunction(() => !document.querySelector("fieldset.config-fields").disabled, null, { timeout: 5000 });
+  await page.waitForFunction(() => [...document.querySelectorAll(".configuration-layout .kit-field input,.configuration-layout .kit-field textarea,.configuration-layout .kit-field select")].every(node=>!node.disabled), null, { timeout: 5000 });
   assert.strictEqual(await page.locator('input[name="ntrip_host"]').isEditable(), true, "B6: editable after the final outcome");
   assert.strictEqual(await panelButton(view, "ui.guided_action_retry").count(), 1, "B6: Apply again");
   const lives = device.liveCalls;
@@ -862,12 +978,15 @@ async function b7ReloadWhileVerifying(browser) {
   await page.reload();
   await page.locator('section.restart-watch[data-phase="final"][data-outcome="connected"]').waitFor({ timeout: 10000 });
   assert((await resultText(page)).startsWith("Applied: connected to ‘NewNet’."), "B7: the outcome after the reload");
-  assert.strictEqual(await page.locator("section.restart-watch .restart-steps li").count(), 0, "B7: no step list after the reload");
-  assert.strictEqual(await page.locator("section.restart-watch .restart-steps").isVisible(), false, "B7: the empty list is hidden");
+  assert.strictEqual(await page.locator("section.restart-watch .restart-progress li").count(), 0, "B7: no step list after the reload");
+  assert.strictEqual(await page.locator("section.restart-watch .restart-progress").isVisible(), false, "B7: the empty list is hidden");
   assert(!(await panelText(page)).includes(text("en", "ui.guided_step_unreachable")), "B7: no 'not reachable' beside the outcome");
   assert.strictEqual(view.counts.beforeunload, 0, "B7: no unload question");
   await finish(view, device, "B7");
 }
+
+// The text of the last-change line without its leading time ("<time> · ", #119).
+const lastChangeText = value => value.trim().replace(/^\d[^·]*· /, "");
 
 // B8: without a marker only a neutral result of this device start; without a boot id before the request nothing is sent.
 async function b8WithoutMarker(browser) {
@@ -877,14 +996,16 @@ async function b8WithoutMarker(browser) {
     const label = "B8 " + bootId, device = newDevice({ auth: true, result: record(bootId) }), view = await openPage(browser, device), page = view.page;
     await until(() => device.requests.some(item => item.path === "/api/config-result"), label + ": result read");
     await sleep(500);
-    const notice = page.locator('.notice[data-notice="last-change"]');
+    // #119: one kit line, a proven time in front ("<time> · "), the kit close button only.
+    const notice = page.locator('[data-notice="last-change"]');
     if (start === null) assert.strictEqual(await notice.count(), 0, label + ": no notice for another boot");
     else {
-      const content = (await notice.textContent()).trim();
+      const content = lastChangeText(await notice.locator(":scope > div").textContent());
+      assert.strictEqual(await notice.getByRole("button", { name: text("en", "ui.guided_action_edit"), exact: true }).count(), 0, label + ": no edit button");
       assert(content.startsWith(start), label + ": " + content);
       assert(content.includes(en["ui.guided_cause_access_point_not_found"]), label + ": the cause");
       assert(!content.includes("Not applied"), label + ": no verdict");
-      await notice.getByRole("button", { name: text("en", "ui.guided_action_close"), exact: true }).click();
+      await notice.getByRole("button", { name: text("en", "ui.why_close"), exact: true }).click();
       assert.strictEqual(await notice.count(), 0, label + ": closed");
     }
     await finish(view, device, label);
@@ -947,14 +1068,14 @@ async function b11Second(browser) {
   await saveWifi(view);
   await panel(page).waitFor();
   await until(() => device.down, "B11: the device goes down");
-  await page.locator('a[href="/#device"]:visible').first().click();
+  await (await visibleDeviceLink(page)).click();
   await page.waitForFunction(() => location.hash === "#device" && document.querySelector("main .restart-hold"));
   await page.locator('section.restart-watch[data-phase="back"]').waitFor({ timeout: 15000 });
   assert.strictEqual(device.authedDuringHold, 0, "B11: no request with the session");
   await signIn(page);
   assert.strictEqual(new URL(page.url()).hash, "#device");
   await page.locator('section.restart-watch[data-outcome="connected"]').waitFor({ timeout: 20000 });
-  await page.evaluate(() => { location.hash = "#device/configuration"; });
+  await page.evaluate(() => { location.hash = "#device/connections/edit"; });
   await page.locator("form.configuration-layout").waitFor();
   await saveWifi(view, "Second");
   await page.locator('section.restart-watch[data-phase="restarting"]').waitFor();
@@ -1006,7 +1127,9 @@ async function b14Requested(browser) {
         await page.locator('section.restart-watch[data-phase="final"]').waitFor({ timeout: 15000 });
         assert.strictEqual(await resultText(page), wanted[kind], label);
       } else {
-        await runClock(page, 22000);
+        // This step is painted after the first authenticated same-boot round.
+        await step(page, "http", "ok").waitFor();
+        await runClockAfterReads(page, 22000);
         await page.locator('section.restart-watch[data-outcome="not_restarted"]').waitFor({ timeout: 10000 });
         assert.strictEqual(await resultText(page), text("en", "ui.guided_outcome_not_restarted_uncertain"), label);
         assert.strictEqual(await panelButton(view, "ui.guided_action_retry").count(), kind === "apply" ? 1 : 0, label + ": Apply again");
@@ -1076,7 +1199,7 @@ async function b17Actions(browser) {
     if (action === "ui.guided_action_edit") await page.locator("form.configuration-layout").waitFor();
     if (action === "ui.guided_action_field_setup") {
       await page.locator('.field-setup-layout [data-card="field-setup"]').waitFor({ state: "visible" });
-      await page.evaluate(() => { location.hash = "#device/configuration"; });
+      await page.evaluate(() => { location.hash = "#device/connections/edit"; });
       await page.locator("form.configuration-layout").waitFor();
       await saveWifi(view, "Third");
       await page.locator('section.restart-watch[data-phase="restarting"]').waitFor();
@@ -1136,8 +1259,7 @@ async function b19Foreign(browser) {
 // B21: a caster-only save answers restart_required: the shared restart confirmation reads live again and warns.
 async function b21Unexpected(browser, variant) {
   const language = variant === "de" ? "de" : "en", label = "B21 " + variant;
-  const device = newDevice({ auth: true, putAnswer: () => ({ status: 200, body: { applied: ["ntrip_mount"], staged: [], pending: false,
-    restart_required: true, staging_revision: "a1b2c3d4-0" } }) });
+  const device = newDevice({ auth: true, ntripHandoverFails: true });
   const view = await openPage(browser, device, { language }), page = view.page;
   await page.locator('input[name="ntrip_mount"]').fill("OTHER");
   await check(view).click();
@@ -1152,7 +1274,9 @@ async function b21Unexpected(browser, variant) {
   const dialog = page.locator("dialog[open]");
   await dialog.waitFor();
   assert(device.liveCalls > lives, label + ": live read when the dialog opens");
-  assert.strictEqual(await dirty(page), "false", label + ": saved");
+  assert.strictEqual(await dirty(page), "true", label + ": unproved correction candidate remains dirty");
+  assert.strictEqual(await page.locator('input[name="ntrip_mount"]').inputValue(),"OTHER",label+": candidate remains available");
+  assert(!(await page.locator(".ntrip-progress").innerText()).includes(text(language,"ntrip.confirmed")),label+": no acceptance without a completed reload and proof");
   assert.strictEqual((await dialog.locator("h2").textContent()).trim(), literal(language, "Restart needed"));
   const description = (await dialog.locator("p").first().textContent()).trim();
   const go = literal(language, "The device must restart for these settings to take effect.");
@@ -1178,11 +1302,12 @@ async function b21Unexpected(browser, variant) {
 }
 
 // Part C: restore and "Restart device" through the same watch, with the warning during a measurement.
-const RESTORE_EN = "This replaces Wi-Fi and NTRIP settings, the measurement rules and method, and the field setup (antenna height, reference frame, epoch), then restarts the receiver. Backups from older firmware contain only Wi-Fi and NTRIP settings.";
-const RECORDING_EN = "Line ‘{name}’ is recording. The restart interrupts the recording; points already saved are kept.";
+const restoreScope = language => text(language,"maint.restore_scope");
+const recordingScope = language => text(language,"maint.line_warning");
 const RESTORE_FILE = JSON.stringify({ schema_version: 2, connections: { wifi_ssid: "Field" }, measurement: { samples: 5 } }, null, 2) + "\n";
 const dialogOf = page => page.locator("dialog[open]");
-const dialogText = async page => (await dialogOf(page).locator("p").first().textContent()).trim();
+// Only C uses this helper; maintenance confirms expose visible consequences, not the hidden Kit description slot.
+const dialogText = async (page,expectedItems=1) => {const consequences=dialogOf(page).locator(".kit-sheet-content > ul > li:visible");assert.strictEqual(await consequences.count(),expectedItems,"maintenance confirmation keeps each scope/warning statement visible");return (await consequences.allInnerTexts()).map(item=>item.trim()).join(" ");};
 const restoreNotice = page => page.locator('div.notice[data-notice="restore"]');
 // "Restore device configuration" -> file chooser -> the dialog opens.
 async function chooseBackup(view) {
@@ -1200,7 +1325,7 @@ const MAINTENANCE = { hash: "#device/maintenance", wait: '[data-card="config-bac
 async function c1RestoreSuccess(browser, language) {
   const label = "C1 " + language, device = newDevice({ auth: true }), view = await openPage(browser, device, Object.assign({ language }, MAINTENANCE)), page = view.page;
   await chooseBackup(view);
-  assert.strictEqual(await dialogText(page), literal(language, RESTORE_EN), label + ": the scope text of the backup");
+  assert.strictEqual(await dialogText(page), restoreScope(language), label + ": the scope text of the backup");
   await confirmDialog(view, restoreSubmit(language));
   await panel(page).waitFor();
   assert.strictEqual(device.restoreCalls.length, 1, label + ": one restore request");
@@ -1242,7 +1367,7 @@ async function c3c4RestoreRefused(browser) {
   const reason = "measurement: samples must be 1, 5, 10 or quality.";
   const cases = [
     ["C3 400", { status: 400, body: { error: "invalid_backup", message: "The backup is invalid: " + reason } },
-      fill("Backup not restored: {reason} Nothing was changed.", { reason }), ["Nothing was changed."]],
+      text("en", "maint.refused_invalid"), ["Nothing was changed."]],
     ["C4 409", { status: 409, body: { error: "config_verification_running", message: "The device is connecting to Wi-Fi. Try again in a minute." } },
       text("en", "ui.guided_restore_busy"), ["earlier change"]],
     ["C4 413", { status: 413, text: "Request body is too large." }, text("en", "ui.guided_restore_too_large"), ["too large"]],
@@ -1261,7 +1386,7 @@ async function c3c4RestoreRefused(browser) {
     assert.strictEqual(await page.locator("main .restart-hold").count(), 0, label + ": the hold is over");
     assert.strictEqual(device.rebootCount + Number(device.down), 0, label + ": no restart");
     assert.strictEqual(await page.locator('[data-card="config-backup"] [data-notice="restore"]').count(), 1, label + ": the notice stands in the backup card");
-    assert.strictEqual(await page.locator('[data-card="config-backup"] .btn').count(), 2, label + ": download and restore stay usable");
+    assert.strictEqual(await page.locator('[data-card="config-backup"] .inline-actions > .btn').count(), 2, label + ": download and restore stay usable");
     const lives = device.liveCalls;
     await until(() => device.liveCalls > lives, label + ": polling runs", 8000);
     await finish(view, device, label);
@@ -1270,12 +1395,12 @@ async function c3c4RestoreRefused(browser) {
 // Warning before a restart during a measurement or a recording; cancelling sends nothing.
 async function c6Warnings(browser, language) {
   const label = "C6 " + language, warn = text(language, "ui.guided_warn_measurement"), anyway = text(language, "ui.guided_restart_anyway");
-  const recording = fill(literal(language, RECORDING_EN), { name: "Line 7" });
+  const recording = recordingScope(language);
   {
     const device = newDevice({ auth: true, measuring: true }), view = await openPage(browser, device, Object.assign({ language, wait: false }, deviceHash)), page = view.page;
     await button(page, text(language, "ui.device_restart")).click();
     await dialogOf(page).waitFor();
-    assert.strictEqual(await dialogText(page), text(language, "ui.device_restart_confirm") + " " + warn, label + ": restart dialog text and warning");
+    assert.strictEqual(await dialogText(page,2), text(language, "maint.restart_scope") + " " + warn, label + ": restart dialog text and warning");
     assert.strictEqual(await dialogOf(page).getByRole("button", { name: anyway, exact: true }).count(), 1, label + ": Restart anyway");
     await dialogOf(page).getByRole("button", { name: text(language, "action.cancel"), exact: true }).click();
     await page.waitForFunction(() => !document.querySelector("dialog[open]"));
@@ -1286,8 +1411,8 @@ async function c6Warnings(browser, language) {
   {
     const device = newDevice({ auth: true, activeLine: { state: "recording", name: "Line 7" } }), view = await openPage(browser, device, Object.assign({ language }, MAINTENANCE)), page = view.page;
     await chooseBackup(view);
-    const restore = literal(language, RESTORE_EN);
-    assert.strictEqual(await dialogText(page), restore + " " + recording, label + ": restore dialog text and recording warning");
+    const restore = restoreScope(language);
+    assert.strictEqual(await dialogText(page,2), restore + " " + recording, label + ": restore dialog text and recording warning");
     assert.strictEqual(await dialogOf(page).getByRole("button", { name: anyway, exact: true }).count(), 1, label + ": Restart anyway");
     await dialogOf(page).getByRole("button", { name: text(language, "action.cancel"), exact: true }).click();
     await page.waitForFunction(() => !document.querySelector("dialog[open]"));
@@ -1311,7 +1436,7 @@ async function c5Reboot(browser) {
   const device = newDevice({ auth: true, loadingMs: Infinity, ntripAfter: "disabled", ntripConfigAfter: null }), view = await openPage(browser, device, Object.assign({ wait: false }, deviceHash)), page = view.page;
   await button(page, text("en", "ui.device_restart")).click();
   await dialogOf(page).waitFor();
-  assert.strictEqual(await dialogText(page), text("en", "ui.device_restart_confirm"), "C5: no warning without a measurement");
+  assert.strictEqual(await dialogText(page), text("en", "maint.restart_scope"), "C5: no warning without a measurement");
   await confirmDialog(view, text("en", "ui.device_restart"));
   await panel(page).waitFor();
   assert.strictEqual(device.rebootCalls.length, 1, "C5: one order");
@@ -1384,14 +1509,15 @@ async function c8RebootLost(browser, restarts) {
   await finish(view, device, label);
 }
 // Restart from Maintenance with a request still open: held answers become 401 after the restart, navigation during the restart.
-// Maintenance itself asks the device for nothing (no remount request), so the open request is the live poll.
+// Maintenance asks the device only for the storage owner's observation at mount (no remount request), so the open request
+// is the live poll.
 async function c9OwnRequests(browser, route) {
   const label = "C9 " + route, device = newDevice({ auth: true }), view = await openPage(browser, device, { hash: "#" + route, wait: false }), page = view.page;
   await button(page, text("en", "ui.device_restart")).click();
   await dialogOf(page).waitFor();
   device.holdLiveNext = true;
-  await page.evaluate(() => dispatchEvent(new Event("online")));
-  await until(() => device.heldLive !== null, label + ": a poll is held", 9000);
+  // The normal poll supplies the held request. An online event remounts this route and correctly cancels its owned confirmation.
+  await until(() => device.heldLive !== null, label + ": a scheduled poll is held", 9000);
   await confirmDialog(view, text("en", "ui.device_restart"));
   await panel(page).waitFor();
   assert.strictEqual(device.rebootCalls.length, 1, label + ": one order");
@@ -1441,13 +1567,18 @@ async function c11EditedForm(browser) {
     const label = "C11 " + mode, device = newDevice({ auth: true, applyMode: mode }), view = await openPage(browser, device), page = view.page;
     await page.locator('input[name="ntrip_mount"]').fill("OTHER");
     assert.strictEqual(await dirty(page), "true", label + ": edited");
-    await page.locator('.connections-backup-link a[href="/#device/maintenance"]').click();
+    await (await visibleDeviceLink(page)).click();
     await page.waitForSelector("dialog[open]");
     assert.strictEqual((await page.locator("dialog[open] h2").textContent()).trim(), literal("en", "Discard unsaved changes?"), label + ": the guard asks before leaving the form");
     await confirmDialog(view, literal("en", "Discard changes"));
+    // The nearest visible Device link: the bottom navigation on phones (S1 B5) or the parent chain through Connections.
+    await page.waitForFunction(() => ["#device/connections", "#device"].includes(location.hash));
+    // #118: the parent of the editor is the connections section of the device page.
+    await page.locator('.device-overview[data-ready="true"]').waitFor();
+    await page.locator('.kit-jump [data-jump="maintenance"]').click();
     await page.locator('[data-card="config-backup"]').waitFor();
     await chooseBackup(view);
-    assert.strictEqual(await dialogText(page), literal("en", RESTORE_EN), label + ": nothing left to discard");
+    assert.strictEqual(await dialogText(page), restoreScope("en"), label + ": nothing left to discard");
     await confirmDialog(view, restoreSubmit("en"));
     await panel(page).waitFor();
     await page.locator("#v2-device-code").waitFor({ timeout: 20000 });
@@ -1461,15 +1592,15 @@ async function c11EditedForm(browser) {
     await chooseBackup(view);
     await confirmDialog(view, restoreSubmit("en"));
     await restoreNotice(page).waitFor({ state: "visible" });
-    await page.locator('a[href="/#device"]:visible').first().click();
-    await page.locator("nav.device-links").waitFor();
+    await (await visibleDeviceLink(page)).click();
+    await page.locator(".device-overview").waitFor();
     assert.strictEqual(await page.locator("dialog[open]").count(), 0, "C11 400: no guard without a form");
     await finish(view, device, "C11 400");
   }
   for (const language of ["en", "de"]) {
     const label = "C11 cancel " + language, device = newDevice({ auth: true }), view = await openPage(browser, device, Object.assign({ language }, MAINTENANCE)), page = view.page;
     await chooseBackup(view);
-    assert.strictEqual(await dialogText(page), literal(language, RESTORE_EN), label + ": the dialog has no sentence about discarded edits");
+    assert.strictEqual(await dialogText(page), restoreScope(language), label + ": the dialog has no sentence about discarded edits");
     await dialogOf(page).getByRole("button", { name: text(language, "action.cancel"), exact: true }).click();
     await page.waitForFunction(() => !document.querySelector("dialog[open]"));
     assert.strictEqual(device.restoreCalls.length, 0, label + ": no request");
@@ -1519,10 +1650,11 @@ async function d1Captive(browser, language) {
   // The portal under its own name: a new origin has no marker, so the page only reports what this device start recorded.
   const later = await openPage(browser, device, { language, width: 360, origin: MDNS, auth: false, wait: false });
   await signInTo(later.page, later.page.locator("form.configuration-layout"));
-  const notice = later.page.locator('.notice[data-notice="last-change"]');
+  const notice = later.page.locator('[data-notice="last-change"]');
   await notice.waitFor({ state: "visible" });
   const reported = fill(literal(language, "connected to ‘{ssid}’"), { ssid: "Barn" });
-  assert.strictEqual((await notice.locator("p").first().textContent()).trim(), fill(literal(language, "Configuration result since the last device start: {reported}."), { reported }), label + ": neutral result");
+  assert.strictEqual(await notice.getAttribute("data-state"), "info", label + ": a connected result is information");
+  assert.strictEqual(lastChangeText(await notice.locator(":scope > div").textContent()), fill(literal(language, "Configuration result since the last device start: {reported}."), { reported }), label + ": neutral result");
   assert.strictEqual(await panel(later.page).count(), 0, label + ": no panel in the new context");
   assert.strictEqual(device.applyCalls.length, 1, label + ": nothing applied again");
   noSetupPage(device, label + " later");
@@ -1536,15 +1668,15 @@ async function d2QrEntry(browser) {
   await page.locator("#app-main").waitFor();
   assert.deepStrictEqual(device.signInBodies.map(item => item.device_code), ["CODE"], "D2: one sign-in with the code of the QR");
   assert.strictEqual(device.loginLoads, 1, "D2: the sign-in page loaded once");
-  await page.evaluate(() => { location.hash = "#device/configuration"; });
+  await page.evaluate(() => { location.hash = "#device/connections/edit"; });
   await page.locator("form.configuration-layout").waitFor();
   assert.strictEqual(await page.locator('input[name="wifi_ssid"]').count(), 1, "D2: the Field App form");
   noSetupPage(device, "D2");
   await finish(view, device, "D2");
 }
 
-// D3: no horizontal scrolling, 48 px targets, a panel that stays inside the view above the navigation and the feedback dock,
-// and a symbol plus a word for every step.
+// D3: no horizontal scrolling, 48 px targets, restart information in document flow
+// between feedback and content, reachable actions, and a symbol plus a word for every step.
 async function layoutProblems(page) {
   return page.evaluate(() => {
     const out = [], seen = { buttons: 0, steps: 0, panel: 0, dock: 0 }, visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden";
@@ -1560,23 +1692,24 @@ async function layoutProblems(page) {
     const watch = document.querySelector(".restart-watch");
     if (watch) {
       seen.panel = 1;
-      const box = watch.getBoundingClientRect(), nav = document.querySelector(".mobile-nav");
-      if (box.left < -0.5 || box.top < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5) out.push("panel outside the view " + JSON.stringify(box));
-      if (innerWidth < 900 && nav && getComputedStyle(nav).display !== "none" && box.bottom > nav.getBoundingClientRect().top + 0.5) out.push("panel covers the navigation");
+      const box = watch.getBoundingClientRect(), main = document.getElementById("app-main");
+      if (box.left < -0.5 || box.right > innerWidth + 0.5) out.push("panel outside the viewport width " + JSON.stringify(box));
+      if (getComputedStyle(watch).position !== "static") out.push("restart information left document flow");
+      if (!main || !(watch.compareDocumentPosition(main) & Node.DOCUMENT_POSITION_FOLLOWING) || box.bottom > main.getBoundingClientRect().top + 0.5) out.push("panel covers content");
       const dock = document.getElementById("feedback-dock");
       if (dock) {
         seen.dock = 1;
         const item = document.createElement("div");
         item.className = "feedback-item"; item.textContent = "dock"; dock.append(item); dock.hidden = false;
         scrollTo(0, document.documentElement.scrollHeight);
-        const d = dock.getBoundingClientRect();
-        if (d.left < box.right - 0.5 && d.right > box.left + 0.5 && d.top < box.bottom - 0.5 && d.bottom > box.top + 0.5) out.push("panel covers the feedback dock " + JSON.stringify([d, box]));
+        const d = dock.getBoundingClientRect(), w = watch.getBoundingClientRect();
+        if (!(dock.compareDocumentPosition(watch) & Node.DOCUMENT_POSITION_FOLLOWING) || d.bottom > w.top + 0.5) out.push("panel covers the feedback dock " + JSON.stringify([d, w]));
         item.remove(); dock.hidden = true; scrollTo(0, 0);
       }
       for (const item of watch.querySelectorAll("li[data-state]")) {
         seen.steps += 1;
-        const mark = item.querySelector(".restart-mark"), word = item.querySelector("b");
-        if (!mark || !visible(mark) || mark.textContent.trim().length < 1) out.push("step without a symbol: " + item.dataset.step);
+        const mark = item.querySelector(".kit-mark svg[role=img]"), word = item.querySelector("b");
+        if (!mark || !visible(mark) || !mark.querySelector("path") || !mark.getAttribute("aria-label")) out.push("step without a symbol: " + item.dataset.step);
         if (!word || !visible(word) || word.textContent.trim().length <= 1) out.push("step without a word: " + item.dataset.step);
       }
     }
@@ -1588,7 +1721,22 @@ async function expectLayout(view, label, { targets = true } = {}) {
   const { out, seen } = await layoutProblems(view.page), panelShown = (await panel(view.page).count()) > 0;
   assert.deepStrictEqual(out, [], label + ": layout");
   if (targets) assert(seen.buttons > 0, label + ": targets were measured");
-  if (panelShown) assert(seen.panel === 1 && seen.dock === 1 && seen.steps >= 3, label + ": panel, dock and steps were measured " + JSON.stringify(seen));
+  if (panelShown) {
+    // #119 V3: until the session is back the list is HTTP and the sign-in, afterwards the device steps.
+    const before = ["requested", "restarting", "resuming", "back"].includes(await panel(view.page).getAttribute("data-phase"));
+    assert(seen.panel === 1 && seen.dock === 1 && seen.steps >= (before ? 2 : 3), label + ": panel, dock and steps were measured " + JSON.stringify(seen));
+    const actions = panel(view.page).locator("button, .btn");
+    for (let index = 0; index < await actions.count(); index += 1) {
+      const action = actions.nth(index);
+      if (!await action.isVisible()) continue;
+      await action.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+      const reachable = await action.evaluate(node => {
+        const box = node.getBoundingClientRect(), hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return box.top >= 0 && box.bottom <= innerHeight && Boolean(hit && node.contains(hit));
+      });
+      assert(reachable, label + ": restart action remains reachable by scrolling: " + await action.textContent());
+    }
+  }
 }
 const notesOf = async page => (await page.locator("section.restart-watch .restart-notes li").allTextContents()).map(item => item.trim());
 

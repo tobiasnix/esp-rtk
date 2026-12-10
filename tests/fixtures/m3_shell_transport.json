@@ -1,0 +1,11 @@
+{
+  "baseline": "ea7612e9a58ec1ba618ebccecc8e343aa115d587",
+  "sha256": {
+    "src/15-store-api.js": "639b5994111d16d29e3245adb5e151da2ee4a711226ae79240616a654f5b7c4c",
+    "src/91-live-stream.js": "f4a288107f91c42e219b94b511c0ae57f229b60593e91e9da41b6aea9e45300d",
+    "src/90-live-router.js|function acceptLive(": "6e3f2d4e4ac75f3d49fade3a6ed0c69e1564959aba2410654fbd7afbc1467d04",
+    "src/90-live-router.js|function livePollStillCurrent(": "7c8ac8cc9bddb7f9a36dc301f6df8b7c2ba4a8167bad1430f96f4c46520b6510",
+    "src/90-live-router.js|async function pollLive(": "a26fe3bc3c9422e742f1b00c32751d3cef1cf118fd3642c96fb80ef6b49ed402",
+    "src/90-live-router.js|function startPolling(": "766a9956609cc3995622366b7eb28137bb32e9e557373a78f9b0a322365da9b5"
+  }
+}

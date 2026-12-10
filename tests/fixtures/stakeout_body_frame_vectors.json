@@ -1,0 +1,149 @@
+{
+  "authority": "Exact quarter-turn Cartesian rotations; 3-4-5 target offsets, independently tabulated bearings.",
+  "vectors": [
+    {
+      "course_deg": 0,
+      "dn_m": 3,
+      "de_m": 4,
+      "bearing_deg": 53.13010235415598,
+      "forward_m": 3,
+      "right_m": 4,
+      "angle_deg": 53.13010235415598
+    },
+    {
+      "course_deg": 0,
+      "dn_m": 3,
+      "de_m": -4,
+      "bearing_deg": 306.86989764584405,
+      "forward_m": 3,
+      "right_m": -4,
+      "angle_deg": 306.86989764584405
+    },
+    {
+      "course_deg": 0,
+      "dn_m": -3,
+      "de_m": -4,
+      "bearing_deg": 233.13010235415598,
+      "forward_m": -3,
+      "right_m": -4,
+      "angle_deg": 233.13010235415598
+    },
+    {
+      "course_deg": 0,
+      "dn_m": -3,
+      "de_m": 4,
+      "bearing_deg": 126.86989764584402,
+      "forward_m": -3,
+      "right_m": 4,
+      "angle_deg": 126.86989764584402
+    },
+    {
+      "course_deg": 90,
+      "dn_m": 3,
+      "de_m": 4,
+      "bearing_deg": 53.13010235415598,
+      "forward_m": 4,
+      "right_m": -3,
+      "angle_deg": 323.13010235415595
+    },
+    {
+      "course_deg": 90,
+      "dn_m": 3,
+      "de_m": -4,
+      "bearing_deg": 306.86989764584405,
+      "forward_m": -4,
+      "right_m": -3,
+      "angle_deg": 216.86989764584405
+    },
+    {
+      "course_deg": 90,
+      "dn_m": -3,
+      "de_m": -4,
+      "bearing_deg": 233.13010235415598,
+      "forward_m": -4,
+      "right_m": 3,
+      "angle_deg": 143.13010235415598
+    },
+    {
+      "course_deg": 90,
+      "dn_m": -3,
+      "de_m": 4,
+      "bearing_deg": 126.86989764584402,
+      "forward_m": 4,
+      "right_m": 3,
+      "angle_deg": 36.86989764584402
+    },
+    {
+      "course_deg": 180,
+      "dn_m": 3,
+      "de_m": 4,
+      "bearing_deg": 53.13010235415598,
+      "forward_m": -3,
+      "right_m": -4,
+      "angle_deg": 233.13010235415598
+    },
+    {
+      "course_deg": 180,
+      "dn_m": 3,
+      "de_m": -4,
+      "bearing_deg": 306.86989764584405,
+      "forward_m": -3,
+      "right_m": 4,
+      "angle_deg": 126.86989764584405
+    },
+    {
+      "course_deg": 180,
+      "dn_m": -3,
+      "de_m": -4,
+      "bearing_deg": 233.13010235415598,
+      "forward_m": 3,
+      "right_m": 4,
+      "angle_deg": 53.13010235415598
+    },
+    {
+      "course_deg": 180,
+      "dn_m": -3,
+      "de_m": 4,
+      "bearing_deg": 126.86989764584402,
+      "forward_m": 3,
+      "right_m": -4,
+      "angle_deg": 306.86989764584405
+    },
+    {
+      "course_deg": 270,
+      "dn_m": 3,
+      "de_m": 4,
+      "bearing_deg": 53.13010235415598,
+      "forward_m": -4,
+      "right_m": 3,
+      "angle_deg": 143.13010235415598
+    },
+    {
+      "course_deg": 270,
+      "dn_m": 3,
+      "de_m": -4,
+      "bearing_deg": 306.86989764584405,
+      "forward_m": 4,
+      "right_m": 3,
+      "angle_deg": 36.86989764584405
+    },
+    {
+      "course_deg": 270,
+      "dn_m": -3,
+      "de_m": -4,
+      "bearing_deg": 233.13010235415598,
+      "forward_m": 4,
+      "right_m": -3,
+      "angle_deg": 323.13010235415595
+    },
+    {
+      "course_deg": 270,
+      "dn_m": -3,
+      "de_m": 4,
+      "bearing_deg": 126.86989764584402,
+      "forward_m": -4,
+      "right_m": -3,
+      "angle_deg": 216.86989764584402
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+[
+  {
+    "id": "sheet-popstate",
+    "file": "src/20-navigation.js",
+    "line": 49,
+    "anchor": "addEventListener(\"popstate\",onSheetPopstate)",
+    "replacement": "addEventListener(\"popstate\",__native.review(\"sheet-popstate\",window,\"popstate\",onSheetPopstate))"
+  },
+  {
+    "id": "connection-language",
+    "file": "src/30-connection.js",
+    "line": 33,
+    "anchor": "document.addEventListener(\"rtk-language-change\",()=>bannerText($(\"shell-connection\")))",
+    "replacement": "document.addEventListener(\"rtk-language-change\",__native.review(\"connection-language\",document,\"rtk-language-change\",()=>bannerText($(\"shell-connection\"))))"
+  },
+  {
+    "id": "config-pagehide",
+    "file": "src/80-configuration.js",
+    "line": 18,
+    "anchor": "addEventListener(\"pagehide\",stop,{once:true,signal:owner.signal})",
+    "replacement": "addEventListener(\"pagehide\",__native.review(\"config-pagehide\",window,\"pagehide\",stop),{once:true,signal:owner.signal})"
+  },
+  {
+    "id": "config-input",
+    "file": "src/80-configuration.js",
+    "line": 304,
+    "anchor": "form.addEventListener(\"input\",event=>{if(locked||progress.blocked())return;form.configEditSerial++;clearFieldError(form,event.target&&event.target.name);closeReview();syncConfigForm(form);})",
+    "replacement": "form.addEventListener(\"input\",__native.review(\"config-input\",form,\"input\",event=>{if(locked||progress.blocked())return;form.configEditSerial++;clearFieldError(form,event.target&&event.target.name);closeReview();syncConfigForm(form);}))"
+  },
+  {
+    "id": "config-invalid",
+    "file": "src/80-configuration.js",
+    "line": 406,
+    "anchor": "form.addEventListener(\"invalid\",event=>{if(fallback.contains(event.target))fallback.update({open:true});},{capture:true,signal:form.uiSignal})",
+    "replacement": "form.addEventListener(\"invalid\",__native.review(\"config-invalid\",form,\"invalid\",event=>{if(fallback.contains(event.target))fallback.update({open:true});}),{capture:true,signal:form.uiSignal})"
+  },
+  {
+    "id": "config-submit",
+    "file": "src/80-configuration.js",
+    "line": 369,
+    "anchor": "form.addEventListener(\"submit\",event=>{event.preventDefault();if(!locked&&!restartHoldActive()&&form.configAlive())openReview();},{signal:form.uiSignal})",
+    "replacement": "form.addEventListener(\"submit\",__native.review(\"config-submit\",form,\"submit\",event=>{event.preventDefault();if(!locked&&!restartHoldActive()&&form.configAlive())openReview();}),{signal:form.uiSignal})"
+  },
+  {
+    "id": "config-button-click",
+    "file": "src/35-components.js",
+    "line": 92,
+    "anchor": "button.addEventListener(\"click\",event=>runButtonAction(button,handler,event))",
+    "replacement": "button.addEventListener(\"click\",__native.review(\"config-button-click\",button,\"click\",event=>runButtonAction(button,handler,event)))"
+  },
+  {
+    "id": "fallback-toggle",
+    "file": "src/36-ui-kit.js",
+    "line": 34,
+    "anchor": "node.addEventListener(\"toggle\",()=>{if(!node.kitAlive()||node.open===told)return;told=node.open;node.update({open:told});const live=node.kitModel();if(live.onToggle)live.onToggle(told);})",
+    "replacement": "node.addEventListener(\"toggle\",__native.review(\"fallback-toggle\",node,\"toggle\",()=>{if(!node.kitAlive()||node.open===told)return;told=node.open;node.update({open:told});const live=node.kitModel();if(live.onToggle)live.onToggle(told);}))"
+  },
+  {
+    "id": "field-dynamic",
+    "file": "src/36-ui-kit.js",
+    "line": 24,
+    "anchor": "input.addEventListener(event,e=>activate(node,e,event===\"input\"?\"onInput\":\"onChange\"))",
+    "replacement": "input.addEventListener(event,__native.review(\"field-\"+event,input,event,e=>activate(node,e,event===\"input\"?\"onInput\":\"onChange\")))"
+  },
+  {
+    "id": "boot-popstate",
+    "file": "src/99-boot.js",
+    "line": 3,
+    "anchor": "addEventListener(\"popstate\",fieldSetupTrackEntry,{capture:true})",
+    "replacement": "addEventListener(\"popstate\",__native.review(\"boot-popstate\",window,\"popstate\",fieldSetupTrackEntry),{capture:true})"
+  },
+  {
+    "id": "boot-track-hash",
+    "file": "src/99-boot.js",
+    "line": 3,
+    "anchor": "addEventListener(\"hashchange\",fieldSetupTrackEntry,{capture:true})",
+    "replacement": "addEventListener(\"hashchange\",__native.review(\"boot-track-hash\",window,\"hashchange\",fieldSetupTrackEntry),{capture:true})"
+  },
+  {
+    "id": "boot-render-hash",
+    "file": "src/99-boot.js",
+    "line": 4,
+    "anchor": "addEventListener(\"hashchange\",()=>renderRoute())",
+    "replacement": "addEventListener(\"hashchange\",__native.review(\"boot-render-hash\",window,\"hashchange\",()=>renderRoute()))"
+  },
+  {
+    "id": "boot-offline",
+    "file": "src/99-boot.js",
+    "line": 4,
+    "anchor": "addEventListener(\"offline\",()=>{++requestSerial;clearInterval(pollTimer);liveSource.stop();if(activeController)activeController.abort();setConnection(\"Offline \u2014 waiting\",\"error\");})",
+    "replacement": "addEventListener(\"offline\",__native.review(\"boot-offline\",window,\"offline\",()=>{++requestSerial;clearInterval(pollTimer);liveSource.stop();if(activeController)activeController.abort();setConnection(\"Offline \u2014 waiting\",\"error\");}))"
+  },
+  {
+    "id": "boot-online",
+    "file": "src/99-boot.js",
+    "line": 4,
+    "anchor": "addEventListener(\"online\",()=>{sessionSurvey.resetConnection();resetProjectTargetConnection();setConnection(\"Connection restored\",\"warn\");renderRoute();})",
+    "replacement": "addEventListener(\"online\",__native.review(\"boot-online\",window,\"online\",()=>{sessionSurvey.resetConnection();resetProjectTargetConnection();setConnection(\"Connection restored\",\"warn\");renderRoute();}))"
+  },
+  {
+    "id": "boot-visibility",
+    "file": "src/99-boot.js",
+    "line": 5,
+    "anchor": "document.addEventListener(\"visibilitychange\",()=>{\nsyncWakeLock();\nconst operation=storageOperation();\nconst keepRoute=exportSheetOpen()||operation.kind===\"restore\"&&operation.phase===\"asking\";\nif(document.hidden){\nclearInterval(pollTimer);\nliveSource.stop();\nif(activeController&&!keepRoute)activeController.abort();\n}else{\nstartPolling();\nif(!keepRoute)renderRoute();\n}\n})",
+    "replacement": "document.addEventListener(\"visibilitychange\",__native.review(\"boot-visibility\",document,\"visibilitychange\",()=>{\nsyncWakeLock();\nconst operation=storageOperation();\nconst keepRoute=exportSheetOpen()||operation.kind===\"restore\"&&operation.phase===\"asking\";\nif(document.hidden){\nclearInterval(pollTimer);\nliveSource.stop();\nif(activeController&&!keepRoute)activeController.abort();\n}else{\nstartPolling();\nif(!keepRoute)renderRoute();\n}\n}))"
+  },
+  {
+    "id": "boot-language",
+    "file": "src/99-boot.js",
+    "line": 4,
+    "anchor": "document.addEventListener(\"rtk-language-change\",()=>{replace($(\"desktop-nav\"),navigation());replace($(\"mobile-nav\"),navigation());headerSignOut();displayLanguageRender();})",
+    "replacement": "document.addEventListener(\"rtk-language-change\",__native.review(\"boot-language\",document,\"rtk-language-change\",()=>{replace($(\"desktop-nav\"),navigation());replace($(\"mobile-nav\"),navigation());headerSignOut();displayLanguageRender();}))"
+  },
+  {
+    "id": "main-click",
+    "file": "src/99-boot.js",
+    "line": 6,
+    "anchor": "main.addEventListener(\"click\",event=>{if(event.target.closest&&event.target.closest(\".map-point,.point-row\"))setTimeout(()=>main.querySelector(\".point-card\")?.scrollIntoView({behavior:\"smooth\",block:\"nearest\"}),0);})",
+    "replacement": "main.addEventListener(\"click\",__native.review(\"main-click\",main,\"click\",event=>{if(event.target.closest&&event.target.closest(\".map-point,.point-row\"))setTimeout(()=>main.querySelector(\".point-card\")?.scrollIntoView({behavior:\"smooth\",block:\"nearest\"}),0);}))"
+  },
+  {
+    "id": "document-link",
+    "file": "src/99-boot.js",
+    "line": 7,
+    "anchor": "document.addEventListener(\"click\",event=>{const link=event.target.closest&&event.target.closest('a[href^=\"/#\"]');if(link&&typeof fieldSetupLink===\"function\"&&fieldSetupLink(link.href))event.preventDefault();})",
+    "replacement": "document.addEventListener(\"click\",__native.review(\"document-link\",document,\"click\",event=>{const link=event.target.closest&&event.target.closest('a[href^=\"/#\"]');if(link&&typeof fieldSetupLink===\"function\"&&fieldSetupLink(link.href))event.preventDefault();}))"
+  },
+  {
+    "id": "document-dirty-link",
+    "file": "src/99-boot.js",
+    "line": 8,
+    "anchor": "document.addEventListener(\"click\",async event=>{const link=event.target.closest&&event.target.closest('a[href^=\"/#\"]'),form=main.querySelector('.configuration-layout[data-dirty=\"true\"]');if(!link||!form)return;event.preventDefault();const accepted=await modal({title:\"Discard unsaved changes?\",description:\"The Wi-Fi and NTRIP values on this page have not been saved.\",submit:\"Discard changes\",danger:true});if(accepted){form.dataset.dirty=\"false\";location.href=link.href;}})",
+    "replacement": "document.addEventListener(\"click\",__native.review(\"document-dirty-link\",document,\"click\",async event=>{const link=event.target.closest&&event.target.closest('a[href^=\"/#\"]'),form=main.querySelector('.configuration-layout[data-dirty=\"true\"]');if(!link||!form)return;event.preventDefault();const accepted=await modal({title:\"Discard unsaved changes?\",description:\"The Wi-Fi and NTRIP values on this page have not been saved.\",submit:\"Discard changes\",danger:true});if(accepted){form.dataset.dirty=\"false\";location.href=link.href;}}))"
+  },
+  {
+    "id": "boot-beforeunload",
+    "file": "src/99-boot.js",
+    "line": 8,
+    "anchor": "addEventListener(\"beforeunload\",event=>{if(main.querySelector('.configuration-layout[data-dirty=\"true\"]')||typeof fieldSetupDirtyGuard===\"function\"&&fieldSetupDirtyGuard()){event.preventDefault();event.returnValue=\"\";}})",
+    "replacement": "addEventListener(\"beforeunload\",__native.review(\"boot-beforeunload\",window,\"beforeunload\",event=>{if(main.querySelector('.configuration-layout[data-dirty=\"true\"]')||typeof fieldSetupDirtyGuard===\"function\"&&fieldSetupDirtyGuard()){event.preventDefault();event.returnValue=\"\";}}))"
+  },
+  {
+    "id": "boot-freshness",
+    "file": "src/99-boot.js",
+    "line": 10,
+    "anchor": "document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden){noteLiveAttempt(undefined,true);quietAnnouncements();}})",
+    "replacement": "document.addEventListener(\"visibilitychange\",__native.review(\"boot-freshness\",document,\"visibilitychange\",()=>{if(!document.hidden){noteLiveAttempt(undefined,true);quietAnnouncements();}}))"
+  },
+  {
+    "id": "i18n-storage",
+    "file": "i18n.js",
+    "line": 2775,
+    "anchor": "root.addEventListener(\"storage\", function (event) {\n    if (event.key === THEME_KEY || event.key === null) commitTheme(normalTheme(event.newValue), false);\n  })",
+    "replacement": "root.addEventListener(\"storage\",__nativeI18n.review(\"i18n-storage\",window,\"storage\", function (event) {\n    if (event.key === THEME_KEY || event.key === null) commitTheme(normalTheme(event.newValue), false);\n  }))"
+  },
+  {
+    "id": "i18n-mount",
+    "file": "i18n.js",
+    "line": 2779,
+    "anchor": "root.document.addEventListener(\"DOMContentLoaded\", mount)",
+    "replacement": "root.document.addEventListener(\"DOMContentLoaded\", __nativeI18n.review(\"i18n-mount\",document,\"DOMContentLoaded\",mount))"
+  }
+]

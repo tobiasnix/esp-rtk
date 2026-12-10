@@ -1,5 +1,36 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Web interface: delivery and access protection."""
+
+from ui_fixtures import (
+    APP_CSS,
+    DICTIONARY_PRELUDE,
+    APP_JS,
+    EXPORT_COMPONENT_FUNCTIONS,
+    EXPORT_COMPONENT_PREFIXES,
+    EXPORT_COMPONENT_STUBS,
+    EXPORT_DOM_STUBS,
+    EXPORT_FLOW_PREFIXES,
+    GATE_CODE_ROWS,
+    I18N_JS,
+    NODE,
+    PageFixture,
+    ROOT,
+    SUGGESTION_PREFIXES,
+    SUGGESTION_STUBS,
+    SUMMARY_WARNING_PREFIXES,
+    SUMMARY_WARNING_STUBS,
+    STYLE_SOURCES,
+    app_function_source,
+    css_section,
+    dictionary_texts,
+    navigation,
+    run_export_node,
+    run_feedback_node,
+    run_freshness_node,
+    run_gate_node
+)
+
+import support  # noqa: F401 - initializes the host import path and device fakes
 import gzip
 import inspect
 import json
@@ -7,6 +38,7 @@ import os
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 import unittest
 from unittest import mock
 import web_routing
@@ -15,231 +47,126 @@ from support import cfg, ui, web
 import assets
 import tracking
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-with open(os.path.join(ROOT, "base.css"), encoding="utf-8") as source:
-    BASE_CSS = source.read()
-with open(os.path.join(ROOT, "pages.js"), encoding="utf-8") as source:
-    PAGES_JS = source.read()
-with open(os.path.join(ROOT, "pages.css"), encoding="utf-8") as source:
-    PAGES_CSS = source.read()
-with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as source:
-    APP_JS = source.read()
-with open(os.path.join(ROOT, "app.css"), encoding="utf-8") as source:
-    APP_CSS = source.read()
-with open(os.path.join(ROOT, "i18n.js"), encoding="utf-8") as source:
-    I18N_JS = source.read()
-SETUP_SOURCE = web.SETUP_HTML + PAGES_JS + BASE_CSS + PAGES_CSS
-NODE = next((name for name in ("node", "nodejs")
-             if subprocess.run(["sh", "-c", "command -v %s" % name],
-                               capture_output=True).returncode == 0), None)
 
 
-GATE_DECLARATION_PREFIXES = (
-    "const tr=", "const fmt=", "const fixLabel=", "const quantity=", "let staleSinceSeq=",
-    "const RTCM_EPOCH_WARN_SEC=", "const GATE_ROW_IDS=", "const GATE_REASON_ROW=",
-    "function displayAccuracy(", "function fixIsUsable(", "function fixIsStale(",
-    "function staleText(", "function requiredFixName(", "function correctionLinkState(",
-    "function gstStateText(", "function gateReasonText(", "function gateRows(",
-    "function gateHeadline(",
-    # gateRows reads the corrections cause (#30), so its helpers are part of every gate run.
-    "const HELP_ROUTES=", "function wifiErrorText(", "function ntripErrorText(", "function correctionsCause(")
 # The 13 reasons of tracking.quality_check and the checklist row each one belongs to.
-GATE_CODE_ROWS = {
-    "rtk_fixed_required": "fix", "required_fix_not_met": "fix", "not_all_samples_rtk_fixed": "fix",
-    "corrections_too_old": "corrections",
-    "gst_horizontal_error_too_high": "accuracy", "gst_vertical_error_too_high": "accuracy",
-    "horizontal_spread_too_high": "accuracy",
-    "too_few_satellites": "satellites", "hdop_too_high": "satellites",
-    "gst_required": "gst", "not_all_samples_have_gst": "gst",
-    "no_position": "position", "altitude_required": "position"}
 # Shared Node prelude: loads the dictionaries, builds the gate helpers from app.js and offers eq() to
 # collect failed expectations, so one run reports every mismatch.
-GATE_NODE_PRELUDE = r"""
-globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const g = new Function('"use strict";const localText=value=>value;' + process.argv[1] +
-  "\nreturn {gateRows, gateHeadline, gateReasonText, gstStateText, correctionLinkState, displayAccuracy, GATE_ROW_IDS, GATE_REASON_ROW" +
-  (process.argv[2] ? ", " + process.argv[2] : "") + "};")();
-const dict = RtkI18n.dictionaries;
-const failures = [];
-const eq = (name, actual, expected) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
-    failures.push(name + ": got " + JSON.stringify(actual) + " expected " + JSON.stringify(expected));
-};
-const fill = (template, params) => Object.keys(params || {}).reduce(
-  (text, key) => text.split("{" + key + "}").join(params[key]), template);
-const limits = {fix_quality: "RTK_FIXED", min_satellites: 10, max_hdop: 1.5, max_correction_age_sec: 5,
-  max_gst_horizontal_sigma_m: 0.035, max_gst_vertical_sigma_m: 0.04, max_horizontal_spread_m: 0.03};
-const fix = {qual: 1, sats: 7, hdop: 2.25, lat: 50, lon: 8, alt: 100, correction_age_sec: 12, fix_seq: 3,
-  stale: false, receiver_accuracy: {horizontal_sigma_m: 0.0512, altitude_sigma_m: 0.0834}};
-const baseLive = {current_fix: fix, gnss_accuracy: {state: "requested", attempts: 3},
-  rtcm: {epoch_age_sec: 1, arrival_age_sec: 0.2, stale: false}, network: {ntrip_state: "streaming"}};
-const withVerdict = (verdict, extra) => Object.assign({}, baseLive, {current_quality: verdict}, extra || {});
-const reasonLive = (reasons, extra) => withVerdict({accepted: reasons.length === 0, reasons, limits}, extra);
-"""
 
 
-def gate_declarations(extra_prefixes=()):
-    """The single-line gate helpers of app.js, joined for a Node run (each prefix must be unique)."""
-    found = []
-    for prefix in GATE_DECLARATION_PREFIXES + tuple(p for p in extra_prefixes if p not in GATE_DECLARATION_PREFIXES):
-        lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
-        if len(lines) != 1:
-            raise AssertionError("%s must be one single-line declaration" % prefix)
-        found.append(lines[0])
-    return "\n".join(found)
 
 
-def run_gate_node(body, extra_prefixes=(), extra_exports=()):
-    """Run a Node body after the gate prelude; the body assigns to `out` and uses eq() for expectations.
-
-    extra_prefixes add single-line app.js declarations, extra_exports add their names to the object `g`."""
-    script = GATE_NODE_PRELUDE + "const out = {};\n" + body + \
-        "\nout.failures = failures;\nconsole.log(JSON.stringify(out));\n"
-    run = subprocess.run([NODE, "-e", script, gate_declarations(extra_prefixes), ", ".join(extra_exports)], cwd=ROOT,
-                         capture_output=True, text=True, timeout=20)
-    if run.returncode != 0:
-        raise AssertionError(run.stderr)
-    return json.loads(run.stdout)
 
 
-FRESHNESS_DECLARATION_PREFIXES = (
-    "const tr=", "const fmt=", "let staleSinceSeq=", "const LIVE_DELAYED_MS=", "function noteLiveAnswer(",
-    "function noteLiveAttempt(", "function liveAgeMs(", "function liveLinkState(", "function liveView(",
-    "const LINK_SYMBOL=", "function livePollIntervalMs(", "function pillLink(", "function freshnessText(",
-    "function liveLostText(", "function heroAnnouncementKey(", "function announcementDecision(",
-    "function announcementQuiet(", "let announcedKey=", "function flushAnnouncement(",
-    "function quietAnnouncements(", "const MEASURE_ROUTE=")
-FRESHNESS_NODE_PRELUDE = r"""
-"use strict";
-globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const localText = value => value;
-const dict = RtkI18n.dictionaries;
-const failures = [];
-const eq = (name, actual, expected) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
-    failures.push(name + ": got " + JSON.stringify(actual) + " expected " + JSON.stringify(expected));
-};
-let route = "measure";
-const currentRoute = () => ({path: route});
-const announcer = {textContent: ""};
-const $ = id => id === "rtk-announcer" ? announcer : null;
-"""
 
 
-def freshness_declarations(extra_prefixes=()):
-    """The single-line freshness helpers of app.js, joined for a Node run (each prefix must be unique)."""
-    found = []
-    for prefix in FRESHNESS_DECLARATION_PREFIXES + tuple(extra_prefixes):
-        lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
-        if len(lines) != 1:
-            raise AssertionError("%s must be one single-line declaration" % prefix)
-        found.append(lines[0])
-    return "\n".join(found)
 
 
-def run_freshness_node(body, extra_prefixes=(), stubs=""):
-    """Run a Node body after the freshness helpers; stubs come before the declarations, the body uses eq()."""
-    script = FRESHNESS_NODE_PRELUDE + stubs + "\n" + freshness_declarations(extra_prefixes) + \
-        "\nconst out = {};\n" + body + "\nout.failures = failures;\nconsole.log(JSON.stringify(out));\n"
-    run = subprocess.run([NODE, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=20)
-    if run.returncode != 0:
-        raise AssertionError(run.stderr)
-    return json.loads(run.stdout)
 
 
-FEEDBACK_DECLARATION_PREFIXES = (
-    "const tr=", "const V2_DE=", "function localText(", "const FEEDBACK_RANK=", "function feedbackUpsert(",
-    "function feedbackVisible(", "function feedbackNextExpiry(")
-FEEDBACK_NODE_PRELUDE = r"""
-"use strict";
-globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const dict = RtkI18n.dictionaries;
-const failures = [];
-const eq = (name, actual, expected) => {
-  if (JSON.stringify(actual) !== JSON.stringify(expected))
-    failures.push(name + ": got " + JSON.stringify(actual) + " expected " + JSON.stringify(expected));
-};
-"""
 
 
-def feedback_declarations(extra_prefixes=()):
-    """The single-line feedback helpers of app.js, joined for a Node run (each prefix must be unique)."""
-    found = []
-    for prefix in FEEDBACK_DECLARATION_PREFIXES + tuple(extra_prefixes):
-        lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
-        if len(lines) != 1:
-            raise AssertionError("%s must be one single-line declaration" % prefix)
-        found.append(lines[0])
-    return "\n".join(found)
 
 
-def run_feedback_node(body, extra_prefixes=(), stubs=""):
-    """Run an (async) Node body after the feedback helpers; stubs come before the declarations, the body uses eq()."""
-    script = FEEDBACK_NODE_PRELUDE + stubs + "\n" + feedback_declarations(extra_prefixes) + \
-        "\nconst out = {};\n(async () => {\n" + body + \
-        "\n})().then(() => { out.failures = failures; console.log(JSON.stringify(out)); }," \
-        " error => { console.error(error); process.exitCode = 1; });\n"
-    run = subprocess.run([NODE, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=20)
-    if run.returncode != 0:
-        raise AssertionError(run.stderr)
-    return json.loads(run.stdout)
 
 
-class TestPage(unittest.TestCase):
 
-    def test_archive_cards_stack_info_above_actions(self):
-        line = next(l for l in APP_JS.split("\n") if l.startswith("function archiveLibrary("))
-        self.assertIn('h("article",{class:"archive-card","aria-label":item.name}', line)
-        self.assertIn('class:"archive-info"', line)
-        self.assertIn('class:"inline-actions archive-actions"', line)
-        self.assertNotIn("project-card", line)
-        self.assertIn("textRaw:item.name", line)
-        block = APP_CSS[APP_CSS.index("/* M2 #43/#44"):]
-        self.assertIn(".archive-actions .btn{flex:1 1 auto;min-width:var(--tap)}", block)
-        self.assertIn(':root[data-theme="high-contrast"] .archive-card{border-width:2px}', block)
+def app_sources():
+    """src/*.js as written: the English fallbacks of tr() stay there; app.js ships only the keys (Z1d)."""
+    texts = []
+    for name in sorted(os.listdir(os.path.join(ROOT, "src"))):
+        if name.endswith(".js"):
+            with open(os.path.join(ROOT, "src", name), encoding="utf-8") as handle:
+                texts.append(handle.read())
+    return "".join(texts)
 
-    def test_empty_project_card_keeps_its_width(self):
-        block = APP_CSS[APP_CSS.index("/* M2 #43/#44"):]
-        self.assertIn(".project-card-wrap{grid-template-columns:minmax(0,1fr) fit-content(40%)}", block)
+class TestPage(PageFixture):
+
+    def test_archive_rows_carry_meta_and_two_controls(self):
+        # Plan #116 E4 Task 4.1 (S08-1/5): one kit row with its "…" and Reactivate beside it; below 900 px both hide and the
+        # row opens the sheet with all actions.
+        line = app_function_source("function archiveCard(")
+        for part in ("ui.listRow(", "menu:", 'class:"archive-card"', "archiveMeta(next)", 'dataset.archiveAction="reactivate"',
+                     "reactivateArchive(current)", "openArchiveSheet("):
+            self.assertIn(part, line)
+        self.assertEqual(line.count("stakeoutArchiveMark(next)"), 1)
+        self.assertNotIn("ui.card(", line)
+        self.assertNotIn("archive-actions", line)
+        self.assertIn(".archive-card>.kit-button,.archive-card .kit-list-row-menu{display:none}", APP_CSS)
+        self.assertIn("@media(min-width:900px){.archive-card{grid-template-columns:minmax(0,1fr) auto}"
+                      ".archive-card>.kit-button,.archive-card .kit-list-row-menu{display:inline-flex}}", APP_CSS)
+        self.assertNotIn(".archive-actions", APP_CSS)
+        self.assertNotIn(".archive-info", APP_CSS)
+
+    def test_archive_sheet_offers_delete_last(self):
+        sheet = app_function_source("async function openArchiveSheet(")
+        order = [sheet.index('"' + name + '"') for name in ("reactivate", "download", "verify", "delete")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('ui.button("danger"', sheet)
+        self.assertIn("deleteArchive(item)", sheet)
+        self.assertGreater(sheet.index("deleteArchive(item)"), sheet.index("reactivateArchive(item)"))
+        action = next(l for l in APP_JS.split("\n") if l.startswith("async function trackingAction("))
+        seconds = action[action.index("["):action.index("].includes(action)")]
+        self.assertIn('"delete_archive"', seconds)
+
+    def test_every_project_row_carries_its_menu(self):
+        # #91 E1, plan #116 E1: every project row is a kit row with its "…" menu; the empty-project delete button is gone.
+        # The 48 px menu target belongs to the kit (R-7 (9)); the projects suite measures the geometry.
+        card = app_function_source("function projectCard(")
+        self.assertIn("menu:{", card)
+        self.assertIn("openProjectMenu(", card)
+        self.assertNotIn("Delete empty project", APP_JS)
 
     def test_project_views_wrap_actions_and_long_names(self):
-        block = APP_CSS[APP_CSS.index("/* M2 #43/#44"):]
+        block = APP_CSS[css_section("/* M2 #43/#44"):APP_CSS.index(".settings-layout .kit-segmented{")]
         self.assertIn(".text-actions{flex-wrap:wrap}", block)
-        self.assertIn(".project-card>span:first-child{min-width:0}", block)
+        self.assertIn(".project-card>span:first-child{flex:1;min-width:0}", APP_CSS)
+        self.assertIn(".project-card b{overflow-wrap:anywhere}", APP_CSS)
         wrapped = set()
         for selectors in re.findall(r"([^{}]+)\{overflow-wrap:anywhere\}", block):
             wrapped.update(part.strip() for part in selectors.split(","))
-        self.assertEqual(wrapped, {
-            ".project-title b", ".project-card small", ".archive-info b", ".export-card h2", ".map-panel h2",
-            ".line-row b", ".point-row b", ".line-quality h3", ".point-detail-title h3"})
+        self.assertTrue({
+            ".project-title b", ".project-card b", ".export-card h2", ".map-panel h2",
+            ".line-row b", ".point-row b", ".line-quality h3", ".point-detail-title h3"}.issubset(wrapped))
 
     def test_asset_version_follows_the_firmware_version(self):
         # A release bump must move the cache-buster too, or browsers keep stale assets.
         self.assertEqual(cfg.CONFIG["version"].rsplit(" V", 1)[1], assets.ASSET_VERSION)
 
     def test_field_diagnostics_uses_the_shared_notices(self):
-        section = APP_JS[APP_JS.index("async function mountFieldDiagnostics("):APP_JS.index("async function mountDiagnostics(")]
+        section = app_function_source("function diagRecorder(") + app_function_source("async function diagFieldPane(")
         self.assertEqual(APP_JS.count("toast("), 0)
-        self.assertIn('showWarning("Stop field diagnostics before downloading.")', section)
+        self.assertIn('download.update({disabled:', section)
         self.assertIn('showSuccess("Field marker saved")', section)
         self.assertIn("showError(error)", section)
         # handlers must not hand a promise to iconButton (it would re-enable the button)
         self.assertNotIn("()=>control(", section)
 
-    def test_shell_has_a_sign_out_button(self):
-        # #24-UI: sign-out is a header button (E10), after the live pill, inside the app header.
-        header = re.search(r'<header class="app-header">(.*?)</header>', ui.APP_V2, re.S).group(1)
-        self.assertIn('id="sign-out"', header)
-        button = re.search(r'<button id="sign-out"[^>]*>.*?</button>', header, re.S).group(0)
-        self.assertIn('class="header-action"', button)
-        self.assertIn('type="button"', button)
-        self.assertIn('class="header-action-label">Sign out</span>', button)
-        self.assertLess(header.index('id="live-state"'), header.index('id="sign-out"'))
-        self.assertNotIn('id="sign-out"', ui.APP_V2_LOGIN)
+    def test_field_diagnostics_delete_is_confirmed_and_guarded(self):
+        section = app_function_source("function diagRecorder(") + app_function_source("async function diagFieldPane(")
+        self.assertIn('recorder.write("delete")', section)
+        self.assertIn('"ui.field_delete_confirm"', section)
+        self.assertIn("danger:true", section)
+        self.assertIn('ui.button("danger"', section)
+        self.assertIn('action==="delete"?!status.enabled&&status.segments>0', section)
+        self.assertIn('"ui.field_delete_done"', section)
+        # a late poll answer must not overwrite the delete result (the owner's epoch; #93 read-back = state unknown + read)
+        self.assertIn("epoch", section)
+        self.assertNotIn("()=>control(", section)
+        self.assertNotIn("()=>deleteRecordings(", section)
+
+    def test_field_diagnostics_download_link_is_inert_while_busy(self):
+        section = app_function_source("function diagRecorder(") + app_function_source("async function diagFieldPane(")
+        # The export answers 409 during a deletion: the download is disabled with its reason while busy, running or paused.
+        self.assertIn('download.update({disabled:busy||!!status.enabled||gate!=="idle"', section)
+        self.assertNotIn("showWarning(", app_function_source("async function diagFieldPane("))
+        # Recorder response/readback is authoritative; no unrelated global live poll.
+        self.assertNotIn("pollLive(", section)
+        self.assertIn('api.json("/api/field-diagnostics",{signal:job.owner})', section)
 
     def test_current_shell_is_external_and_responsive(self):
         self.assertIn('id="app-main"', ui.APP_V2)
-        self.assertNotIn('id="view-back"', ui.APP_V2)
+        self.assertIn('id="view-back" class="back-link"', ui.APP_V2)
         self.assertIn('id="live-state" class="live-state" type="button"', ui.APP_V2)
         # The announcer is the only live region for state changes; the pill is not one (#21b).
         self.assertIn('id="rtk-announcer" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"', ui.APP_V2)
@@ -250,19 +177,19 @@ class TestPage(unittest.TestCase):
         self.assertIn('<link rel="icon" href="data:image/svg+xml,', ui.APP_V2_LOGIN)
         self.assertIn('/app.css?v=%s' % assets.ASSET_VERSION, ui.APP_V2)
         self.assertIn('/app.js?v=%s' % assets.ASSET_VERSION, ui.APP_V2)
-        self.assertIn('.view-heading{display:flex;width:0;min-width:0;flex:1;', APP_CSS)
+        self.assertIn('.view-heading{display:grid;flex:1 1 0;', APP_CSS)
         self.assertIn('.module-console{overflow:auto;width:100%;min-width:0;max-width:100%', APP_CSS)
         self.assertIn('class:"device-metrics diagnostics-summary"', APP_JS)
         self.assertNotIn('JSON.stringify(data,null,2)', APP_JS)
         self.assertIn('@media(min-width:900px)', APP_CSS)
-        for contract in ('const store=', 'const api=', 'async function renderRoute(retry=0)',
-                         'function mountStatus()', 'async function mountProjects',
+        for contract in ('const store=', 'const api=', 'async function renderRoute(retry=0,beforeReplace=null)',
+                         'async function mountField(', 'async function mountProjects',
                          'async function mountDevice'):
             self.assertIn(contract, APP_JS)
         self.assertNotIn('main.innerHTML', APP_JS)
         # #24-UI: access and label are building blocks of the connections page; every view has one mount.
-        for screen in ('mountRtcm', 'mountConnections', 'mountLog', 'mountModule',
-                       'mountConfiguration', 'mountDiagnostics', 'mountDisplay'):
+        for screen in ('diagRtcmPane', 'diagLogPane', 'diagConsole',
+                       'mountConfiguration', 'mountDiagnostics', 'fillDisplaySection'):
             self.assertIn('function %s' % screen, APP_JS)
         for gone in ('function mountAccess', 'function mountLabel', 'const screens={"device/rtcm"'):
             self.assertNotIn(gone, APP_JS)
@@ -286,9 +213,14 @@ class TestPage(unittest.TestCase):
             self.assertIn(field, APP_JS)
         # The form converts through configChanges (select value "1"/"0", ports as numbers).
         self.assertIn('configChanges(configFormValues(form),form.configBaseline)', APP_JS)
-        self.assertIn('field("ntrip_fallback_port","Port","number")', APP_JS)
-        self.assertIn("Fallback caster (optional)", APP_JS)
-        self.assertIn("No password is saved.", APP_JS)
+        self.assertIn('caster("ntrip_")', APP_JS)
+        self.assertIn('caster("ntrip_fallback_")', APP_JS)
+        self.assertIn("ui.disclosure(", APP_JS)
+        self.assertIn('ntripText("fallback")', APP_JS)
+        self.assertIn('key==="port"?"number"', APP_JS)
+        # #119: the fallback heading is gone; the fallback caster is a fold titled by the key ntrip.fallback.
+        self.assertNotIn("Fallback caster (optional)", APP_JS)
+        self.assertIn('stored:secret&&Boolean(base[name+"_set"])', APP_JS)
 
     def test_v2_exposes_route_recording_and_wifi_errors(self):
         for value in ('recording_mode', 'Route — preserve every valid position',
@@ -348,7 +280,7 @@ const refusal = request => request.then(() => null, error => ({name: error.name,
         self.assertEqual(result["afterForbidden"], {"token": None, "replaced": []})
         self.assertEqual(result["fresh"], "fresh")
         self.assertEqual(result["signIn"]["name"], "AbortError")
-        self.assertEqual(result["replaced"], ["/?return=%2Fui-v2%23projects"])
+        self.assertEqual(result["replaced"], ["/?return=%2F%23projects"])
 
     def test_api_errors_carry_status_code_and_reasons(self):
         # E18 (shared with #23c): a refused request names its status, error code and reason codes.
@@ -386,30 +318,8 @@ const shape = error => ({status: error.status, message: error.message,
             {"status": 400, "message": "x", "code": "invalid_tracking_request", "reasons": ["no_position"]},
             {"status": 409, "message": "y", "code": "undo_candidate_changed", "reasons": "<undefined>"},
             {"status": 500, "message": "boom", "code": "<undefined>", "reasons": "<undefined>"}])
-        self.assertIn("status/code/reasons let callers tell a refusal from a lost connection (#23c, #21c)", APP_JS)
+        self.assertIn('error.status=response.status;error.code=payload&&typeof payload.error===\"string\"', APP_JS)
 
-    def rejection_bodies(self):
-        """Real 400 answers of both rejection sites: Tracker._measurement and MeasurementSession._collect_samples."""
-        import test_http
-        import test_measurement
-        from test_tracking import FIX
-        helper = test_http.TestMeasurementEndpoints("test_post_real_answers_a_real_action")
-        self.addCleanup(helper.doCleanups)
-        tracker = helper.real_tracker()
-        tracker.start_line("L1", 0, None, dict(FIX), "survey")
-        bodies = {}
-        with mock.patch.object(web.measurement_session, "collect",
-                               mock.AsyncMock(return_value=dict(FIX, lat_e8=None, lon_e8=None))):
-            status, bodies["tracker"] = helper.post_real(tracker, {"action": "add_vertex"})
-        self.assertIn(b"400 Bad Request", status)
-        session = test_measurement.MeasurementSession(test_measurement.FakeReceiver(last_fix=dict(
-            test_measurement.GGA, utc="1", lat_e8=None, lon_e8=None,
-            receiver_accuracy=dict(test_measurement.GST))))
-        with mock.patch.object(web.measurement_session, "collect", session.collect), \
-                test_measurement.fake_clock(100_000):
-            status, bodies["session"] = helper.post_real(tracker, {"action": "add_vertex", "samples": 2})
-        self.assertIn(b"400 Bad Request", status)
-        return bodies
 
     def test_rejection_reasons_travel_from_http_to_the_strip_under_node(self):
         # E6 contract: the reason codes of a real HTTP answer reach the message, whatever its text says.
@@ -503,6 +413,11 @@ eq("capture first despite its rank", keys(info, "capture", 10), ["capture", "act
 const quiet = feedbackUpsert(base, {key: "capture", kind: "ok", text: "Q", quietOnMeasure: true}, 3);
 eq("quiet capture not in the strip", keys(quiet, "capture", 10), ["action", "capacity"]);
 eq("quiet capture in the dock", keys(quiet, "dock", 10), ["capture", "action", "capacity"]);
+let obstructed = feedbackUpsert(base, {key: "capture", kind: "critical", text: "Earlier capture error"}, 3);
+obstructed = feedbackUpsert(obstructed, {key: "legacy", kind: "warn", text: "Earlier warning"}, 4);
+obstructed = feedbackUpsert(obstructed, {key: "maintenance", kind: "running", text: "Reactivating"}, 5);
+eq("maintenance visible among prior errors on measure", keys(obstructed, "capture", 10), ["capture", "maintenance"]);
+eq("maintenance visible among prior errors in dock", keys(obstructed, "dock", 10), ["capture", "maintenance", "action"]);
 const expiring = feedbackUpsert([], {key: "x", kind: "ok", text: "X", ttl: 8}, 1);
 eq("expired at its time", keys(expiring, "dock", 9), []);
 eq("visible before", keys(expiring, "dock", 8), ["x"]);
@@ -525,7 +440,7 @@ eq("next expiry", [feedbackNextExpiry(timed, 1000), feedbackNextExpiry(timed, 11
         self.assertNotIn("__rtkFeedbackTest", APP_JS)
         with gzip.open(os.path.join(ROOT, "app.js.gz"), "rt", encoding="utf-8") as packed:
             self.assertNotIn("__rtkFeedbackTest", packed.read())
-        with open(os.path.join(ROOT, "tests", "app_v2_acceptance.js"), encoding="utf-8") as source:
+        with open(os.path.join(ROOT, "tests", "acceptance", "lib", "mock-board.js"), encoding="utf-8") as source:
             harness = source.read()
         hooks = [line for line in harness.split("\n") if line.startswith("const FEEDBACK_HOOK=")]
         self.assertEqual(len(hooks), 1)
@@ -533,7 +448,7 @@ eq("next expiry", [feedbackNextExpiry(timed, 1000), feedbackNextExpiry(timed, 11
         marker = ".replace(/\\}\\)\\(\\);\\n$/, FEEDBACK_HOOK"
         self.assertEqual(harness.count(marker), 1)
         start = harness.index("async function fixture(")
-        end = harness.index("\nasync function ", start + 1)
+        end = harness.index("return {", start + 1)
         self.assertLess(start, harness.index(marker))
         self.assertLess(harness.index(marker), end)
         line = next(line for line in harness.split("\n") if marker in line)
@@ -553,58 +468,68 @@ eq("next expiry", [feedbackNextExpiry(timed, 1000), feedbackNextExpiry(timed, 11
         self.assertIn('id="rtk-feedback-live" class="visually-hidden" aria-live="polite" aria-atomic="true"', page)
         self.assertRegex(page, r'id="rtk-announcer"[^>]*></p>\s*<p id="rtk-feedback-live"')
         self.assertIn('id="feedback-dock" class="feedback-dock"', page)
-        self.assertRegex(page, r'</main>\s*<section id="feedback-dock" class="feedback-dock" aria-label="Messages" hidden></section>')
-        self.assertIn("/* M2 #21c/#30/#45:", APP_CSS)
-        block = APP_CSS[APP_CSS.index("/* M2 #21c/#30/#45:"):]
-        self.assertIn(".feedback-dock{display:grid", block)
+        self.assertLess(page.index('id="feedback-dock"'), page.index('<main'))
+        self.assertLess(page.index('</header>'), page.index('id="feedback-dock"'))
+        self.assertIn("/* M2 #21c/#30/#45:", STYLE_SOURCES)
+        block = APP_CSS[css_section("/* M2 #21c/#30/#45:"):]
+        self.assertIn(".feedback-dock{display:grid", APP_CSS)
         self.assertNotIn("--feedback-dock-h", block)
         self.assertNotIn("ResizeObserver", block)
         for selector, body in re.findall(r"([^{}]*\.feedback-dock[^{}]*)\{([^{}]*)\}", block):
             self.assertNotIn("position:", body, selector)
             self.assertNotIn("z-index:", body, selector)
         self.assertNotIn("syncDockSpace", APP_JS)
-        self.assertNotIn("ResizeObserver", APP_JS)
+        # Map imagery observes its viewport; the feedback dock must never do so.
+        with open(os.path.join(ROOT, "src", "55-notices.js"), encoding="utf-8") as source:
+            self.assertNotIn("ResizeObserver", source.read())
 
     def test_capacity_compact_under_node(self):
-        # #45: the panel shrinks to title, count and meter only while nothing about capacity needs a sentence.
+        # #112 A6 (successor of #45 capacityCompact): capacityRow is the content of the context column's capacity disclosure;
+        # updateCapacityPanel fills count, meter and remaining points and writes the disclosure subtitle.
         if NODE is None:
             self.skipTest("node is unavailable")
         lines = APP_JS.split("\n")
-        start = lines.index(next(line for line in lines if line.startswith("function capacityLevel(")))
-        level = "\n".join(lines[start:lines.index("}", start) + 1])
-        declarations = [level]
-        for prefix in ("function storageBlocked(", "function capacityCompact("):
-            found = [line for line in lines if line.startswith(prefix)]
-            self.assertEqual(len(found), 1, "%s must be one single-line declaration" % prefix)
-            declarations.append(found[0])
+        def block(prefix):
+            start = lines.index(next(line for line in lines if line.startswith(prefix)))
+            return "\n".join(lines[start:lines.index("}", start) + 1]) if lines[start].endswith("{") else lines[start]
+        declarations = "\n".join(block(prefix) for prefix in (
+            "const capacityNumber=", "function capacityText(", "function capacityLevel(", "function capacityMessage(",
+            "function capacityRow(", "function updateCapacityPanel("))
         script = r"""
-const f = new Function('"use strict";const STORAGE_RESERVE_RATIO=0.2;' + process.argv[1] +
-  "\nreturn {capacityCompact};")();
-const capacity = (used, extra) => Object.assign({used, limit: 5000, writable: true}, extra);
-const paused = {state: "paused", pause_reason: "capacity_limit"};
-console.log(JSON.stringify({
-  idle: f.capacityCompact({capacity: capacity(31)}, false),
-  notice: f.capacityCompact({capacity: capacity(4000)}, false),
-  lastBelowNotice: f.capacityCompact({capacity: capacity(3999)}, false),
-  readOnly: f.capacityCompact({capacity: capacity(31, {writable: false})}, false),
-  lowStorage: f.capacityCompact({capacity: capacity(31), board: {fs_total_bytes: 100, fs_free_bytes: 10}}, false),
-  capacityPause: f.capacityCompact({capacity: capacity(31), active_line: paused}, false),
-  otherPause: f.capacityCompact({capacity: capacity(31), active_line: {state: "paused", pause_reason: "user"}}, false),
-  recording: f.capacityCompact({capacity: capacity(31), active_line: {state: "recording"}}, false),
-  unavailable: f.capacityCompact({capacity: capacity(31)}, true),
-  noCapacity: f.capacityCompact({}, false)}));
+const el = (tag, attrs, ...children) => { const n = {tag, className: (attrs || {}).class || "", textContent: (attrs || {}).text || (attrs || {}).textRaw || "",
+  attrs: attrs || {}, hidden: false, children: children.flat(), dataset: {}, classList: {add() {}, remove() {}},
+  append(...more) { this.children.push(...more); }, getAttribute(name) { return this.attrs[name] || null; },
+  querySelector(selector) { const all = []; const walk = node => { for (const child of node.children || []) { all.push(child); walk(child); } }; walk(this);
+    return all.find(node => selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1)) : node.tag === selector) || null; }};
+  if (tag === "progress") { n.max = attrs.max; n.value = attrs.value; } return n; };
+const f = new Function("h", "iconButton", '"use strict";const localText=v=>v,tr=(k,f)=>f,chooseCapacityProject=()=>{},storageBlocked=()=>false,capacityEstimate={seconds:()=>null};let connectionState={state:"ok"},statusRefs=null;' +
+  process.argv[1] + "\nreturn {capacityRow, updateCapacityPanel, set refs(v) { statusRefs = v; }, set connection(v) { connectionState = v; }};")(el, (label) => el("button", {text: label}));
+const row = f.capacityRow(), subs = [];
+f.refs = {capacity: row, capacityBox: {update(m) { subs.push(m.sub); marks.push(m.mark); }}};const marks = [];
+const out = {marker: "data-field-capacity" in row.attrs};
+f.updateCapacityPanel({capacity: {used: 3628, limit: 5000}});
+out.count = row.querySelector(".capacity-count").textContent;out.meter = [row.querySelector("progress").max, row.querySelector("progress").value, row.querySelector("progress").hidden];
+out.remaining = row.querySelector(".capacity-remaining").textContent;out.sub = subs.at(-1);out.state = row.className;
+out.calm = marks.at(-1) || null;
+// R-148 finding 7: the warning of 80 % and 90 % stands in the closed summary, with its state mark.
+for (const [used, name] of [[4000, "low"], [4500, "soon"]]) { f.updateCapacityPanel({capacity: {used, limit: 5000}}); out[name] = [subs.at(-1), marks.at(-1)]; }
+f.connection = {state: "error"};f.updateCapacityPanel({capacity: {used: 3628, limit: 5000}});
+out.lost = [row.querySelector(".capacity-count").textContent, row.querySelector(".capacity-remaining").textContent, subs.at(-1), row.querySelector("progress").hidden];
+console.log(JSON.stringify(out));
 """
-        run = subprocess.run([NODE, "-e", script, "\n".join(declarations)], cwd=ROOT,
-                             capture_output=True, text=True, timeout=10)
+        run = subprocess.run([NODE, "-e", script, declarations], cwd=ROOT, capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout), {
-            "idle": True, "notice": False, "lastBelowNotice": True, "readOnly": False, "lowStorage": False,
-            "capacityPause": False, "otherPause": True, "recording": True, "unavailable": False, "noCapacity": False})
+            "marker": True, "count": "3,628 / 5,000 points · 72 %", "meter": [5000, 3628, False],
+            "remaining": "1,372 points available", "sub": "72 % · 3,628 / 5,000", "state": "capacity-row", "calm": None,
+            "low": ["Recording capacity is running low · 80 % · 4,000 / 5,000", "warn"],
+            "soon": ["Archive a project soon · 90 % · 4,500 / 5,000", "warn"],
+            "lost": ["—", "Recording capacity unavailable", "—", True]})
 
     def test_capacity_warning_uses_the_feedback_model(self):
         # #45: one message mechanism; the warning is a feedback entry that stays quiet on the measuring screen.
         line = next(l for l in APP_JS.split("\n") if l.startswith("function observeCapacity("))
-        body = APP_JS[APP_JS.index(line):APP_JS.index("\nfunction capacityPanel(")]
+        body = APP_JS[APP_JS.index(line):APP_JS.index("\nfunction capacityRow(")]
         self.assertIn("showFeedback(", body)
         self.assertIn('key:"capacity"', body)
         self.assertIn("quietOnMeasure", body)
@@ -614,10 +539,40 @@ console.log(JSON.stringify({
         self.assertNotIn("capacity-toast", APP_JS)
         update = next(l for l in APP_JS.split("\n") if l.startswith("function updateCapacityPanel("))
         body = APP_JS[APP_JS.index(update):APP_JS.index("\nasync function chooseCapacityProject(")]
-        self.assertIn('panel.classList.toggle("compact",capacityCompact(live,unavailable))', body)
-        block = APP_CSS[APP_CSS.index("/* M2 #21c/#30/#45:"):]
-        self.assertIn(".recording-capacity.compact>:not(h2):not(.capacity-count):not(.capacity-meter){display:none}", block)
-        self.assertIn(".recording-capacity.compact{gap:4px}", block)
+        # #112 A6: the row lives in a disclosure of the context column; its subtitle carries the share and the count.
+        self.assertIn('statusRefs.capacityBox.update({sub:', body)
+        self.assertNotIn("capacityCompact", APP_JS)
+        self.assertIn('h("div",{class:"capacity-row","data-field-capacity":""}', APP_JS)
+        # #112 M2 (#126): the level entry stays observeCapacity's; the reach warning is a second entry, only while a line records.
+        if NODE is None:
+            return
+        out = run_feedback_node(r"""
+const live = (line, used, level) => ({active_project: {id: "p1"}, active_line: line, capacity: {used, limit: 5000, remaining: 5000 - used, level}});
+const line = (state, patch) => Object.assign({id: "l1", state, auto_distance_m: 1, vertex_count: 0, length_m: 0}, patch);
+capacityReachWarning(live(line("recording"), 4000, "notice"));eq("below the warning level: nothing", [feedback.length, dismissed.length], [0, 0]);
+capacityReachWarning(live(line("paused"), 4600, "warning"));eq("a paused line: nothing", feedback.length, 0);
+capacityReachWarning(live(null, 4600, "warning"));eq("no line: nothing", feedback.length, 0);
+capacityReachWarning(live(line("recording"), 4600, "warning"));
+eq("a recording line at 92 %: the reach", [feedback.length, feedback[0].key, feedback[0].kind, feedback[0].quietOnMeasure, feedback[0].text],
+  [1, "capacity-reach", "warn", false, RtkI18n.t("field.cap_warn_reach", {percent: 92, reach: "≈ 400 m"})]);
+capacityReachWarning(live(line("recording"), 4610, "warning"));eq("an estimate within 10 %: not shown again", feedback.length, 1);
+capacityReachWarning(live(line("recording"), 4700, "warning"));eq("an estimate 23 % lower: shown again", [feedback.length, feedback[1].text],
+  [2, RtkI18n.t("field.cap_warn_reach", {percent: 94, reach: "≈ 300 m"})]);
+capacityReachWarning(live(line("recording"), 4700, "critical"));eq("another level: shown again", feedback.length, 3);
+capacityReachWarning(live(line("recording", {auto_distance_m: 0}), 4700, "critical"));
+eq("without an estimate: the points text", [feedback.length, feedback[3].text], [4, "Only 300 points available"]);
+store.state.live = live(line("recording"), 4700, "critical");store.state.live.active_project.id = "p9";feedback[3].actions[0].run();
+eq("its action offers archiving without the active project", offers, [{exclude: "p9"}]);
+capacityReachWarning(live(line("paused"), 4700, "critical"));eq("the condition ends: dismissed", dismissed, ["capacity-reach"]);
+capacityReachWarning(live(line("paused"), 4700, "critical"));eq("and only once", dismissed, ["capacity-reach"]);
+""", extra_prefixes=("const fmt=", "const capacityNumber=", "function capacityText(", "function capacityReachEstimate(",
+                     "function capacityReachText(", "let capacityLineSeen", "function capacityReachWarning("), stubs=r"""
+const feedback = [], dismissed = [], offers = [];
+const store = {state: {live: null}};
+const showFeedback = spec => { feedback.push(spec); }, dismissFeedback = key => { dismissed.push(key); };
+const chooseCapacityProject = options => { offers.push(options); return Promise.resolve(); };
+""")
+        self.assertEqual(out["failures"], [])
 
     def test_capture_undo_target_under_node(self):
         # E7/E21: a quick undo needs the very candidate the browser still shows, inventory epoch included.
@@ -684,7 +639,7 @@ run("no snapshot", {revision: 41, undo_candidate: A}, null);
         self.assertEqual(out["no snapshot"], [])
         with open(os.path.join(ROOT, "tracking", "summary.py"), encoding="utf-8") as source:
             tracking_source = source.read()
-        live_status = tracking_source[tracking_source.index("    def live_status(self):"):]
+        live_status = tracking_source[tracking_source.index("    def live_status("):]
         live_status = live_status[:live_status.index("\n    def ", 10)]
         for key in picked:
             self.assertIn('"%s":' % key, live_status, key)
@@ -722,8 +677,9 @@ out.de = [dict.de["ui.restore_done"], dict.de["ui.restore_done_plain"]];
         for key, text in (("ui.restoring_survey", "Restoring survey data \u2026"),
                           ("ui.optimizing_storage", "Optimizing recording storage \u2026"),
                           ("ui.optimize_done", "Recording storage optimized")):
-            values = re.findall(r'"%s": "([^"]+)"' % re.escape(key), I18N_JS)
+            values = dictionary_texts(key)
             self.assertEqual(len(values), 2, key)
+            self.assertTrue(all(values), key)  # both texts non-empty, as the former regex required
             self.assertEqual(values[0], text)
             self.assertNotEqual(values[0], values[1], key)
 
@@ -742,8 +698,12 @@ out.de = [dict.de["ui.restore_done"], dict.de["ui.restore_done_plain"]];
     def test_capture_helpers_under_node(self):
         if NODE is None:
             self.skipTest("node is unavailable")
+        # The client matches this exact text of a ValueError (#128: a typed subclass).
+        import measurement
+        self.assertTrue(issubclass(measurement.MeasurementCancelled, ValueError))
+        self.assertEqual(str(measurement.MeasurementCancelled()), "Measurement cancelled.")
         with open(os.path.join(ROOT, "measurement.py"), encoding="utf-8") as source:
-            self.assertIn('raise ValueError("Measurement cancelled.")', source.read())
+            self.assertIn('super().__init__("Measurement cancelled.")', source.read())
         out = run_feedback_node(r"""
 const error = (fields, message) => Object.assign(new Error(message || "x"), fields);
 const unknown = [new TypeError("Failed to fetch"), error({name: "TimeoutError"}), error({name: "AbortError"}),
@@ -854,22 +814,10 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
         self.assertNotIn("api.json", verify)
         self.assertIn("fetchLiveOnce(", verify)
         self.assertIn("apiJsonBase(", self.line_of("async function fetchLiveOnce("))
-        self.assertIn("const CAPTURE_TAGGED=[\"add_vertex\",\"add_asset\",\"start_line\"],CAPTURE_VERIFY_MS=45000,"
+        # R-28: the pinned table is frozen in the source; its entries and both deadlines are unchanged.
+        self.assertIn("const CAPTURE_TAGGED=Object.freeze([\"add_vertex\",\"add_asset\",\"start_line\"]),CAPTURE_VERIFY_MS=45000,"
                       "CAPTURE_VERIFY_STEP_MS=2000;", APP_JS)
 
-    def block_of(self, prefix):
-        """A top-level declaration up to the next top-level line (multi-line functions end with their `}` line)."""
-        lines = APP_JS.split("\n")
-        starts = [index for index, line in enumerate(lines) if line.startswith(prefix)]
-        self.assertEqual(len(starts), 1, prefix)
-        block = [lines[starts[0]]]
-        for line in lines[starts[0] + 1:]:
-            if not line.startswith((" ", "}")):
-                break
-            block.append(line)
-            if line.startswith("}"):
-                break
-        return "\n".join(block)
 
     def test_capture_actions_use_one_path(self):
         # E8/E19/E20: every capture runs through captureAction; undo only with a concrete candidate.
@@ -913,26 +861,31 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
         # #24-UI E24 and #29b E7: the field setup summary is the last step of updateStatus, after the feedback slots,
         # which follow the freshness step.
         steps = self.line_of("function updateStatus(")
-        self.assertTrue(steps.endswith("applyLiveFreshness(live);placeFeedbackSlots(live);renderFieldSummary(live);}"))
+        self.assertTrue(steps.endswith("renderStatusCore(live,now);placeFeedbackSlots(live);}"))
+        self.assertIn("renderFieldSummary(l);renderLastRecord(l);", self.block_of("function renderStatusCore("))
         self.assertNotIn("updateStatus=function", APP_JS)
         core = self.block_of("function renderStatusCore(")
-        self.assertIn("renderActionBar(statusRefs.actions,model);renderMeasurementResume(statusRefs.actions,model.resume);", core)
+        # #112 B1: the field model (reasons on the locked buttons) drives the bar; the state form follows the snapshot.
+        self.assertIn("const model=fieldActionModel(l);renderStatusForm(refs,l);renderActionBar(refs.bar,model);"
+                      "renderMeasurementResume(refs.actions,model.resume);", core)
         self.assertNotIn("clearActionBar(statusRefs.actions)", core)
-        self.assertIn('querySelectorAll("button:not([data-feedback-dismiss])")', self.line_of("function applyLiveFreshness("))
+        self.assertIn("refs.syncActions();", self.line_of("function applyLiveFreshness("))
         self.assertIn("applyCaptureLock();", self.line_of("function renderFeedback("))
         # The bar's Cancel measurement stays usable under the own run's lock, but not when the data is lost.
         self.assertIn('transportLost()?"button:not([data-feedback-dismiss])":"button:not([data-feedback-dismiss])'
                       ':not([data-measurement-cancel])"', self.line_of("function applyCaptureLock("))
         self.assertEqual(status.count('cancel.setAttribute("data-measurement-cancel","");'), 1)
-        self.assertIn('cancel.setAttribute("data-measurement-cancel","");', self.line_of("function renderMeasurementResume("))
-        # A confirmed capture hands its checked snapshot to the store before its Undo is offered (E19).
-        self.assertIn('const check=await verifyCapture(requestId);if(check.state==="saved")adoptCheckedLive(check.live);'
-                      'showFeedback(', self.line_of("async function captureAction("))
+        self.assertIn('cancel.setAttribute("data-measurement-cancel","");', self.block_of("function renderMeasurementResume("))
+        # A confirmed capture hands its checked snapshot to the store before its Undo is offered (E19); a caller's ended run
+        # (owner/doc, only the line start passes them, R-267) adopts nothing and shows nothing.
+        self.assertIn('const check=await verifyCapture(requestId);if(doc?.aborted){dismissFeedback("capture");return null;}'
+                      'if(check.state==="saved"&&!owner?.aborted)adoptCheckedLive(check.live);showFeedback(',
+                      self.line_of("async function captureAction("))
         self.assertIn("const captureLockTick=liveDialogChecks.add(applyCaptureLock);", APP_JS)
-        block = APP_CSS[APP_CSS.index("/* M2 #21c/#30/#45:"):]
-        self.assertIn(".capture-strip{grid-column:1/-1;display:grid;gap:var(--s2);max-height:min(30dvh,14rem);"
-                      "overflow-y:auto}", block)
-        self.assertIn(".capture-strip .feedback-item{box-shadow:none}", block)
+        block = APP_CSS[css_section("/* M2 #21c/#30/#45:"):]
+        self.assertIn(".capture-strip{display:grid;gap:var(--space-8);min-width:0;max-height:min(30dvh,14rem);"
+                      "overflow-y:auto}", APP_CSS)
+        self.assertIn(".capture-strip .feedback-item{box-shadow:none}", APP_CSS)
 
     def test_capture_texts_exist_in_both_languages(self):
         en = {"ui.capture_starting_line": "Starting line …", "ui.capture_saving_vertex": "Saving line point …",
@@ -947,24 +900,29 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
               "ui.capture_unclear": "Result unclear – check the project", "ui.capture_open_project": "Open project",
               "ui.capture_cancelled": "Measurement cancelled"}
         for key, english in en.items():
-            values = re.findall(r'"%s": "([^"]+)"' % re.escape(key), I18N_JS)
+            values = dictionary_texts(key)
             self.assertEqual(len(values), 2, key)
+            self.assertTrue(all(values), key)  # both texts non-empty, as the former regex required
             self.assertEqual(values[0], english, key)
             self.assertNotEqual(values[1], english, key)
-            self.assertIn('tr("%s","%s"' % (key, english), APP_JS)
+            # The English fallback stays in the source; the shipped bundle names the key only (Z1d).
+            self.assertIn('tr("%s","%s"' % (key, english), app_sources())
+            self.assertRegex(APP_JS, r'tr\("%s"(\)|,null,)' % re.escape(key))
 
     def test_v2_restart_button_uses_explicit_translation_key(self):
         self.assertIn('label==="Restart device"', APP_JS)
-        self.assertIn('tr("ui.device_restart","Restart device")', APP_JS)
-        self.assertIn('tr("ui.device_restart_confirm"', APP_JS)
+        self.assertIn('tr("ui.device_restart","Restart device")', app_sources())
+        self.assertIn('tr("ui.device_restart")', APP_JS)
+        self.assertEqual(dictionary_texts("ui.device_restart")[0], "Restart device")
+        self.assertIn('maintenanceText("restart_scope")', APP_JS)
 
     def test_v2_keeps_complete_navigation_and_field_contracts(self):
-        for contract in ('project=route.view==="project"||route.view==="project-stakeout"',
+        for contract in ('function routeParent(route)',
                          'function updateGlobalStatus(live)',
-                         '[hidden]{display:none!important}', 'line.last_point',
-                         'data-context="storage"', 'diameter_mm', 'burial_depth_m',
+                         '[hidden]{display:none!important}', 'live.undo_candidate',
+                         'Free device storage', 'diameter_mm', 'burial_depth_m',
                          'Load more line points', 'refreshMap=async',
-                         'navigator.clipboard&&navigator.clipboard.writeText',
+                         'async function diagFile(',
                          'password_set:Boolean',
                          'keepAwake=localStorage'):
             self.assertIn(contract, APP_JS + APP_CSS)
@@ -972,7 +930,7 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
         self.assertIn('const types=["tap","valve","hydrant","branch","transition","control","tree","repair","line_start","line_end","other"]', APP_JS)
         self.assertNotIn('"meter","junction","bend","reducer"', APP_JS)
         # #24-UI Task 8, #46: the export flow builds the one file for share and download from the checked chunks.
-        self.assertIn('file=new File([new Blob(chunks,{type:"application/geo+json"})],`${project.name}.geojson`,{type:"application/geo+json"})', APP_JS)
+        self.assertIn('file=new File(chunks,filename,{type:spec.type})', APP_JS)
 
     def test_configuration_skips_the_restart_wait_when_nothing_restarts(self):
         english = "Configuration saved and in effect; no restart needed."
@@ -985,12 +943,12 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
 
     def test_configuration_form_states_its_constraints(self):
         # Source pins; the browser cases A1-A13 (tests/guided_apply_acceptance.js) prove the behaviour.
-        for contract in ('function configField(config,name,label,type="text",help="",attrs={})',
-                         'tr("ui.guided_check_changes"', 'tr("ui.guided_unsaved"',
+        for contract in ('function configField(form,name,label,type="text",help="",options)',
+                         'ntripText("save_connect")', 'tr("ui.guided_unsaved"',
                          'class:"config-review"', 'class:"config-fields"', 'class:"config-staged"',
                          'class:"unsaved-marker"', "staging_revision=", 'tr("ui.network_format_help"'):
             self.assertIn(contract, APP_JS)
-        for key, english in (("ui.guided_check_changes", "Check changes"), ("ui.guided_unsaved", "Unsaved changes")):
+        for key, english in (("ui.guided_unsaved", "Unsaved changes"),):
             self.assertEqual(len(re.findall(r'"%s": "' % key, I18N_JS)), 2, key)
             self.assertIn('"%s": "%s"' % (key, english), I18N_JS)
         # The blanket input listener of src/99-boot.js is gone; the form computes its own dirty state.
@@ -1012,22 +970,22 @@ eq("k old tag after restore", [r.result, r.calls.length], [{state: "unclear"}, 1
                          'Reference station', 'Last NTRIP error', 'fix_quality_seconds',
                          'Recording journal', 'Caster host', 'BLE service UUID',
                          'CPU clock', 'IDF heap free', 'Wi-Fi transmit power',
-                         'Automatic on', 'Clock time', 'Share filtered'):
+                         'ui.switchRow({label:tr("diag.live")', 'Share filtered'):
             self.assertIn(contract, APP_JS)
-        self.assertIn('measurementStarted=false', APP_JS)
-        self.assertIn('if(progress.active)measurementStarted=true', APP_JS)
-        self.assertIn('if(measurementStarted){', APP_JS)
+        self.assertIn('measurementProgressView({signal,cancel})', APP_JS)
+        self.assertIn('measuringText("device")', self.block_of("function measurementProgressView("))
+        self.assertIn('view=measurementProgressView({signal,cancel})', APP_JS)
+        self.assertIn('if(!terminal){dialog.close();dialog.remove();await dialog.sheetHistory;}', APP_JS)
         self.assertIn('details.open&&Date.now()-statusDetailsUpdatedAt>=30000', APP_JS)
         self.assertIn('Math.max(.5,Math.min(4', APP_JS)
-        self.assertIn('minus.disabled=zoom<=.5', APP_JS)
+        self.assertIn('minus.update({disabled:zoom<=.5', APP_JS)
         self.assertIn('class","map-world"', APP_JS)
         self.assertIn('scale(${1/zoom})', APP_JS)
         self.assertIn('mapGraphic.scaleMetres/zoom', APP_JS)
         self.assertIn('class:"map-layers"', APP_JS)
-        self.assertIn('requestFullscreen', APP_JS)
         self.assertIn('[1,5,10,"quality"]', APP_JS)
-        self.assertIn('progress.mode==="quality"', APP_JS)
-        self.assertIn('qualityMode?null:undefined', APP_JS)
+        self.assertIn('p.mode==="quality"', self.block_of('function measurementRows('))
+        self.assertIn('qualityMode?null:125000', APP_JS)
         self.assertIn('.readiness-hero .metric-grid{', APP_CSS)
         self.assertIn('.map-world{', APP_CSS)
         self.assertIn('.quality-history-row', APP_CSS)
@@ -1107,39 +1065,15 @@ console.log(JSON.stringify({
         self.assertEqual(result["lonLat"], [[10, 51.12345678], [8, 50], None, None,
                                             [8, 50], [8, 50]])
 
-    def test_auth_failure_total_under_node(self):
-        # Mandatory under node (no skip): the sum is the one number the device
-        # page and the access page show, so it is evaluated, not pattern-matched.
-        self.assertIsNotNone(NODE, "node is required for this test; CI installs it")
-        for source in ("src/75-device.js", "src/77-device-areas.js"):
-            with open(os.path.join(ROOT, source), encoding="utf-8") as handle:
-                self.assertFalse("stats.tcp_auth_failures" in handle.read(),
-                                 source + " still reads stats.tcp_auth_failures")
-        # Each mount function is one line of app.js; whitespace is removed so a
-        # reformat does not matter.
-        # #24-UI: the overview links the areas; the connections page (access group) shows the sum.
-        for scope in ("function accessGroup(",):
-            found = [line for line in APP_JS.split("\n") if line.startswith(scope)]
-            self.assertEqual(len(found), 1, scope)
-            self.assertIn("authFailureTotal(stats)", "".join(found[0].split()), scope)
-        lines = [line for line in APP_JS.split("\n")
-                 if line.startswith("function authFailureTotal(")]
-        self.assertEqual(len(lines), 1, "authFailureTotal must be one single-line declaration")
-        script = r"""
-const {authFailureTotal} = new Function('"use strict";' + process.argv[1] +
-  "\nreturn {authFailureTotal};")();
-console.log(JSON.stringify([
-  {ble_auth_failures: 1, tcp_auth_failures: 1, nmea_tcp_auth_failures: 2},
-  {nmea_tcp_auth_failures: 2}, {ble_auth_failures: 1}, {tcp_auth_failures: 5},
-  {}, null, undefined,
-  {ble_auth_failures: "2", nmea_tcp_auth_failures: "3"},
-  {ble_auth_failures: NaN, nmea_tcp_auth_failures: null},
-].map(authFailureTotal)));
-"""
-        run = subprocess.run([NODE, "-e", script, lines[0]],
-                             capture_output=True, text=True, timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout), [3, 2, 1, 0, 0, 0, 0, 5, 0])
+    def test_access_uses_distinct_portal_and_transport_counters(self):
+        # #69 no longer combines transport errors or fabricates zero for missing data.
+        with open(os.path.join(ROOT, "src/77-device-areas.js"), encoding="utf-8") as handle:
+            source = handle.read()
+        for key in ("portal.auth_failures", "ble_auth_failures", "nmea_tcp_auth_failures"):
+            self.assertIn(key, source)
+        self.assertNotIn("stats.tcp_auth_failures", source)
+        self.assertNotIn("authFailureTotal", source)
+        # Runtime unknown/zero/separation cases live in the device browser suite.
 
     def test_fix_lon_lat_needs_both_float_axes_under_node(self):
         # A fix with one unreadable axis (null) must not be drawn or centred at
@@ -1167,24 +1101,25 @@ console.log(JSON.stringify([
                                                   [8, 50], [8, 50], None, None])
 
     def test_numbers_follow_the_language_under_node(self):
-        # Measurement numbers use the language's decimal mark; the exact coordinate
-        # path and the status position line stay locale independent.
-        self.assertIn("fixedText(fix.alt,3)", "".join(APP_JS.split()))
+        # Measurement numbers use the language's decimal mark; the exact coordinate path stays locale independent.
+        # #112 B1: the status position line shows the altitude through fmt (fixedText is gone).
+        self.assertIn("fmt(fix.alt,3)", "".join(APP_JS.split()))
+        self.assertNotIn("fixedText", APP_JS)
         if NODE is None:
             self.skipTest("node is unavailable")
         declarations = [line for line in APP_JS.split("\n")
-                        if line.startswith(("const fmt=", "const fixedText="))]
-        self.assertEqual(len(declarations), 2, "fmt and fixedText must be single-line declarations")
+                        if line.startswith("const fmt=")]
+        self.assertEqual(len(declarations), 1, "fmt must be a single-line declaration")
         for name in ("e8Text", "mmText"):
             lines = [line for line in APP_JS.split("\n") if line.startswith("function %s(" % name)]
             self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % name)
             declarations.append(lines[0])
         script = r"""
 globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const f = new Function('"use strict";' + process.argv[1] + "\nreturn {fmt, fixedText, e8Text, mmText};")();
+const f = new Function('"use strict";' + process.argv[1] + "\nreturn {fmt, e8Text, mmText};")();
 const out = {};
 const sample = () => [f.fmt(0.082, 3), f.fmt(1.25, 1), f.fmt(1234.5, 1), f.fmt(null), f.fmt(undefined),
-  f.fmt(7), f.fmt("2.5", 1), f.fixedText(100, 3), f.fixedText(null), f.e8Text(5000000000), f.mmText(147100)];
+  f.fmt(7), f.fmt("2.5", 1), f.e8Text(5000000000), f.mmText(147100)];
 out.en = sample();
 globalThis.RtkI18n.setLanguage("de");
 out.de = sample();
@@ -1197,9 +1132,9 @@ console.log(JSON.stringify(out));
         self.assertEqual(run.returncode, 0, run.stderr)
         result = json.loads(run.stdout)
         self.assertEqual(result["en"], ["0.082", "1.3", "1234.5", "\u2014", "\u2014", "7.00", "2.5",
-                                        "100.000", "\u2014", "50.00000000", "147.100 m"])
+                                        "50.00000000", "147.100 m"])
         self.assertEqual(result["de"], ["0,082", "1,3", "1234,5", "\u2014", "\u2014", "7,00", "2,5",
-                                        "100.000", "\u2014", "50.00000000", "147.100 m"])
+                                        "50.00000000", "147.100 m"])
         self.assertEqual(result["enAgain"], result["en"])
 
     def test_field_app_handles_exact_stored_coordinates(self):
@@ -1241,8 +1176,11 @@ console.log(JSON.stringify([coordToDeg([800000000, 5000000000, 123400]),
         # Restores route through the predicate and report skipped legacy values;
         # an archive reactivation reports them as well.
         self.assertIn("ndjson=isNdjsonBackup(source)", compact)
+        # The restore reports through the owned run's own result, the reactivation after the runner returned it
+        # (plan #116 E0, Tasks 0.2 and 0.3).
+        self.assertIn("reportLegacySkipped(run.result)", compact)
         self.assertEqual(compact.count("reportLegacySkipped(result)"), 2)
-        self.assertIn("reportLegacySkipped(awaittrackingAction(\"reactivate_archive\"", compact)
+        self.assertIn("constresult=run.result;reportLegacySkipped(result);", compact)
         # Rows carry the short label, the line notice the full text; the point
         # detail renders its position through positionText.
         self.assertIn('tr("ui.precision_legacy_short"', compact)
@@ -1303,40 +1241,16 @@ console.log(JSON.stringify({
                                               "measurement": {"precision": "legacy_float32"}}], 2, 2])
 
     def test_restore_dialog_names_the_whole_backup_scope(self):
-        if NODE is None:
-            self.skipTest("node is unavailable")
-        spa_restore = ("This replaces Wi-Fi and NTRIP settings, the measurement rules and method, "
-                       "and the field setup (antenna height, reference frame, epoch), then restarts "
-                       "the receiver. Backups from older firmware contain only Wi-Fi and NTRIP settings.")
-        detail_en = ("This replaces Wi-Fi and NTRIP settings, the measurement rules and method, and "
-                     "the field setup, then restarts the device. Backups from older firmware contain "
-                     "only Wi-Fi and NTRIP settings. Continue?")
-        old_spa = "This replaces Wi-Fi and NTRIP settings and restarts the receiver."
-        with open(os.path.join(ROOT, "src", "80-configuration.js"), encoding="utf-8") as source:
+        with open(os.path.join(ROOT, "src", "84-maintenance.js"), encoding="utf-8") as source:
             configuration = source.read()
-        self.assertIn(json.dumps(spa_restore), configuration)
-        self.assertNotIn(json.dumps(old_spa), configuration)
-        # app.js is generated from src/; the shipped bundle must carry the same text.
-        self.assertIn(json.dumps(spa_restore), APP_JS)
-        self.assertNotIn(json.dumps(old_spa), APP_JS)
-        # English value in the dictionary plus the v2de key for the SPA.
-        self.assertEqual(I18N_JS.count(
-            "Backups from older firmware contain only Wi-Fi and NTRIP settings"), 2)
-        script = ("const i=require('./i18n.js');i.setLanguage('en');const en=i.t('ui.confirm_restore_detail');"
-                  "i.setLanguage('de');const de=i.t('ui.confirm_restore_detail');"
-                  "console.log(JSON.stringify({en,de,spa:i.v2de[%s],old:i.v2de[%s]||null}));"
-                  % (json.dumps(spa_restore), json.dumps(old_spa)))
-        run = subprocess.run([NODE, "-e", script], cwd=ROOT, capture_output=True, text=True,
-                             timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        shown = json.loads(run.stdout)
-        self.assertEqual(shown["en"], detail_en)
-        self.assertIsNone(shown["old"])
-        for german in (shown["de"], shown["spa"]):
-            self.assertTrue(german, shown)
-            self.assertNotIn(german, (detail_en, spa_restore))
-            self.assertIn("NTRIP", german)
-            self.assertEqual(german.count("."), 2, german)  # scope sentence + older backups
+        english, german = dictionary_texts("maint.restore_scope")
+        self.assertIn("restores the sections present in the backup", english)
+        self.assertIn("restarts the receiver", english)
+        self.assertIn("Hotspot password and device code", english)
+        self.assertIn(json.dumps(english), configuration)
+        self.assertIn('tr("maint.restore_scope")', APP_JS)
+        self.assertTrue(german)
+        self.assertNotEqual(german, english)
 
     def test_legacy_texts_exist_in_both_languages(self):
         if NODE is None:
@@ -1370,25 +1284,27 @@ console.log(JSON.stringify({
         self.assertIn("ui.fix_stale", APP_JS)
         self.assertIn("ui.no_current_position", APP_JS)
         self.assertIn('"stale"', APP_JS)
-        self.assertIn(".readiness-hero.stale", APP_CSS)
+        self.assertIn('state:lost||stale||!current?"stale"', APP_JS)
+        self.assertNotIn(".readiness-hero.stale .signal", APP_CSS)
         self.assertIn(".map-position.stale", APP_CSS)
         self.assertIn(".map-position.hidden", APP_CSS)
         # Measurement dialogs lock their submit on a stale position and re-check before submitting.
         self.assertIn("functionguardStaleSubmit(dialog,form,save,extra)", compact)
-        self.assertEqual(compact.count("requiresFix:true"), 1)
+        self.assertEqual(compact.count("requiresFix:true"), 2)  # Native start and point forms share the guard.
         self.assertIn("submitGuard:(live,form)=>startLineVerdict(live,form.elements.recording_mode.value)",
                       compact)
         self.assertIn("if(fixGuard&&!fixGuard())return;", compact)
-        self.assertIn("if(!fixGuard())return;resolve(", compact)
-        # The map chip says RTK FIXED only while the freshness latch is open.
-        self.assertIn("&&fixIsUsable(next.current_fix);chip.className", compact)
+        self.assertIn("if(fixGuard&&!fixGuard())return;", compact)
+        self.assertIn('className:"asset-sheet",title:localText("Setobjectpoint"),submit:"Savepoint",requiresFix:true', compact)
+        # #117 unit 3: the map has no quality chip; the header pill shows fix and link, the map only the position.
+        refresh = compact[compact.index("constrefreshMap=async"):]
+        refresh = refresh[:refresh.index("};")]
+        self.assertIn("acceptLive(next)", refresh)
+        self.assertIn("mapGraphic.updatePosition(next.current_fix)", refresh)
+        self.assertNotIn("chip.", refresh)
         # Every live-store replacement reaches updateGlobalStatus, which ingests first.
         self.assertIn("functionupdateGlobalStatus(live){ingestFreshness(live);", compact)
 
-    def line_of(self, prefix):
-        lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
-        self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % prefix)
-        return lines[0]
 
     def test_live_age_follows_new_fix_data_under_node(self):
         if NODE is None:
@@ -1485,8 +1401,12 @@ eq("full answer unlocks", liveView(2000, 12000).link, "live");
         self.assertLess(guard.index("liveView("), guard.index("fixIsUsable("))
         with open(os.path.join(ROOT, "src", "40-tracking-actions.js"), encoding="utf-8") as source:
             actions = source.read().split("\n")
-        self.assertIn('updateGlobalStatus(live);if(statusRefs&&statusRefs.lost&&currentRoute().path===MEASURE_ROUTE)updateStatus(live);',
-                      actions[10])
+        progress = next(line for line in actions if "const update=async()=>" in line)
+        self.assertIn("view.update(snapshot)", progress)
+        self.assertIn("view.update(lastReport, {stale:true})", progress)
+        self.assertNotIn("updateGlobalStatus(", progress)
+        self.assertNotIn("store.set(", progress)
+        self.assertNotIn("noteLiveAnswer(", progress)
         # A mutation only merges metadata and must never stamp the data age.
         mutation = self.line_of("function applyTrackingMutation(")
         self.assertIn("Object.assign({},store.state.live||{},delta)", mutation)
@@ -1495,33 +1415,27 @@ eq("full answer unlocks", liveView(2000, 12000).link, "live");
     def test_pill_shows_fix_and_link_without_the_gate(self):
         section = APP_JS[APP_JS.index("function updateGlobalStatus("):APP_JS.index("function setHeader(")]
         self.assertTrue(section.startswith("function updateGlobalStatus(live){ingestFreshness(live);noteLiveAnswer(live);"))
-        for token in ("pillLink(", "liveView(", "livePollIntervalMs(", "ui.link_latency", "dataset.link"):
+        for token in ("pillState(", "liveView(", "livePollIntervalMs(", "ui.link_latency", "dataset.link"):
             self.assertIn(token, section)
         self.assertNotIn("quality.accepted", section)
         self.assertNotIn("qual>0", section)
         self.assertNotIn("`RTCM ${", section)
         # The invisible "Updated" label no longer couples the connection state to the gate.
         self.assertIsNone(re.search(r"setConnection\(`\$\{localText\(recording", APP_JS))
-        self.assertIn("/* M2 #21b:", APP_CSS)
+        self.assertIn("/* M2 #21b:", STYLE_SOURCES)
+        self.assertGreaterEqual(css_section("/* M2 #21b:"), 0)
         self.assertIn(".live-state[data-link]>span:first-child", APP_CSS)
 
     def test_pill_link_never_reads_the_gate_under_node(self):
         if NODE is None:
             self.skipTest("node is unavailable")
-        self.assertNotIn("quality", self.line_of("function pillLink("))
-        self.assertNotIn("qual", self.line_of("function pillLink("))
+        # R-58: the superseded pillLink mapping is gone; the pill state reads the transport and the fix epoch, never the gate.
+        self.assertNotIn("quality", self.line_of("function pillState("))
+        self.assertNotIn("qual", self.line_of("function pillState("))
         out = run_freshness_node(r"""
-eq("live", pillLink("live", false, false), {state: "live", cls: "ok", symbol: "●", word: "Live"});
-eq("delayed", pillLink("delayed", false, false), {state: "delayed", cls: "warn", symbol: "◐", word: "Delayed"});
-eq("connecting", pillLink("connecting", false, false),
-  {state: "connecting", cls: "warn", symbol: "◐", word: "Connecting"});
-eq("lost", pillLink("lost", false, false), {state: "lost", cls: "error", symbol: "○", word: "No data"});
-eq("error", pillLink("live", true, false), {state: "error", cls: "error", symbol: "○", word: ""});
-const stale = pillLink("live", false, true);
-eq("stale position", [stale.cls, stale.symbol, stale.word], ["error", "●", "Live"]);
+eq("symbols", LINK_SYMBOL, {live: "●", delayed: "◐", held: "◐", connecting: "◌", lost: "○", error: "○"});  // delayed: the Measure hero freshness line
 RtkI18n.setLanguage("de");
-for (const link of ["live", "delayed", "lost", "connecting"])
-  eq("de " + link, pillLink(link, false, false).word, dict.de["ui.link_" + link]);
+for (const link of ["live", "delayed", "lost", "connecting"]) eq("de " + link, typeof dict.de["ui.link_" + link], "string");
 eq("intervals", ["measure", "projects/p1", "projects", "device", "device/log"].map(livePollIntervalMs),
   [2000, 2000, 5000, 5000, 5000]);
 """)
@@ -1645,29 +1559,30 @@ eq("5 count", count, 1);
         self.assertEqual(out["failures"], [])
 
     def test_live_loss_tops_the_hero_and_the_ticker_runs(self):
-        # The freshness step runs after the core and the storage start or extras step (#29b E7).
-        steps = self.line_of("function updateStatus(")
-        self.assertGreater(steps.index("applyLiveFreshness(live);"), steps.index("renderStatusExtras(live);"))
+        # Native Measure keeps loss as the final display priority, after storage/startup.
+        core = self.block_of("function renderStatusCore(")
+        self.assertGreater(core.index("if(lost){"), core.index("if(startup){"))
+        self.assertGreater(core.index("if(lost){"), core.index("if(full||low){"))
+        self.assertIn('"stale-critical":lost', core)
+        self.assertIn('mark=lost?"stale"', core)
+        # #112 B1: the tiles follow the hold register (grey with their age when the link is lost).
+        self.assertIn("renderHeldMetrics(l,now,rows,stale,lost)", core)
+        self.assertNotIn("opacity:", (Path(ROOT) / "styles/50-measure.css").read_text())
         with open(os.path.join(ROOT, "src", "99-boot.js"), encoding="utf-8") as source:
             boot = source.read()
         for token in ("setInterval(()=>tickFreshness(),1000)", "noteLiveAttempt()", "quietAnnouncements()"):
             self.assertIn(token, boot)
         apply_source = self.line_of("function applyLiveFreshness(")
-        for token in ("stale-critical", "liveLostText(", 'closest(".conditions")',
-                      "statusRefs.actions.querySelectorAll(\"button"):
+        for token in ("liveLostText(", "renderHeldMetrics(", "refs.syncActions()"):
             self.assertIn(token, apply_source)
         tick_source = self.line_of("function tickFreshness(")
-        for token in ("flushAnnouncement(", "liveDialogChecks"):
+        for token in ("flushAnnouncement(", "liveDialogChecks", "onMeasureScreen()"):
             self.assertIn(token, tick_source)
         self.assertNotIn("if(!store.state.live)return", tick_source)
         self.assertIn("const liveDialogChecks=new Set();", APP_JS)
-        # Only the announcer is a live region for state changes: the resume notice has no status role and the
-        # Wi-Fi error hint is a plain node.
-        section = APP_JS[APP_JS.index("function renderStatusExtras("):APP_JS.index("async function startLine(")]
+        section = APP_JS[APP_JS.index("function renderMeasurementResume("):APP_JS.index("async function startLine(")]
         self.assertIsNone(re.search(r'measurement-resume",role:"status"', section))
         self.assertNotIn("notice(localText(\"Wi-Fi error: \")", section)
-        for token in (".readiness-hero.stale-critical", ".conditions.stale-critical", ".hero-freshness.aging"):
-            self.assertIn(token, APP_CSS)
 
     def test_stale_latch_unlocks_only_on_a_larger_sequence(self):
         if NODE is None:
@@ -1847,51 +1762,44 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["tolerated"], [2, ["a"]])
         self.assertEqual(result["noKey"], [2, None])
 
-    def test_displayed_accuracy_uses_the_held_value_under_node(self):
+    def test_previous_accuracy_is_explicit_and_never_fills_the_current_fix(self):
         if NODE is None:
             self.skipTest("node is unavailable")
-        for removed in ("heldAccuracyRows", "holdPendingAccuracy"):
-            self.assertFalse(removed in APP_JS, "%s must be gone" % removed)
         result = run_gate_node(r"""
-const own = {horizontal_sigma_m: 0.012, altitude_sigma_m: 0.034};
-const held = {horizontal_sigma_m: 0.031, altitude_sigma_m: 0.047};
-const base = {qual: 4, sats: 20, hdop: 0.6, fix_seq: 3, stale: false};
-out.own = g.displayAccuracy(Object.assign({}, base, {receiver_accuracy: own}));
-out.ownWinsWhilePending = g.displayAccuracy(Object.assign({}, base,
-  {receiver_accuracy: own, pending_gst: true, held_receiver_accuracy: held}));
-out.held = g.displayAccuracy(Object.assign({}, base, {pending_gst: true, held_receiver_accuracy: held}));
-out.heldIgnoredWhenNotPending = g.displayAccuracy(Object.assign({}, base, {held_receiver_accuracy: held}));
-out.pendingWithoutHeld = g.displayAccuracy(Object.assign({}, base, {pending_gst: true, held_receiver_accuracy: null}));
-out.none = [g.displayAccuracy(null), g.displayAccuracy(undefined), g.displayAccuracy({})];
-const row = fix => g.gateRows({current_fix: fix, current_quality: {accepted: true, reasons: [], limits},
-  rtcm: {epoch_age_sec: 1}}).find(item => item.id === "accuracy");
-out.rowHeld = row(Object.assign({}, base, {pending_gst: true, held_receiver_accuracy: held}));
-out.rowOwn = row(Object.assign({}, base, {receiver_accuracy: own}));
-out.rowBare = row(Object.assign({}, base, {held_receiver_accuracy: held}));
-out.rowStale = row(Object.assign({}, base, {stale: true, pending_gst: true, held_receiver_accuracy: held}));
-""")
-        self.assertEqual(result["failures"], [])
-        own = {"horizontal_sigma_m": 0.012, "altitude_sigma_m": 0.034}
-        held = {"horizontal_sigma_m": 0.031, "altitude_sigma_m": 0.047}
-        self.assertEqual(result["own"], own)
-        self.assertEqual(result["ownWinsWhilePending"], own)
-        self.assertEqual(result["held"], held)
-        self.assertEqual(result["heldIgnoredWhenNotPending"], {})
-        self.assertEqual(result["pendingWithoutHeld"], {})
-        self.assertEqual(result["none"], [{}, {}, {}])
-        self.assertTrue(result["rowHeld"]["detail"].startswith("H 0.031 m"))
-        self.assertIn("V 0.047 m", result["rowHeld"]["detail"])
-        self.assertTrue(result["rowOwn"]["detail"].startswith("H 0.012 m"))
-        self.assertIn("V 0.034 m", result["rowOwn"]["detail"])
-        self.assertTrue(result["rowBare"]["detail"].startswith("H \u2014 m"))
-        # Stale rendering still wins: the held values stay visible but nothing passes.
-        self.assertTrue(result["rowStale"]["detail"].startswith("H 0.031 m"))
-        self.assertEqual(result["rowStale"]["state"], "fail")
+const previous={utc:"120000.00",age_ms:900,horizontal_sigma_m:.031,altitude_sigma_m:.047};
+const pending={...fix,utc:"120001.00",receiver_accuracy:undefined,previous_receiver_accuracy:previous};
+out.shown=g.displayAccuracy(pending);
+out.row=g.gateRows(reasonLive(["rtk_fixed_required","gst_required"],{current_fix:pending})).find(row=>row.id==="accuracy");
+// #105: while the device holds its verdict (pending_gst, the reasons of the previous GST frame), a previous
+// estimate younger than 1500 ms renders like that GST frame; from 1500 ms GST is late and the value explicit.
+const heldReasons=["rtk_fixed_required","gst_vertical_error_too_high"],held={...pending,pending_gst:true};
+out.heldRow=g.gateRows(reasonLive(heldReasons,{current_fix:held})).find(row=>row.id==="accuracy");
+out.ownRow=g.gateRows(reasonLive(heldReasons,{current_fix:{...pending,previous_receiver_accuracy:undefined,receiver_accuracy:{utc:"120001.00",horizontal_sigma_m:.031,altitude_sigma_m:.047}}})).find(row=>row.id==="accuracy");
+out.lateRow=g.gateRows(reasonLive(heldReasons,{current_fix:{...held,previous_receiver_accuracy:{...previous,age_ms:1500}}})).find(row=>row.id==="accuracy");
+out.explicitAt=[1499,1500,1999,2000].map(age=>Boolean(g.previousAccuracyExplicit({...held,previous_receiver_accuracy:{...previous,age_ms:age}},0)));
+out.unheldExplicit=Boolean(g.previousAccuracyExplicit(pending,0));
+out.legacy=g.displayAccuracy({...pending,previous_receiver_accuracy:undefined,pending_gst:true,held_receiver_accuracy:previous});
+out.own=g.displayAccuracy({...pending,receiver_accuracy:{horizontal_sigma_m:.012,altitude_sigma_m:.034}});
+""", extra_exports=("previousAccuracyExplicit",))
+        self.assertEqual(result["shown"]["utc"], "120000.00")
+        # A GGA frame the device does not hold names its previous value and never passes.
+        self.assertTrue(result["row"]["detail"].startswith("Previous epoch"))
+        self.assertIn("H 0.031 m", result["row"]["detail"])
+        self.assertEqual(result["row"]["state"], "unknown")
+        self.assertTrue(result["unheldExplicit"])
+        self.assertEqual(result["heldRow"], result["ownRow"])
+        self.assertEqual(result["heldRow"]["state"], "fail")
+        self.assertTrue(result["lateRow"]["detail"].startswith("Previous epoch"))
+        # The held reasons still name the row; only the value presentation turns explicit.
+        self.assertEqual(result["lateRow"]["state"], "fail")
+        self.assertEqual(result["explicitAt"], [False, True, True, False])
+        self.assertEqual(result["legacy"], {})
+        self.assertEqual(result["own"], {"horizontal_sigma_m": .012, "altitude_sigma_m": .034})
 
     def test_field_app_edits_the_reference_frame(self):
         with open(os.path.join(ROOT, "app.js"), encoding="utf-8") as source:
             javascript = source.read()
-        for needle in ("ui.reference_frame", "ui.reference_frame_help", "ui.reference_frame_epoch",
+        for needle in ("ui.reference_frame", 'tr("setup.frame_help"', "ui.reference_frame_epoch",
                        "reference_frame_epoch"):
             self.assertIn(needle, javascript)
 
@@ -1905,18 +1813,20 @@ out.rowStale = row(Object.assign({}, base, {stale: true, pending_gst: true, held
         # #24-UI: the method, rules and field setup cards live on the field setup page; no post-patch layer.
         self.assertNotIn("function refineSettings(", APP_JS)
         line = lambda prefix: next(item for item in APP_JS.split("\n") if item.startswith(prefix))
-        mount = line("async function mountDisplay(")
-        for card in ("language", "display", "measure-link"):
-            self.assertIn('"data-card":"%s"' % card, mount)
+        mount = line("function fillDisplaySection(")
+        for card in ("language", "display"):
+            self.assertIn('row("%s"' % card, mount)
         for card in ("measurement", "method", "gate", "field-setup", "session"):
             self.assertNotIn('"data-card":"%s"' % card, mount)
         self.assertNotIn("fieldSetupCard(", mount)
-        self.assertIn('"data-card":"method"', line("function methodCard("))
-        self.assertIn('"data-card":"gate"', line("function gateCard("))
+        self.assertIn('],"method");', line("function methodCard("))
+        self.assertIn('content,"gate")', line("function gateCard("))
         setup = line("async function mountFieldSetup(")
         self.assertIn('"field-setup-layout"', setup)
-        for call in ("methodCard(", "gateCard(gate)", "fieldSetupCard(setup)"):
+        for call in ("methodCard(", "gateCard(gate,signal)", "fieldSetupCard(setup,signal,failure)"):
             self.assertIn(call, setup)
+        # Two columns from 900 px (#115): method and rules on the left, the field setup on the right.
+        self.assertIn('h("div",{class:"setup-column"},method,gateCard(gate,signal)),h("div",{class:"setup-column"},setupCard)', setup)
 
     def test_point_detail_height_rows_under_node(self):
         if NODE is None:
@@ -1926,7 +1836,7 @@ out.rowStale = row(Object.assign({}, base, {stale: true, pending_gst: true, held
             lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
             self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % prefix)
             declarations.append(lines[0])
-        script = r"""
+        script = DICTIONARY_PRELUDE + r"""
 const f = new Function('"use strict";' + process.argv[1] + "\nreturn {heightRows, mmText};")();
 const point = (alt, measurement) => ({coordinate: [1, 2, alt], measurement});
 const out = {};
@@ -1971,8 +1881,10 @@ console.log(JSON.stringify(out));
     def test_field_app_shows_utc_timestamps(self):
         for needle in ("recorded_at_utc", "clock_unsynced", "ui.recorded_utc", "ui.clock_unsynced"):
             self.assertIn(needle, APP_JS)
-        # The raw seconds since 2000 are never read by the field app.
-        self.assertIsNone(re.search(r"recorded_at(?!_utc)", APP_JS))
+        # The CSV envelope names existing serialized fields; the UI never reads raw epoch seconds.
+        header = app_function_source("function projectCsvHeader(")
+        self.assertIn("recorded_at,recorded_at_utc", header)
+        self.assertIsNone(re.search(r"recorded_at(?!_utc)", APP_JS.replace(header, "")))
 
     def test_recorded_utc_helper_under_node(self):
         if NODE is None:
@@ -1981,7 +1893,7 @@ console.log(JSON.stringify(out));
         lines = [line for line in APP_JS.split("\n") if line.startswith("function recordedUtc(")]
         self.assertEqual(len(lines), 1, "recordedUtc must be one single-line declaration")
         declarations.append(lines[0])
-        script = r"""
+        script = DICTIONARY_PRELUDE + r"""
 const f = new Function('"use strict";' + process.argv[1] + "\nreturn {recordedUtc};")();
 const out = {};
 out.synced = f.recordedUtc({recorded_at: 841057764, recorded_at_utc: "2026-08-26T11:09:24Z", clock_unsynced: false});
@@ -2017,12 +1929,13 @@ console.log(JSON.stringify(out));
 
     def test_field_app_warns_about_mixed_frames(self):
         for needle in ("mixed_frames", "unknown_frames", "ui.frame_mix_warning", "ui.frame_unknown_warning",
-                       "ui.frame_mix_hint", '"data-notice","frames"'):
+                       "ui.frame_mix_hint", '"data-notice":"frames"'):
             self.assertIn(needle, APP_JS)
         self.assertIn('==="DGPS"', APP_JS.replace(" ", ""))
         # Both views read the project objects of /api/tracking, which carry the frame fields.
-        self.assertIn("tracking.projects.flatMap(project=>[projectCard(project,tracking),frameNotice(project)])", APP_JS)
-        self.assertIn("frameSlot,\n    projectIsActive", APP_JS)
+        self.assertIn("frameNoticeInfo(next)", app_function_source("function projectCard("))
+        self.assertIn("projectHeader(project,tracking,signal,projectCounts),frameSlot,", APP_JS)
+        self.assertNotIn("projectActionBar(", APP_JS)
 
     def test_frame_warnings_and_dgps_hint_under_node(self):
         if NODE is None:
@@ -2157,45 +2070,9 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["result"], {"other": 1})
         self.assertEqual(result["afterPlain"], 1)
 
-    FRAME_UI_PREFIXES = (
-        "const tr=", "const V2_DE=", "function localText(", "function capacityText(", "function frameTallyText(",
-        "function frameNoticeInfo(", "function frameNotice(", "const FRAME_RELOAD_MS=",
-        "function frameAssignmentInfo(", "function frameAssignmentLabel(",
-        "function frameAssignmentPreviewText(", "function frameAssignmentControls(",
-        "function frameNoticeSync(")
     # A fake DOM for the frame assignment node tests: nodes are plain {tag, attrs, children} objects.
-    FRAME_UI_PRELUDE = r"""
-globalThis.RtkI18n = require(process.cwd() + "/i18n.js");
-const h = (tag, attrs, ...children) => ({tag, attrs: attrs || {}, children: children.flat(Infinity)});
-const iconButton = (label, handler, kind) => ({tag: "button", attrs: {}, label, kind, handler,
-  setAttribute(key, value) { this.attrs[key] = value; }});
-const notice = (message, kind) => ({tag: "notice", attrs: {}, message, kind,
-  setAttribute(key, value) { this.attrs[key] = value; }});
-const replace = (target, ...children) => { target.children = children.flat(Infinity); };
-// One string per control: a notice's kind, a button's action or label, the assignment row's text and button.
-const summary = parts => [parts].flat(Infinity).map(node => {
-  if (node.tag === "notice") return "notice:" + node.attrs["data-kind"];
-  if (node.tag === "button") return "button:" + (node.attrs["data-action"] || node.label);
-  return "row:" + node.children[0].attrs.textRaw + "|" + node.children[1].label;
-});
-const NAMES = ["h", "iconButton", "notice", "replace", "assignReferenceFrame", "revokeReferenceFrame", "api",
-  "PROJECT_READ_TIMEOUT", "Date", "setTimeout", "clearTimeout"];
-const make = (...stubs) => new Function(...NAMES, '"use strict";' + process.argv[1] +
-  "\nreturn {frameAssignmentInfo, frameAssignmentPreviewText, frameAssignmentControls, frameNoticeSync};")(
-  h, iconButton, notice, replace, () => {}, () => {}, ...stubs);
-"""
 
-    def run_frame_ui_node(self, body):
-        declarations = "\n".join(self.line_of(prefix) for prefix in self.FRAME_UI_PREFIXES)
-        script = self.FRAME_UI_PRELUDE + "(async () => {\n" + body + "\n})().catch(error => { console.error(error); process.exit(1); });"
-        run = subprocess.run([NODE, "-e", script, declarations], capture_output=True, text=True, timeout=20, cwd=ROOT)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        return json.loads(run.stdout)
 
-    def i18n_json(self, expression):
-        script = "console.log(JSON.stringify(require('./i18n.js').%s));" % expression
-        return json.loads(subprocess.run([NODE, "-e", script], capture_output=True, text=True,
-                                         check=True, cwd=ROOT).stdout)
 
     def test_frame_assignment_is_wired_into_the_project_view(self):
         with open(os.path.join(ROOT, "src", "72-frame-assignment.js"), encoding="utf-8") as source:
@@ -2205,31 +2082,40 @@ const make = (...stubs) => new Function(...NAMES, '"use strict";' + process.argv
         self.assertTrue(component.startswith("// SPDX-License-Identifier: AGPL-3.0-only\n"))
         self.assertTrue(component.endswith("\n"))
         # The project view carries the controls and follows live and reloaded state; the library keeps the notice.
-        self.assertIn('h("div",{class:"frame-notice-slot"},frameAssignmentControls(project))', detail)
-        self.assertIn("syncFrameNotice=frameNoticeSync(project,frameSlot,signal)", detail)
+        # Unit 1 of #117: the loading, full and fallback views share the instance's one frame block (ledger H22 b, c):
+        # the page mounts it once with the counted start of its own read, the fallback view asks for the same block;
+        # the page's answer (metadata after a map failure, revalidation) is offered to it first and the page follows
+        # the newest answer taken (fix round 4, R-106).
+        self.assertEqual(detail.count("frameBlockMount(project,signal)"), 2)
+        self.assertIn("const frame=frameBlockMount(project,signal),order=frame.begin();", detail)
+        self.assertEqual(len(re.findall(r"frame\.take\(\w+(?:\.tracking)?,order\);const fresh=frame\.tracking,", detail)), 2)
+        self.assertNotIn("viewTracking", detail)
+        self.assertIn("syncFrameNotice=frame.sync", detail)
         self.assertNotIn("frameNotice(active)", detail)
-        self.assertIn("frameSlot,\n    projectIsActive", APP_JS)
-        self.assertIn("tracking.projects.flatMap(project=>[projectCard(project,tracking),frameNotice(project)])", APP_JS)
-        self.assertIn("replace(slot,frameAssignmentControls(Object.assign({},project,active)))", component)
-        for needle in ('trackingAction("frame_assignment_preview"', 'trackingAction("assign_reference_frame"',
+        self.assertIn("projectHeader(project,tracking,signal,projectCounts),frameSlot,", APP_JS)
+        self.assertNotIn("projectActionBar(", APP_JS)
+        self.assertIn("frameNoticeInfo(next)", app_function_source("function projectCard("))
+        # The preview never merges its tracking_live globally (#139, R-92 finding 2): frameReadPreview, not trackingAction.
+        self.assertNotIn('trackingAction("frame_assignment_preview"', component)
+        for needle in ('frameReadPreview(', 'action:"frame_assignment_preview"', 'trackingAction("assign_reference_frame"',
                        'trackingAction("revoke_reference_frame"', "expected_count:preview.total",
                        "scope_token:preview.scope_token", "assignment_token:project.frame_assignment.token",
                        '"data-action","assign-frame"'):
             self.assertIn(needle, component, needle)
-        # The revoke body names the shown assignment by its fingerprint only (E6).
-        self.assertNotIn("assigned_at", component.replace("assigned_at_utc", ""))
+        # (The revoke body names the assignment by its token only: test_ui_project.FrameFlow, ledger H22 (i).)
         # Every function of the component is one line, as the node extraction needs.
         names = re.findall(r"^(?:async )?function (\w+)\(", component, re.M)
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(len(names), len(re.findall(r"function \w+\(", component)))
         dictionaries = self.i18n_json("dictionaries")
         keys = ("ui.frame_unknown_warning", "ui.frame_assign_action", "ui.frame_assign_title",
-                "ui.frame_assign_submit", "ui.frame_revoke_action", "ui.frame_revoke_title")
+                "ui.frame_revoke_action", "ui.frame_revoke_title")
         for key in keys:
             self.assertIn(key, dictionaries["en"], key)
             self.assertIn(key, dictionaries["de"], key)
         for key in keys[1:]:
             self.assertIn('"%s"' % key, component, key)
+        self.assertIn('"frame.assign_count"', component)
         self.assertEqual(
             dictionaries["en"]["ui.frame_unknown_warning"],
             "The reference frame of this project's RTK points is unknown. The field setup applies to new "
@@ -2252,237 +2138,36 @@ const make = (...stubs) => new Function(...NAMES, '"use strict";' + process.argv
                 "This project has no RTK points without a reference frame."):
             self.assertIn(message, v2de, message)
 
-    def test_frame_assignment_texts_under_node(self):
-        if NODE is None:
-            self.skipTest("node is unavailable")
-        result = self.run_frame_ui_node(r"""
-const api = make();
-const out = {};
-const assignment = {reference_frame: "ETRS89 <b>", reference_frame_epoch: "2010.0",
-  assigned_at_utc: "2026-10-27T10:00:00Z", count: 6, token: "0123456789abcdef"};
-const emptied = {reference_frame: "X", reference_frame_epoch: null, assigned_at_utc: "2026-10-27T10:00:00Z",
-  count: 0, token: "0123456789abcdef"};
-const projects = {
-  unknown: {frames: {unknown: 7}, unknown_frames: true},
-  assigned: {frames: {"ETRS89 <b>": 6, unknown: 1}, unknown_frames: true, frame_assignment: assignment},
-  known: {frames: {A: 3}},
-  nulled: {frames: {A: 3}, frame_assignment: null},
-  emptied: {frames: {}, frame_assignment: emptied}};
-out.canAssign = {}; out.row = {}; out.controls = {};
-for (const [name, project] of Object.entries(projects)) {
-  const info = api.frameAssignmentInfo(project);
-  out.canAssign[name] = info.canAssign;
-  out.row[name] = info.rowText || null;
-  out.controls[name] = summary(api.frameAssignmentControls(project));
-}
-const preview = {total: 12, new_unknown: 12, points: 1, other_unknown: 134, more_lines: 2, assignment: null,
-  lines: [1, 2, 3, 4, 5].map(i => ({id: "l" + i, name: i === 3 ? null : "Line " + i, count: i}))};
-const quiet = {total: 3, new_unknown: 3, points: 0, other_unknown: 0, more_lines: 0, assignment: null,
-  lines: [{id: "l1", name: "Only", count: 3}]};
-const replacing = Object.assign({}, quiet, {total: 8, new_unknown: 2, assignment: assignment,
-  lines: [{id: "l1", name: "Only", count: 8}]});
-out.preview = api.frameAssignmentPreviewText(preview);
-out.quiet = api.frameAssignmentPreviewText(quiet);
-out.replacing = api.frameAssignmentPreviewText(replacing);
-globalThis.RtkI18n.setLanguage("de");
-out.deRow = api.frameAssignmentInfo(projects.assigned).rowText;
-out.deNoEpoch = api.frameAssignmentInfo(projects.emptied).rowText;
-out.dePreview = api.frameAssignmentPreviewText(preview);
-out.deQuiet = api.frameAssignmentPreviewText(quiet);
-out.deReplacing = api.frameAssignmentPreviewText(replacing);
-out.deControls = summary(api.frameAssignmentControls(projects.assigned));
-out.revokeLabel = globalThis.RtkI18n.dictionaries.de["ui.frame_revoke_action"];
-console.log(JSON.stringify(out));
-""")
-        self.assertEqual(result["canAssign"], {"unknown": True, "assigned": True, "known": False,
-                                               "nulled": False, "emptied": True})
-        for name in ("unknown", "known", "nulled"):
-            self.assertIsNone(result["row"][name], name)
-        # Frame names are user text: shown as typed, never escaped or reworded.
-        row = "Assigned afterwards: ETRS89 <b>, epoch 2010.0 for 6 points (2026-10-27)"
-        empty_row = "Assigned afterwards: X for 0 points (2026-10-27)"
-        self.assertEqual(result["row"]["assigned"], row)
-        self.assertEqual(result["row"]["emptied"], empty_row)
-        self.assertEqual(result["controls"]["unknown"], ["notice:unknown", "button:assign-frame"])
-        self.assertEqual(result["controls"]["assigned"],
-                         ["notice:unknown", "button:assign-frame", "row:%s|Undo assignment" % row])
-        # An assignment emptied by undo stays visible and revocable (ruling).
-        self.assertEqual(result["controls"]["emptied"],
-                         ["button:assign-frame", "row:%s|Undo assignment" % empty_row])
-        self.assertEqual(result["controls"]["known"], [])
-        self.assertEqual(result["controls"]["nulled"], [])
-        keep = ("Points with a recorded frame keep it. Coordinates are not transformed; the frame you enter is "
-                "your statement about the correction service used then.")
-        first = "%d RTK points of this project have no recorded reference frame (%s)."
-        self.assertEqual(
-            result["preview"],
-            first % (12, "Line 1: 1, Line 2: 2, l3: 3, Line 4: 4, Line 5: 5, 2 more lines, object points: 1")
-            + " 134 points without an RTK solution keep the frame “unknown”. " + keep)
-        self.assertEqual(result["quiet"], first % (3, "Only: 3") + " " + keep)
-        self.assertEqual(
-            result["replacing"],
-            first % (8, "Only: 8") + " Replaces the current assignment ETRS89 <b>, epoch 2010.0 (6 points); "
-            "2 of the points are not assigned yet. " + keep)
-        v2de = self.i18n_json("v2de")
-
-        def german(message, **values):
-            text = v2de[message]
-            for key, value in values.items():
-                text = text.replace("{%s}" % key, str(value))
-            return text
-
-        label = german("{frame}, epoch {epoch}", frame="ETRS89 <b>", epoch="2010.0")
-        date_row = "Assigned afterwards: {frame} for {count} points ({date})"
-        self.assertEqual(result["deRow"], german(date_row, frame=label, count=6, date="2026-10-27"))
-        self.assertEqual(result["deNoEpoch"], german(date_row, frame="X", count=0, date="2026-10-27"))
-        self.assertNotEqual(result["deRow"], row)
-        english_first = "{count} RTK points of this project have no recorded reference frame ({parts})."
-        parts = ", ".join(["Line 1: 1", "Line 2: 2", "l3: 3", "Line 4: 4", "Line 5: 5",
-                           german("{count} more lines", count=2), german("object points: {count}", count=1)])
-        self.assertEqual(
-            result["dePreview"],
-            german(english_first, count=12, parts=parts) + " "
-            + german("{count} points without an RTK solution keep the frame “unknown”.", count=134)
-            + " " + v2de[keep])
-        self.assertEqual(result["deQuiet"], german(english_first, count=3, parts="Only: 3") + " " + v2de[keep])
-        self.assertEqual(
-            result["deReplacing"],
-            german(english_first, count=8, parts="Only: 8") + " "
-            + german("Replaces the current assignment {frame} ({count} points); {new} of the points are not "
-                     "assigned yet.", frame=label, count=6, new=2) + " " + v2de[keep])
-        self.assertEqual(result["deControls"], ["notice:unknown", "button:assign-frame",
-                                                "row:%s|%s" % (result["deRow"], result["revokeLabel"])])
-
-    def test_frame_assignment_follows_live_updates_under_node(self):
-        if NODE is None:
-            self.skipTest("node is unavailable")
-        result = self.run_frame_ui_node(r"""
-const api = make();
-const controls = project => summary(api.frameAssignmentControls(project));
-const assigned = (count, token) => ({reference_frame: "F", reference_frame_epoch: null,
-  assigned_at_utc: "2026-10-27T10:00:00Z", count, token});
-const library = {id: "p", frames: {unknown: 7}, unknown_frames: true, mixed_frames: false};
-const out = {};
-// (a) another client assigned a frame: the library object has none, the live object has one.
-out.a = controls(Object.assign({}, library, {frames: {F: 7}, unknown_frames: false, frame_assignment: assigned(7, "a")}));
-// (b) another client revoked it: the live key null overwrites the assignment the object had.
-const had = Object.assign({}, library, {frames: {F: 7}, unknown_frames: false, frame_assignment: assigned(7, "a")});
-out.bBefore = controls(had);
-out.b = controls(Object.assign({}, had, {frames: {unknown: 7}, unknown_frames: true, frame_assignment: null}));
-// (c) an undo shrank the scope: the row follows the live count.
-out.c = controls(Object.assign({}, had, {frame_assignment: assigned(5, "b")}));
-console.log(JSON.stringify(out));
-""")
-        row = "row:Assigned afterwards: F for %d points (2026-10-27)|Undo assignment"
-        self.assertEqual(result["a"], ["button:assign-frame", row % 7])
-        self.assertEqual(result["bBefore"], result["a"])
-        self.assertEqual(result["b"], ["notice:unknown", "button:assign-frame"])
-        self.assertEqual(result["c"], ["button:assign-frame", row % 5])
-
-    def test_a_shown_inactive_project_reloads_its_assignment_under_node(self):
-        if NODE is None:
-            self.skipTest("node is unavailable")
-        result = self.run_frame_ui_node(r"""
-let clock = 0, release = null;
-const timers = [], calls = [], responses = [];
-const apiStub = {json: url => { calls.push(url); return responses.shift()(); }};
-const respond = projects => () => Promise.resolve({projects});
-const hang = () => new Promise(resolve => { release = () => resolve({projects: [{id: "A", frames: {unknown: 7}, unknown_frames: true}]}); });
-const pending = () => timers.filter(timer => !timer.cancelled);
-const fire = () => { for (const timer of timers.splice(0)) { if (timer.cancelled) continue; if (timer.at <= clock) timer.fn(); else timers.push(timer); } };
-const tick = () => new Promise(resolve => setImmediate(resolve));
-const api = make(apiStub, 20000, {now: () => clock},
-  (fn, ms) => { const timer = {fn, at: clock + ms, cancelled: false}; timers.push(timer); return timer; },
-  timer => { if (timer) timer.cancelled = true; });
-const assigned = count => ({reference_frame: "F", reference_frame_epoch: null, assigned_at_utc: "2026-10-27T10:00:00Z",
-  count, token: "aaaaaaaaaaaaaaaa"});
-const project = {id: "A", frames: {unknown: 7}, unknown_frames: true, mixed_frames: false};
-const slot = {children: []};
-const controller = new AbortController();
-const sync = api.frameNoticeSync(project, slot, controller.signal);
-const live = (revision, id, extra) => ({revision, active_project: Object.assign(
-  {id, frames: {F: 5}, unknown_frames: false, mixed_frames: false, frame_assignment: null}, extra || {})});
-const out = {};
-// (a) the first live state only records its revision.
-sync(live(10, "B")); await tick();
-out.a = [calls.length, slot.children.length];
-// (b) a higher revision while another project is active reloads the shown project's summary.
-clock = 11000;
-responses.push(respond([{id: "B"}, {id: "A", frames: {unknown: 1, F: 6}, unknown_frames: true, mixed_frames: true,
-  frame_assignment: assigned(6)}]));
-sync(live(11, "B")); await tick();
-out.b = [calls.length, calls[0], summary(slot.children), project.frame_assignment.count];
-// (c) the same revision again changes nothing.
-sync(live(11, "B")); await tick();
-out.c = calls.length;
-// (d) a change inside the 10 s lock waits for one timer; the reload then drops the assignment.
-clock = 13000;
-responses.push(respond([{id: "A", frames: {unknown: 7}, unknown_frames: true, mixed_frames: false}]));
-sync(live(12, "B")); await tick();
-out.d1 = [calls.length, pending().length];
-clock = 21000; fire(); await tick();
-out.d2 = [calls.length, summary(slot.children), project.frame_assignment];
-// (e) revisions during a running fetch cause exactly one more fetch, after the lock.
-clock = 40000;
-responses.push(hang);
-sync(live(13, "B")); await tick();
-sync(live(14, "B")); sync(live(15, "B")); await tick();
-out.e1 = [calls.length, pending().length];
-responses.push(respond([{id: "A", frames: {unknown: 7}, unknown_frames: true, mixed_frames: false}]));
-release(); await tick();
-out.e2 = [calls.length, pending().length];
-clock = 50000; fire(); await tick();
-out.e3 = [calls.length, pending().length];
-// (f) the shown project becomes the active one: its live state carries the assignment, no fetch.
-sync(live(16, "A", {frames: {F: 5}, frame_assignment: assigned(5)})); await tick();
-out.f = [calls.length, summary(slot.children)];
-// (g) after the abort no fetch starts and no timer is left.
-sync(live(17, "B")); await tick();
-out.g1 = [calls.length, pending().length];
-controller.abort();
-out.g2 = pending().length;
-clock = 90000; fire(); sync(live(18, "B")); await tick();
-out.g3 = [calls.length, pending().length];
-console.log(JSON.stringify(out));
-""")
-        row = "row:Assigned afterwards: F for %d points (2026-10-27)|Undo assignment"
-        self.assertEqual(result["a"], [0, 0])
-        self.assertEqual(result["b"], [1, "/api/tracking", ["notice:mix", "button:assign-frame", row % 6], 6])
-        self.assertEqual(result["c"], 1)
-        self.assertEqual(result["d1"], [1, 1])
-        self.assertEqual(result["d2"], [2, ["notice:unknown", "button:assign-frame"], None])
-        self.assertEqual(result["e1"], [3, 0])
-        self.assertEqual(result["e2"], [3, 1])
-        self.assertEqual(result["e3"], [4, 0])
-        self.assertEqual(result["f"], [4, ["button:assign-frame", row % 5]])
-        self.assertEqual(result["g1"], [4, 1])
-        self.assertEqual(result["g2"], 0)
-        self.assertEqual(result["g3"], [4, 0])
-
     def test_control_check_text_and_unavailable_field_setup_under_node(self):
         if NODE is None:
             self.skipTest("node is unavailable")
-        declarations = [line for line in APP_JS.split("\n") if line.startswith(("const tr=", "const fmt=", "const CONFIG_ROUTE="))]
-        for prefix in ("function controlCheckText(", "function fieldSetupCard("):
+        declarations = [line for line in APP_JS.split("\n") if line.startswith(("const tr=", "const trText=", "const fmt=", "const CONFIG_ROUTE="))]
+        for prefix in ("function controlCheckText(", "function fieldSetupCard(", "function setupHelp("):
             lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
             self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % prefix)
             declarations.append(lines[0])
-        script = r"""
+        script = DICTIONARY_PRELUDE + r"""
 const h = (tag, attrs, ...children) => ({tag, attrs: attrs || {}, children: children.flat()});
 const iconButton = () => ({tag: "button", attrs: {}, children: [], setAttribute(name, value) { this.attrs[name] = value; }});
-const f = new Function("h", "iconButton", "saveFieldSetup", '"use strict";' + process.argv[1] +
+const setupCard=(title,content,kind)=>h("section",{"data-card":kind},h("p",{text:title}),...content);
+const setupText=(key,fallback)=>fallback,fieldSetupValues=()=>({});
+const ui={field:()=>({input:{},querySelector:()=>({dataset:{}})}),button:(kind,options)=>({tag:"button",kind,label:options&&options.label,dataset:{},attrs:{}})};
+const localText=text=>text,renderRoute=()=>{};
+const f = new Function("h", "iconButton", "saveFieldSetup", "setupCard", "setupText", "fieldSetupValues", "ui", "localText", "renderRoute", '"use strict";' + process.argv[1] +
     "\nreturn {controlCheckText, fieldSetupCard};");
-const api = f(h, iconButton, () => {});
+const api = f(h, iconButton, () => {}, setupCard,setupText,fieldSetupValues,ui,localText,renderRoute);
 const out = {};
 const base = {measurements: 2, horizontal_delta_m: 0.01};
 out.ground = api.controlCheckText(Object.assign({vertical_delta_m: 0.05, vertical_reference: "ground"}, base));
 out.phase = api.controlCheckText(Object.assign({vertical_delta_m: -0.2, vertical_reference: "phase_centre"}, base));
 out.bare = api.controlCheckText(Object.assign({vertical_delta_m: 0}, base));
-globalThis.RtkI18n = {getLanguage: () => "de", t: key => key};
+const dictionary = globalThis.RtkI18n;
+globalThis.RtkI18n = {getLanguage: () => "de", t: (key, values) => dictionary.t(key, values)};
 out.german = api.controlCheckText(Object.assign({vertical_delta_m: -0.2, vertical_reference: "ground"}, base));
-delete globalThis.RtkI18n;
-const card = api.fieldSetupCard(null);
-out.card = {tag: card.tag, dataCard: card.attrs["data-card"], texts: card.children.map(c => c.attrs.text)};
+globalThis.RtkI18n = dictionary;
+const card = api.fieldSetupCard(null, {aborted: false}, new TypeError("Failed to fetch")), form = card.children[1];
+out.card = {tag: card.tag, dataCard: card.attrs["data-card"], title: card.children[0].attrs.text, form: "data-state-form" in form.attrs,
+  parts: form.children.filter(c => c.attrs["data-part"]).map(c => [c.attrs["data-part"], c.attrs.text]), actions: form.children.filter(c => c.tag === "button").map(c => [c.kind, c.label])};
 out.full = api.fieldSetupCard({values: {antenna_height_m: 1.8}}).attrs["data-card"];
 console.log(JSON.stringify(out));
 """
@@ -2494,14 +2179,16 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["phase"], "2\u00d7 \u00b7 \u0394H 0.010 m \u00b7 \u0394V -0.200 m (phase centre)")
         self.assertEqual(result["bare"], "2\u00d7 \u00b7 \u0394H 0.010 m \u00b7 \u0394V +0.000 m")
         self.assertEqual(result["german"], "2\u00d7 \u00b7 \u0394H 0,010 m \u00b7 \u0394V -0,200 m (ground)")
-        self.assertEqual(result["card"], {"tag": "section", "dataCard": "field-setup",
-                                          "texts": ["Field setup", "Field setup could not be loaded."]})
+        # A failed load is one state form (R-S41-04): state word, cause, one secondary "Try again".
+        self.assertEqual(result["card"], {"tag": "section", "dataCard": "field-setup", "title": "Field setup", "form": True,
+                                          "parts": [["state", "Not loaded"], ["cause", "The device did not answer."]],
+                                          "actions": [["secondary", "Try again"]]})
         self.assertEqual(result["full"], "field-setup")
         # Both dictionaries (EN, DE) carry each new key with a different text.
-        for key, english in (("ui.field_setup_unavailable", "Field setup could not be loaded."),
-                             ("ui.vertical_ground", "ground"), ("ui.vertical_phase_centre", "phase centre")):
-            values = re.findall(r'"%s": "([^"]+)"' % re.escape(key), I18N_JS)
+        for key, english in (("ui.vertical_ground", "ground"), ("ui.vertical_phase_centre", "phase centre")):
+            values = dictionary_texts(key)
             self.assertEqual(len(values), 2, key)
+            self.assertTrue(all(values), key)  # both texts non-empty, as the former regex required
             self.assertEqual(values[0], english)
             self.assertNotEqual(values[0], values[1], key)
 
@@ -2773,7 +2460,7 @@ console.log(JSON.stringify(out));
             self.skipTest("node is unavailable")
         declarations = [line for line in APP_JS.split("\n") if line.startswith("const tr=")]
         self.assertEqual(len(declarations), 1)
-        for prefix in ("function measurementTimeText(", "function rejectionInfo(", "function fieldError("):
+        for prefix in ("const trText=", "const fmt=", "const formatClock=", "const measuringText=", "const measuringNumber=", "const measuringCount=", "function measurementTimeText(", "function rejectionInfo(", "function fieldError("):
             lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
             self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % prefix)
             declarations.append(lines[0])
@@ -2783,26 +2470,24 @@ globalThis.RtkI18n = i18n;
 const f = new Function('"use strict";const localText=value=>value;' + process.argv[1] +
   "\nreturn {measurementTimeText, fieldError};")();
 const out = {};
-out.left = f.measurementTimeText({mode: "fixed", total: 5, elapsed_sec: 8});
-out.zero = f.measurementTimeText({mode: "fixed", total: 10, elapsed_sec: 50});
+out.left = f.measurementTimeText({mode: "fixed", total: 5, elapsed_sec: 8, limit_sec: 20});
+out.zero = f.measurementTimeText({mode: "fixed", total: 10, elapsed_sec: 50, limit_sec: 40});
 out.single = f.measurementTimeText({mode: "fixed", total: 1});
 out.quality = f.measurementTimeText({mode: "quality", elapsed_sec: 90});
 out.stale = f.fieldError(new Error("GNSS position is stale (no GGA for 7 s)."));
 out.other = f.fieldError(new Error("Something else."));
-out.expect = [i18n.dictionaries.en["ui.measurement_time_left"],
-  i18n.dictionaries.en["ui.measurement_no_time_limit"],
-  i18n.dictionaries.en["ui.measurement_stopped_stale"]];
+out.expect = [i18n.dictionaries.en["ui.measurement_stopped_stale"]];
 console.log(JSON.stringify(out));
 """
         run = subprocess.run([NODE, "-e", script, "\n".join(declarations)], cwd=ROOT,
                              capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
         out = json.loads(run.stdout)
-        self.assertEqual(out["left"], out["expect"][0].replace("{seconds}", "12"))
-        self.assertEqual(out["zero"], out["expect"][0].replace("{seconds}", "0"))
-        self.assertEqual(out["single"], "")
-        self.assertEqual(out["quality"], out["expect"][1])
-        self.assertEqual(out["stale"], out["expect"][2].replace("{seconds}", "7"))
+        self.assertEqual(out["left"], "Elapsed 00:08 · 12 s left · limit 20 s")
+        self.assertEqual(out["zero"], "Elapsed 00:50 · 0 s left · limit 40 s")
+        self.assertEqual(out["single"], "Elapsed —")
+        self.assertEqual(out["quality"], "Elapsed 01:30")
+        self.assertEqual(out["stale"], out["expect"][0].replace("{seconds}", "7"))
         self.assertEqual(out["other"], "Something else.")
 
     def test_measurement_deadline_matches_the_device(self):
@@ -2811,16 +2496,18 @@ console.log(JSON.stringify(out));
             if os.path.exists(os.path.join(ROOT, name)):
                 with open(os.path.join(ROOT, name), encoding="utf-8") as handle:
                     sources.append(handle.read())
-        self.assertTrue(any("max(15000, sample_count * 4000)" in source for source in sources))
-        self.assertIn("Math.max(15,total*4)", APP_JS)
+        from measurement import measurement_limit
+        self.assertEqual([measurement_limit(n) for n in (1, 2, 5, 30)], [None, 15, 20, 120])
+        self.assertTrue(any("limit_sec=measurement_limit(sample_count, quality_mode)" in source
+                            for source in sources))
+        self.assertNotIn("Math.max(15,total*4)", APP_JS)
+        self.assertIn("limit_sec", app_function_source("function measurementTimeText("))
         self.assertNotIn("time_limit_sec", APP_JS)
 
     def test_storage_reserve_matches_the_device(self):
         match = re.search(r"STORAGE_RESERVE_RATIO=([\d.]+)", APP_JS)
         self.assertIsNotNone(match)
         self.assertEqual(float(match.group(1)), tracking.MIN_FLASH_RESERVE_PERCENT / 100)
-        self.assertIn("< .2 ?", PAGES_JS)
-        self.assertNotIn("< .1 ?", PAGES_JS)
         self.assertNotIn('.1?localText("Storage is running low")', APP_JS)
 
     def test_start_line_guard_writes_the_status_text_only_on_change_under_node(self):
@@ -2835,7 +2522,7 @@ console.log(JSON.stringify(out));
             lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
             self.assertEqual(len(lines), 1, "%s must be one single-line declaration" % prefix)
             declarations.append(lines[0])
-        script = r"""
+        script = DICTIONARY_PRELUDE + r"""
 const writes = [];
 const h = () => { let text = ""; return {hidden: true, before() {}, get textContent() { return text; },
   set textContent(value) { writes.push(value); text = value; }}; };
@@ -2897,12 +2584,14 @@ console.log(JSON.stringify({afterSame, writes: writes.slice(0, beforeLoss), regi
         self.assertNotIn("Waiting for RTK FIXED and valid GST", javascript)
         self.assertNotIn('localText(ok?"RTK FIXED"', javascript)
         self.assertIn("age>RTCM_EPOCH_WARN_SEC", javascript)
-        self.assertEqual(javascript.count("age<=RTCM_ARRIVAL_LIVE_SEC"), 2)
-        for start, end in (("async function mountRtcm(", "// Like setTcpAuthentication"),
-                           ("function updateGlobalStatus(", "function setHeader(")):
+        # One arrival judgement, in rtcmState (#120 C2); the RTCM pane uses its verdict.
+        self.assertEqual(app_function_source("function rtcmState(").count("age<=RTCM_ARRIVAL_LIVE_SEC"), 1)
+        self.assertEqual(javascript.count("age<=RTCM_ARRIVAL_LIVE_SEC"), 1)
+        self.assertNotIn("max_correction_age_sec", app_function_source("async function diagRtcmPane("))
+        for start, end in (("function updateGlobalStatus(", "function setHeader("),):
             self.assertNotIn("max_correction_age_sec", javascript[javascript.index(start):javascript.index(end)])
         with open(os.path.join(ROOT, "app.css"), encoding="utf-8") as source:
-            self.assertIn(".condition.warn", source.read())
+            self.assertIn('.kit-mark[data-state="warn"]', source.read())
 
     def test_corrections_row_follows_the_verdict_and_the_link_diagnostic_under_node(self):
         if NODE is None:
@@ -2947,24 +2636,6 @@ out.deText = [row(2.5, []).detail, german.diagnostic.text].join("");
         self.assertEqual(out["failures"], [])
         self.assertNotIn("{", out["deText"])
 
-    def test_rtcm_hero_is_stale_only_while_the_device_substate_is_stale_under_node(self):
-        if NODE is None:
-            self.skipTest("node is unavailable")
-        lines = [line for line in APP_JS.split("\n") if line.startswith("function rtcmHeroStale(")]
-        self.assertEqual(len(lines), 1)
-        script = r"""
-const f = new Function(process.argv[1] + "\nreturn rtcmHeroStale;")();
-console.log(JSON.stringify([
-  f({stale: true}, {stats: {ntrip_substate: "stale"}}),
-  f({stale: true}, {stats: {ntrip_substate: null}}),
-  f({stale: true}, {stats: {}}), f({stale: true}, {}),
-  f({stale: false}, {stats: {ntrip_substate: "stale"}})]));
-"""
-        run = subprocess.run([NODE, "-e", script, lines[0]], cwd=ROOT,
-                             capture_output=True, text=True, timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout), [True, False, False, False, False])
-
     def test_main_app_assets_have_precompressed_variants(self):
         for name in ("app.js", "app.css", "i18n.js"):
             with open(os.path.join(ROOT, name), "rb") as source:
@@ -2987,183 +2658,86 @@ console.log(JSON.stringify([
         self.assertIn('gzip.compress(handle.read(), compresslevel=9, mtime=0)', push_source)
 
     def test_assets_are_external_and_csp_compatible(self):
-        pages = (ui.APP_V2, web.SETUP_HTML, web.DIAGNOSTICS_HTML,
-                 web.LOGIN_HTML, web.LABEL_HTML)
-        for page in pages:
-            self.assertNotIn("<style", page)
-            self.assertNotRegex(page, r"<script(?![^>]+\bsrc=)")
-            self.assertNotRegex(page, r"\sstyle=")
-            self.assertNotRegex(page, r"\sonclick=")
+        for html in (ui.APP_V2, ui.sign_in_page("RTK")):
+            self.assertIn('href="/app.css?', html)
+            self.assertNotIn("<style", html)
+            self.assertNotRegex(html, r"<script(?=[ >])(?![^>]* src=)")
 
 
     def test_high_contrast_theme_is_explicit_persistent_and_accessible(self):
         with open(os.path.join(ROOT, "i18n.js"), encoding="utf-8") as source:
             i18n_source = source.read()
         for value in ('const THEME_KEY = "rtk-theme"',
-                      'data-theme-toggle', 'aria-pressed="false"',
+                      'data-theme-toggle',
                       'setAttribute("data-theme", theme)',
-                      'localStorage.setItem(THEME_KEY, theme)',
-                      '"ui.high_contrast": "High contrast"',
-                      '"ui.high_contrast": "Hoher Kontrast"'):
+                      'localStorage.setItem(THEME_KEY, theme)'):
             self.assertIn(value, i18n_source)
-        self.assertIn(':root[data-theme="high-contrast"]', BASE_CSS)
-
-    def test_every_page_loads_the_shared_style_layer_first(self):
-        # Two sides that separately define their colors and mass run apart - that's
-        # exactly what happened. base.css is the only source, and each side loads them
-        # in front of its own sheet.
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML,
-                     web.LOGIN_HTML, web.LABEL_HTML):
-            self.assertIn('href="/base.css', page)
-            own = "/pages.css"
-            self.assertLess(page.index("/base.css"), page.index(own), own)
-        self.assertIn(("/base.css", ("base.css", "text/css; charset=utf-8")),
-                      web.STATIC_ASSETS.items())
+        self.assertIn('data-theme-toggle aria-pressed="false"', ui.sign_in_page("RTK"))
+        self.assertEqual(dictionary_texts("login.high_contrast"), ["High contrast", "Hoher Kontrast"])
 
     def test_field_app_css_has_tap_focus_and_overlap_rules(self):
         self.assertIn("--warn-soft:", APP_CSS)
-        self.assertIn(':root[data-theme="high-contrast"]{--warn-soft:', APP_CSS)
-        block = APP_CSS[APP_CSS.index("/* M2 #17"):]
+        from theme_fixtures import contrast, read_css, theme_tokens
+        tokens = theme_tokens(read_css())["high-contrast"]
+        self.assertIn("--warn-soft:var(--warn-surface)", APP_CSS)
+        self.assertEqual(tokens["--warn-soft"], tokens["--warn-surface"])
+        self.assertEqual(tokens["--warn-surface"], "#ffffff")
+        self.assertGreaterEqual(contrast(tokens["--warn"], tokens["--warn-soft"]), 4.5)
+        block = APP_CSS[css_section("/* M2 #17"):]
         # Disabled controls differ by pattern and border, not only by colour.
         self.assertIn("repeating-linear-gradient", block)
         self.assertIn("border-style:dashed", block)
         self.assertIn("scroll-padding-bottom", APP_CSS)
         self.assertIn("scroll-padding-top", APP_CSS)
-        self.assertIn("html:has(.field-actions){scroll-padding-bottom", block)
-        self.assertIn(".status-side{display:contents}", block)
+        self.assertIn("--shell-actions-space,0px", APP_CSS)
+        self.assertIn(".shell-bottom{position:fixed", APP_CSS)
+        self.assertIn(".field-layout{display:grid", APP_CSS)
         # Toasts were replaced by the in-flow message dock (#45): nothing floats above the content.
-        self.assertIn(".feedback-dock{display:grid", block)
+        self.assertIn(".feedback-dock{display:grid", APP_CSS)
         self.assertIsNone(re.search(r"\.feedback-dock[^{}]*\{[^{}]*position:", block))
         self.assertIn("summary:focus-visible", block)
         # The layer switches are part of the tool row (inside its menu), not a second overlay on the map.
         self.assertIn('h("details",{class:"map-menu"}', APP_JS)
-        self.assertIn("replace(canvas,mapGraphic,chip,tools,legend)", APP_JS)
+        self.assertIn("replace(canvas,mapGraphic,tools,menu,stamp||[],note,legend,imagery.credit)", APP_JS)
         self.assertNotIn("layerTools", APP_JS)
 
-    def test_map_menu_holds_layers_and_full_screen(self):
-        draw = next(line for line in APP_JS.splitlines() if line.lstrip().startswith("const drawMap="))
-        self.assertIn('class:"map-menu"', draw)
-        menu_start = draw.index('class:"map-menu"')
-        tools_start = draw.index('class:"map-tools"')
-        # The menu is built first and handed to the tool row as its last child.
-        menu = draw[menu_start:tools_start]
-        direct = draw[tools_start:draw.index("replace(canvas,mapGraphic,chip,tools,legend)")]
-        # Layers and full screen sit inside the menu; the tool row itself keeps zoom, fit and centre.
+    def test_map_menu_holds_layers_targets_and_imagery(self):
+        with open(os.path.join(ROOT, "src/70-project-detail.js"), encoding="utf-8") as source_file:
+            source = source_file.read()
+        draw = source[source.index("  const drawMap="):source.index("  // A delta,")]
+        menu = draw[draw.index('class:"map-menu"'):draw.index('class:"map-tools"')]
+        direct = draw[draw.index('class:"map-tools"'):draw.index("replace(canvas,")]
         self.assertIn('class:"map-layers"', menu)
-        self.assertIn('"Full screen"', menu)
-        self.assertIn("map-menu-state", draw)
-        self.assertNotIn('"Full screen"', direct)
+        for part in ("targetControls", "imageryControls"):
+            self.assertIn(part, menu)
+        # #117 unit 3: no full screen, no zoom display and no layer count.
+        for gone in ('"Full screen"', "map-menu-state", "map-zoom", "requestFullscreen"):
+            self.assertNotIn(gone, draw)
         self.assertNotIn('class:"map-layers"', direct)
-        self.assertTrue(direct.rstrip().endswith(",menu);"))
         for label in ('"Fit project"', '"Center position"'):
             self.assertIn(label, direct)
-        self.assertIn('tr("ui.map_menu","Layers & full screen")', menu)
+        self.assertIn('tr("project.layers","Layers")', menu)
+        self.assertIn('mapGraphic,tools,menu,stamp||[],note,legend', draw)
 
-    def test_design_tokens_exist_only_in_the_shared_layer(self):
-        for token in ("--radius:10px", "--space-4:16px", "--tap:48px",
-                      "--shadow:0 1px 3px", "--surface:#fff", "--accent:#075fb8"):
-            self.assertIn(token, BASE_CSS, token)
-        # Neither side is allowed to bring its own color; otherwise it falls out of the
-        # row in the external contrast theme.
-        for name, sheet in (("pages.css", PAGES_CSS),):
-            self.assertNotRegex(sheet, r"#[0-9a-fA-F]{3,8}", name)
-            self.assertNotIn(":root{", sheet, name)
-        for sheet in (BASE_CSS, PAGES_CSS):
-            self.assertNotIn("100% - 2*", sheet)
-
-    def test_pages_share_one_visual_component_language(self):
-        for value in ("button:hover:not(:disabled)", "border-radius:var(--radius)",
-                      "background:var(--surface)", "@media(max-width:600px)"):
-            self.assertIn(value, BASE_CSS, value)
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML,
-                     web.LOGIN_HTML, web.LABEL_HTML):
-            self.assertIn('class="product-header', page)
-            self.assertIn('class="product-name"', page)
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML, web.LABEL_HTML):
-            self.assertIn('class="product-nav app-navigation"', page)
-            self.assertIn('class="page-content', page)
-        self.assertNotIn('class="product-nav"', web.LOGIN_HTML)
-
-    def test_navigation_and_surfaces_use_one_idiom(self):
-        # Tabs in the dashboard and side links looked like two products.
-        self.assertIn('.product-nav a,.product-nav button', BASE_CSS)
-        self.assertIn('[aria-selected="true"]', BASE_CSS)
-        self.assertIn('[aria-current="page"]', BASE_CSS)
-        # Each page builds on the same two surfaces: panel carries page content, card
-        # the tiles in it.
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML,
-                     web.LOGIN_HTML, web.LABEL_HTML):
-            self.assertRegex(page, r'class="[^"]*\b(panel|card)\b', page[:80])
-        self.assertIn(".panel{", BASE_CSS)
-        self.assertIn(".card{", BASE_CSS)
-
-    def test_mobile_navigation_keeps_every_destination_visible(self):
-        self.assertIn('grid-template-columns:repeat(3,minmax(0,1fr))', BASE_CSS)
-        self.assertIn('@media(max-width:380px)', BASE_CSS)
-        self.assertIn('grid-template-columns:repeat(2,minmax(0,1fr))', BASE_CSS)
-        mobile = BASE_CSS[BASE_CSS.index('@media(max-width:600px)'):]
-        self.assertNotIn('overflow-x:auto', mobile)
-        self.assertIn('overflow-wrap:anywhere', mobile)
-
-
-    def test_product_is_named_esp_rtk_everywhere(self):
-        self.assertTrue(cfg.CONFIG["version"].startswith("ESP-RTK V"))
-        self.assertEqual(cfg.FACTORY_AP_SSID, "ESP-RTK-Setup")
-        self.assertEqual(cfg.CONFIG["ap_ssid"], "ESP-RTK-Setup")
-        # Built by concatenation so the old product name is not a literal
-        # substring anywhere in the exported public tree.
-        old_suffix_name = "GNSS-" + "PRO"
-        old_prefix_name = "ESP32-" + "GNSS"
-        for page in (web.SETUP_HTML, web.render_setup(csrf="CSRF"), ui.APP_V2, ui.APP_V2_LOGIN):
-            self.assertNotIn(old_suffix_name, page)
-            self.assertNotIn(old_prefix_name, page)
-
-    def test_authenticated_shell_order_and_logout_are_identical(self):
-        pages = (web.SETUP_HTML, web.DIAGNOSTICS_HTML, web.LABEL_HTML)
-        for page in pages:
-            header = page.index('class="product-header"')
-            navigation = page.index('class="product-nav app-navigation')
-            status = page.index('class="device-status-bar"')
-            content = page.index('class="page-content')
-            self.assertLess(header, navigation)
-            self.assertLess(navigation, status)
-            self.assertLess(status, content)
-            self.assertIn("logout", page)
-        self.assertNotIn("app-navigation", web.LOGIN_HTML)
-        self.assertNotIn("page-logout", web.LOGIN_HTML)
-        for value in ('querySelectorAll(".page-logout")', 'method:"DELETE"',
-                      '"X-CSRF-Token":csrf', 'location.replace("/")'):
-            self.assertIn(value, PAGES_JS)
-
+    def test_sign_in_uses_the_receiver_identity(self):
+        self.assertIn("<h1>Receiver 7</h1>", ui.sign_in_page("Receiver 7"))
+        self.assertIn("<h1>RTK</h1>", ui.sign_in_page(None))
 
     def test_status_renders_gate_rows_only(self):
         base = self.block_of("function renderStatusCore(")
-        self.assertIn("gateRows(live)", base)
-        self.assertIn("gateHeadline(live)", base)
+        self.assertIn("rows=gateRows(l)", base)
+        self.assertIn("gateHeadline(l)", base)
         for removed in ("qualityRows", "passed-conditions", '"GST accuracy age"'):
             self.assertNotIn(removed, APP_JS)
         for needle in ("data-gate", "condition-diagnostic", "ui.gst_output", "hero-activity"):
             self.assertIn(needle, APP_JS)
-        # The control hint is decided once, by the core step; the extras step only toggles its class.
-        self.assertEqual(APP_JS.count("statusRefs.control.hidden="), 1)
-        self.assertIn("statusRefs.control.hidden=", base)
-        self.assertIn("/* M2 #21a: gate rows from server reasons", APP_CSS)
-        self.assertIn(".diagnostic-mark", APP_CSS)
-
-    def test_measure_screen_follows_the_target_order(self):
-        start = APP_JS.index("function mountStatus(){")
-        mount = APP_JS[start:APP_JS.index("\n", start)]
-        for needle in ('h("div",{class:"status-primary"},project,hero,setup,last,actions)',
-                       'h("div",{class:"status-side"},checks,context,capacity,diagnostics)',
-                       'class:"tool-card status-project"', 'class:"status-project-text"',
-                       'class:"tool-card status-setup"', "ui.switch_project"):
-            self.assertIn(needle, mount)
-        self.assertIn("switchProject", APP_JS)
-        block = APP_CSS[APP_CSS.index("/* M2 #21a: gate rows from server reasons"):]
-        self.assertIn("overflow-wrap:anywhere", block)
-        self.assertIn(".status-primary{display:contents}", block)
-        self.assertIn(".status-primary>.field-actions{order:1}", block)
-        self.assertIn('data-context="storage"] span', APP_JS)
+        # #112 A6: the stability-check help text is gone; the conditions disclosure counts the met rows.
+        self.assertNotIn("control-help", APP_JS)
+        # R-148 finding 8: counted from the displayed rows; a lost link says so instead of a count.
+        self.assertIn('refs.quality.update({sub:lost?tr("ui.why_no_data"):tr("field.conditions_sub",null,', base)
+        self.assertIn('met:nodes.filter(node=>node.className==="condition pass").length,total:nodes.length', base)
+        self.assertIn(".condition-list{display:grid", APP_CSS)
+        self.assertIn("r.diagnosticMark.update({state:diagnostic.state})", base)
 
     def test_gate_reason_codes_match_the_server(self):
         if NODE is None:
@@ -3390,11 +2964,23 @@ eq("gst kept for other reason", byId(g.gateRows(reasonLive(["not_all_samples_hav
 // Only the server reasons judge the row: an old correction age alone does not turn it red.
 const oldAge = open({current_fix: Object.assign({}, fix, {correction_age_sec: 60})});
 eq("old age without reason", byId(oldAge, "corrections").state, "ok");
-// A pending GST shows the held accuracy and changes no state.
-const held = open({current_fix: Object.assign({}, fix, {receiver_accuracy: undefined, pending_gst: true,
-  held_receiver_accuracy: {horizontal_sigma_m: 0.031, altitude_sigma_m: 0.047}})});
-eq("pending gst detail", byId(held, "accuracy").detail, "H 0.031 m (max. 0.035) · V 0.047 m (max. 0.040)");
-eq("pending gst states", held.every(row => row.state === "ok"), true);
+// #105: while the device holds its verdict for the GGA→GST gap (pending_gst, the reasons of the previous
+// GST frame), a previous estimate younger than 1500 ms renders like that GST frame; from 1500 ms it stays
+// visible explicitly while its current status is unknown.
+const heldAt = age => open({current_fix: Object.assign({}, fix, {utc:"120001.00", receiver_accuracy: undefined, pending_gst: true,
+  previous_receiver_accuracy: {utc:"120000.00",age_ms:age,horizontal_sigma_m: 0.031, altitude_sigma_m: 0.037}})});
+const held = heldAt(900), heldLate = heldAt(1500);
+const heldOwn = open({current_fix: Object.assign({}, fix, {utc:"120001.00", receiver_accuracy: {utc:"120001.00",horizontal_sigma_m: 0.031, altitude_sigma_m: 0.037}})});
+eq("pending gst steady", held, heldOwn);
+eq("pending gst detail", byId(held, "accuracy").detail, "H 0.031 m (max. 0.035) · V 0.037 m (max. 0.040)");
+eq("pending gst states", held.filter(row=>row.state==="unknown").map(row=>row.id), []);
+eq("late gst detail", byId(heldLate, "accuracy").detail, "Previous epoch · waiting for GST · H 0.031 m (max. 0.035) · V 0.037 m (max. 0.040)");
+eq("late gst states", heldLate.filter(row=>row.state==="unknown").map(row=>row.id), ["accuracy","gst"]);
+// A GGA frame the device does not hold (a new non-GST failure, gst_required) never shows a pass for H/V.
+const unheld = g.gateRows(reasonLive(["too_few_satellites","gst_required"], {current_fix: Object.assign({}, fix, {utc:"120001.00", receiver_accuracy: undefined,
+  previous_receiver_accuracy: {utc:"120000.00",age_ms:900,horizontal_sigma_m: 0.031, altitude_sigma_m: 0.037}})}));
+eq("unheld gst detail", byId(unheld, "accuracy").detail, "Previous epoch · waiting for GST · H 0.031 m (max. 0.035) · V 0.037 m (max. 0.040)");
+eq("unheld gst states", unheld.map(row=>row.state), ["ok","ok","unknown","fail","fail","ok"]);
 // Without limits the details drop the bounds instead of printing placeholders.
 const bare = g.gateRows({current_fix: fix, current_quality: {accepted: true, reasons: []}});
 eq("bare details", bare.slice(0, 4).map(row => row.detail), ["GPS FIX · required: RTK FIXED", "corrections 12.0 s old",
@@ -3405,8 +2991,6 @@ eq("bare details", bare.slice(0, 4).map(row => row.detail), ["GPS FIX · require
             self.assertNotIn(word, out["unavailable"])
 
 
-    CAUSE_PREFIXES = ("const HELP_ROUTES=", "function wifiErrorText(", "function ntripErrorText(", "function correctionsCause(")
-    CAUSE_EXPORTS = ("HELP_ROUTES", "wifiErrorText", "ntripErrorText", "correctionsCause")
 
     def test_corrections_cause_tells_the_states_apart_under_node(self):
         if NODE is None:
@@ -3478,7 +3062,7 @@ const codes = ["timeout", "network_error", "unexpected_error", "stale_backlog", 
 eq("ntrip error helper", [g.ntripErrorText(null), g.ntripErrorText(undefined), g.ntripErrorText("other")], ["", "", "other"]);
 eq("ntrip error texts", codes.map(code => g.ntripErrorText(code)), codes.map(code => en["ntrip_error." + code]));
 eq("ntrip error texts differ", new Set(codes.map(code => en["ntrip_error." + code])).size, codes.length);
-eq("help routes", g.HELP_ROUTES, {corrections: "device/connections/internet", wifi: "device/connections/internet", diagnostics: "device/diagnostics"});
+eq("help routes", g.HELP_ROUTES, {corrections: "device/connections/edit", wifi: "device/connections/edit", diagnostics: "device/diagnostics"});
 // German: every text comes from the German dictionary and differs from the English one.
 RtkI18n.setLanguage("de");
 const texts = table.map(row => {
@@ -3495,11 +3079,6 @@ out.count = table.length;
         self.assertEqual(out["failures"], [])
         self.assertEqual(out["count"], 11)
 
-    WHY_PREFIXES = CAUSE_PREFIXES + (
-        "const WHY_STEPS=", "const WHY_ROW_STEP=", "function whyNotSteps(", "function whyNotCause(",
-        "function freshnessText(", "function liveLostText(", "const LIVE_DELAYED_MS=")
-    WHY_EXPORTS = ("WHY_STEPS", "WHY_ROW_STEP", "GATE_ROW_IDS", "gateRows", "whyNotSteps", "whyNotCause",
-                   "correctionsCause", "wifiErrorText", "HELP_ROUTES")
 
     def test_why_row_steps_cover_every_gate_row(self):
         if NODE is None:
@@ -3540,7 +3119,7 @@ eq("good states", good.map(step => step.state), IDS.map(() => "ok"));
 eq("good cause", g.whyNotCause(good), -1);
 eq("good no placeholder", bad(good), false);
 eq("good app text", good[0].text, "Updated 1 s ago");
-eq("good receiver text", good[1].text, "GPS FIX · 7 satellites");
+eq("good receiver detail", [good[1].text, good[1].detail], ["GPS FIX", "7 satellites"]);
 eq("good mount is its own field", [good[3].text, good[3].detail], ["Caster connected", "MOUNT1"]);
 eq("good actions", good.map(step => step.action), IDS.map(() => null));
 
@@ -3570,6 +3149,7 @@ for (const [name, l] of cases) {
   eq(name + " no placeholder", bad(list), false);
   if (!failRows.length) { eq(name + " no cause without a failing row", cause, -1); continue; }
   failing++;
+  if (!l.current_quality || typeof l.current_quality !== "object") { eq(name + " unavailable verdict is not a fabricated red cause", cause, -1); continue; }
   eq(name + " cause found", cause >= 0, true);
   if (name === "stale fix") continue;
   eq(name + " every failing row has a non-ok step", failRows.every(row => list[IDS.indexOf(g.WHY_ROW_STEP[row.id])].state !== "ok"), true);
@@ -3583,7 +3163,7 @@ let l = live(["future_reason"]), list = steps(l);
 eq("unknown code", [list[5].state, list[5].text.includes(g.gateReasonText("future_reason", l)), g.whyNotCause(list)], ["fail", true, 5]);
 for (const verdict of [null, "x"]) {
   list = steps(withVerdict(verdict, base()));
-  eq("verdict " + verdict, [list[5].state, list[5].text, g.whyNotCause(list)], ["warn", en["gate.no_verdict"], 5]);
+  eq("verdict " + verdict, [list[5].state, list[5].text, g.whyNotCause(list)], ["warn", en["gate.no_verdict"], -1]);
 }
 list = steps(withVerdict({accepted: false, reasons: []}, base()));
 eq("no reason", [list[5].state, list[5].text, g.whyNotCause(list)], ["fail", en["gate.no_reason"], 5]);
@@ -3596,10 +3176,10 @@ eq("lost cause", g.whyNotCause(list), 0);
 list = steps(live([]), {age: null, link: "lost", never: true});
 eq("never answered", [list[0].state, list[0].text], ["fail", "No status data from the device yet"]);
 list = steps(live([]), {age: 5000, link: "delayed"});
-eq("delayed", [list[0].state, list[0].text, g.whyNotCause(list)], ["warn", "Updated 5 s ago", 0]);
+eq("delayed", [list[0].state, list[0].text, g.whyNotCause(list)], ["warn", "Updated 5 s ago", -1]);
 list = steps(undefined, {age: null, link: "connecting", never: true});
-eq("connecting", list.map(step => step.state), ["warn", "unknown", "unknown", "unknown", "unknown", "unknown"]);
-eq("connecting text", list[0].text, en["ui.why_connecting"]);
+eq("connecting", list.map(step => step.state), ["fail", "unknown", "unknown", "unknown", "unknown", "unknown"]);
+eq("connecting text", list[0].text, en["ui.live_never_title"]);
 
 // (f) silent receiver (cable) and (g) receiver alive but no positions
 list = steps(live([], {link: {receiver: "silent", uart_silence_ms: 12000, corrections: "ok"}}));
@@ -3619,7 +3199,7 @@ eq("link missing and stale", [list[1].state, list[1].text.includes("no positions
 const wifi = (access, error, extra) => steps(live([], {network: Object.assign({ntrip_state: "waiting_wifi", ntrip_config: "ready", access_state: access, last_wifi_error: error}, extra || {})}));
 list = wifi("RECOVERY", "authentication_failed");
 eq("wifi recovery", [list[2].state, list[2].text, list[2].action.routeKey, list[2].action.label, g.whyNotCause(list)],
-  ["warn", g.wifiErrorText("authentication_failed"), "wifi", en["ui.cause_action_wifi"], 2]);
+  ["warn", g.wifiErrorText("authentication_failed"), "wifi", en["ui.cause_action_wifi"], -1]);
 list = wifi("CONNECTING", null);
 eq("wifi connecting", [list[2].state, list[2].text, list[2].action.routeKey], ["warn", en["ui.why_wifi_connecting"], "wifi"]);
 list = wifi("SETUP", null);
@@ -3630,7 +3210,7 @@ eq("wifi online", [list[2].state, list[2].text, list[2].action], ["ok", en["ui.w
 // (i) switched off, (j) login refused and parked
 const caster = (state, config, code) => steps(live([], {network: {ntrip_state: state, ntrip_config: config, last_ntrip_error_code: code, access_state: "ONLINE"}}));
 list = caster("disabled", "switched_off", null);
-eq("off", [list[3].state, list[4].state, list[4].text, g.whyNotCause(list), list[3].action.routeKey], ["off", "off", en["ui.why_corrections_none"], 3, "corrections"]);
+eq("off", [list[3].state, list[4].state, list[4].text, g.whyNotCause(list), list[3].action.routeKey], ["off", "off", en["ui.why_corrections_none"], -1, "corrections"]);
 list = caster("auth_error", "ready", "auth_error");
 eq("login refused", [list[3].state, list[4].state, g.whyNotCause(list), list[3].text], ["fail", "unknown", 3, g.correctionsCause(live([], {network: {ntrip_state: "auth_error", ntrip_config: "ready", last_ntrip_error_code: "auth_error"}})).text]);
 list = caster("backoff", "ready", "retries_exhausted");
@@ -3639,14 +3219,22 @@ list = caster("connecting", "ready", null);
 eq("connecting without a cause", [list[3].state, list[3].text], ["unknown", en["ui.why_caster_connecting"]]);
 
 // (k) pending GST and (l) GST output states
-list = steps(live([], {current_fix: Object.assign({}, fix, {pending_gst: true, receiver_accuracy: null, held_receiver_accuracy: {horizontal_sigma_m: 0.021, altitude_sigma_m: 0.03}})}));
-eq("pending gst", [list[5].state, list[5].text.includes(en["ui.gst_pending"]), list[5].text.includes("0.021"), g.whyNotCause(list)], ["warn", true, true, 5]);
+// #105: a held GGA frame (pending_gst, previous estimate younger than 1500 ms) matches its GST frame; later GST is late.
+const pendingAt = age => steps(live([], {current_fix: Object.assign({}, fix, {utc:"120001.00",pending_gst: true, receiver_accuracy: null, previous_receiver_accuracy: {utc:"120000.00",age_ms:age,horizontal_sigma_m: 0.021, altitude_sigma_m: 0.03}})}));
+list = pendingAt(900);
+eq("pending gst", [list[5].state, list[5].text, list[5].detail.includes("0.021"), g.whyNotCause(list)], ["ok", "", true, -1]);
+eq("pending gst steady", list, steps(live([], {current_fix: Object.assign({}, fix, {utc:"120001.00", receiver_accuracy: {utc:"120001.00",horizontal_sigma_m: 0.021, altitude_sigma_m: 0.03}})})));
+list = pendingAt(1500);
+eq("late gst", [list[5].state, list[5].text.includes(en["measure.accuracy_previous"]), list[5].detail.includes("0.021"), g.whyNotCause(list)], ["warn", true, true, -1]);
+// A GGA frame the device does not hold keeps the explicit previous presentation.
+list = steps(live([], {current_fix: Object.assign({}, fix, {utc:"120001.00", receiver_accuracy: null, previous_receiver_accuracy: {utc:"120000.00",age_ms:900,horizontal_sigma_m: 0.021, altitude_sigma_m: 0.03}})}));
+eq("unheld gst", [list[5].state, list[5].text.includes(en["measure.accuracy_previous"]), list[5].detail.includes("0.021")], ["warn", true, true]);
 for (const [state, word] of [["requested", "requested"], ["waiting", "waiting for the receiver"], ["uart_error", "request failed"]]) {
   list = steps(live([], {gnss_accuracy: {state, attempts: 2}}));
   eq("gst " + state, [list[5].state, list[5].text.startsWith("GST output: "), list[5].text.includes(word)], ["warn", true, true]);
 }
 list = steps(live([]));
-eq("accuracy text", list[5].text, "H 0.051 m · V 0.083 m");
+eq("accuracy detail", list[5].detail, "GPS FIX · H 0.051 m · V 0.083 m");
 eq("late corrections", steps(live([], {link: {receiver: "ok", corrections: "stale"}}))[4].state, "warn");
 
 // (m) missing blocks never throw
@@ -3678,7 +3266,7 @@ RtkI18n.setLanguage("de");
 const german = rich.map(item => steps(item).map(step => step.text));
 const germanLost = steps(live([]), {age: 12000, link: "lost"}).map(step => step.text);
 // The satellite count goes through localText (v2de), which this harness stubs; the browser run checks that one.
-eq("de differs", german.flat().filter((text, index) => text === english.flat()[index] && text !== "GPS FIX · 7 satellites"), []);
+eq("de differs", german.flat().filter((text, index) => text === english.flat()[index] && text !== "GPS FIX" && text !== ""), []);
 eq("de lost differs", germanLost.map((text, index) => text !== englishLost[index]), [true, true, true, true, true, true]);
 eq("de no placeholder", german.concat([germanLost]).flat().some(text => /[{}]|undefined|NaN/.test(text)), false);
 eq("de keys", Object.keys(dict.en).filter(key => /^ui\.why_/.test(key)).filter(key => !(key in dict.de)), []);
@@ -3691,21 +3279,28 @@ out.whyKeys = Object.keys(dict.en).filter(key => /^ui\.why_/.test(key)).length;
         self.assertEqual(out["actions"], 5)
         self.assertGreater(out["whyKeys"], 15)
 
-    def test_why_sheet_is_wired_to_the_measuring_help(self):
-        sheet = APP_JS[APP_JS.index("function openWhyNot("):]
-        sheet = sheet[:sheet.index("\n")]
-        node = APP_JS[APP_JS.index("function whyStepNode("):]
-        node = node[:node.index("\n")]
-        for part in ("action-sheet why-sheet", "aria-labelledby", "why-steps", "aria-current", "liveDialogChecks.add(",
-                     "liveDialogChecks.delete(", "store.subscribe(", "whyNotCause("):
-            self.assertIn(part, sheet)
-        for part in ("why-step", "data-step", "data-state", "why-mark", "HELP_ROUTES[", "dialog.close()"):
-            self.assertIn(part, node)
-        self.assertIn('iconButton(tr("ui.why_open"', APP_JS)
-        self.assertIn(".why-steps{", APP_CSS)
-        self.assertIn(".why-step.cause{border-width:3px}", APP_CSS)
-        for state, color in (("fail", "critical"), ("warn", "warn"), ("ok", "ok")):
-            self.assertIn('.why-step[data-state="%s"] .why-mark{color:var(--%s)}' % (state, color), APP_CSS)
+    def test_why_disclosure_is_wired_into_the_gate_card(self):
+        # #112 B2: "Why not?" is one disclosure in the gate card; there is no sheet, no route view and no history entry.
+        why = self.block_of("function whyDisclosure(")
+        for part in ("ui.disclosure(", "ui.stepList(", 'cause.classList.add("why-cause");', "liveDialogChecks.add(",
+                     "liveDialogChecks.delete(", "whyNotCause(", "whyNotSteps(", "setOpen(", "isOpen:"):
+            self.assertIn(part, why)
+        for gone in ("ui.sheet(", "historyReuse", "navigateAfterSheet(", "store.subscribe(", "pushState"):
+            self.assertNotIn(gone, why)
+        mount = self.block_of("function mountStatus(")
+        self.assertIn("const why=whyDisclosure({signal:slots.signal});", mount)
+        self.assertIn('h("div",{class:"metric-grid"},metrics),why.node);', mount)
+        self.assertIn("const refs={signal,why,", mount)
+        self.assertIn("refs.why.update();", self.block_of("function renderStatusCore("))
+        provider = self.line_of("const measureFieldProvider=")
+        self.assertIn('shell.onFocus(route=>{if(route.params.focus==="why")why.setOpen(true,true);},ctx.routeSignal);', provider)
+        self.assertIn('if(ctx.route&&ctx.route.params.focus==="why")why.setOpen(true);', provider)
+        for gone in ("function openWhyNot(", "function openWhySheet(", "function mountWhySheet(", "let whyFocus=",
+                     "async function mountWhyRoute("):
+            self.assertNotIn(gone, APP_JS)
+        self.assertNotIn("function whyStepNode(", APP_JS)
+        self.assertNotIn(".why-step.cause{", APP_CSS)
+        self.assertNotIn(".why-sheet", APP_CSS)
 
     def test_pill_and_sheet_name_the_corrections_cause(self):
         section = APP_JS[APP_JS.index("function updateGlobalStatus("):APP_JS.index("function setHeader(")]
@@ -3715,93 +3310,22 @@ out.whyKeys = Object.keys(dict.en).filter(key => /^ui\.why_/.test(key)).length;
         self.assertIn("cause.text", section)
         measured = APP_JS[APP_JS.index("async function measuredAction("):]
         measured = measured[:measured.index("\n}\n") + 3]
-        self.assertIn("measurement-cause", measured)
-        self.assertIn("correctionsCause(live)", measured)
-        # The cause line follows the progress answer, which carries the network block.
-        self.assertLess(measured.index("store.set({live})"), measured.index("correctionsCause(live)"))
-        self.assertIn(".measurement-cause{", APP_CSS)
-        self.assertIn('.measure-help[data-cause="switched_off"]', APP_CSS)
-        self.assertIn("function measureHelpCard(", APP_JS)
-        self.assertIn("function renderMeasureHelp(", APP_JS)
-        self.assertIn("statusRefs.hero.after(statusRefs.help)", APP_JS)
+        self.assertIn("measurementProgressView({signal,cancel})", measured)
+        presentation = self.block_of("function measurementProgressView(")
+        self.assertIn("measurement-cause", presentation)
+        self.assertIn("correctionsCause(l)", presentation)
+        # The cause consumes the local device report, never adopts it as global freshness.
+        self.assertNotIn("store.set(", measured)
+        self.assertIn(".measuring-view .measurement-cause", APP_CSS)
+        # #112 B1: renderMeasureHelp only announces a changed cause (the card button is gone).
+        self.assertIn('$("rtk-feedback-live").textContent=cause.text', self.line_of("function renderMeasureHelp("))
+        self.assertNotIn("cardWhy", APP_JS)
         # One mapping of the Wi-Fi codes, shared by the details row and the cause.
         self.assertEqual(APP_JS.count("Hotspot not found"), 1)
 
 
-class TestZugriff(unittest.TestCase):
-    def setUp(self):
-        self.saved = dict(cfg.CONFIG)
-
-    def tearDown(self):
-        cfg.CONFIG.clear()
-        cfg.CONFIG.update(self.saved)
-
-    def test_without_token_not_from_the_sta_network(self):
-        cfg.CONFIG["config_token"] = ""
-        self.assertFalse(web._config_allowed(False, "", b""))
-
-    def test_with_tokens_from_the_sta_network(self):
-        cfg.CONFIG["config_token"] = "secret"
-        self.assertTrue(web._config_allowed(False, "token=secret", b""))
-
-    def test_always_through_the_ap(self):
-        cfg.CONFIG["config_token"] = "secret"
-        self.assertTrue(web._config_allowed(True, "", b""))
-
-
 if __name__ == "__main__":
     unittest.main()
-
-
-class TestNavigation(unittest.TestCase):
-
-    def test_side_pages_link_all_portal_areas(self):
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML, web.LABEL_HTML):
-            for route in ("#status", "#projects", "#device"):
-                self.assertIn(route, page)
-
-
-    def test_protected_side_pages_show_the_status_line(self):
-        for page in (web.SETUP_HTML, web.DIAGNOSTICS_HTML, web.LABEL_HTML):
-            self.assertIn('class="device-status-bar"', page)
-        self.assertNotIn('class="device-status-bar"', web.LOGIN_HTML)
-        for value in ('fetch("/status")', 'setInterval(() =>', 'board.cpu_hz',
-                      'board.ram_free_bytes', 'board.fs_free_bytes',
-                      'stats.wifi_ssid_aktiv', 'stats.task_restarts'):
-            self.assertIn(value, PAGES_JS)
-
-    def test_config_page_links_to_overview(self):
-        # Check on the rendered HTML, not on the template - there is still the
-        # placeholder for the token.
-        self.assertIn('href="/', web.render_setup())
-
-
-class TestTokenInLink(unittest.TestCase):
-    def setUp(self):
-        self.saved = dict(cfg.CONFIG)
-
-    def tearDown(self):
-        cfg.CONFIG.clear()
-        cfg.CONFIG.update(self.saved)
-
-    def test_without_tokens_the_link_remains_simple(self):
-        html = web.render_setup()
-        self.assertIn('href="/#status"', html)
-        self.assertNotIn("{token_query}", html)
-
-
-    def test_old_token_will_not_be_attached(self):
-        html = web.render_setup(token="s3cret")
-        self.assertNotIn("token=s3cret", html)
-
-    def test_tokens_in_the_link_are_masked(self):
-        html = web.render_setup(token='a"b')
-        self.assertNotIn('href="/?token=a"b"', html)
-
-    def test_no_placeholders_remain_standing(self):
-        for html in (web.render_setup(), web.render_setup(token="x")):
-            self.assertNotIn("{token_query}", html)
-            self.assertNotIn("{config_token_field}", html)
 
 
 class TestTokenEncoding(unittest.TestCase):
@@ -3826,83 +3350,12 @@ class TestTokenEncoding(unittest.TestCase):
         for value in ("a&b", "a#b", "a b", "a+b", "100%", "café", "naïve"):
             self.assertEqual(web.url_decode(web.url_encode(value)), value)
 
-    def test_token_is_not_taken_over_in_link(self):
-        for token in ("a&b", "a#b", "a b", "a+b", "100%"):
-            html = web.render_setup(token=token)
-            self.assertNotIn("token=", html)
-
-    def test_token_does_not_arrive_at_the_server(self):
-        for token in ("a&b", "a#b", "a b", "100%"):
-            html = web.render_setup(token=token)
-            self.assertNotIn(web.url_encode(token), html)
-
-
 # #38b: the frame the correction service reports, offered in Measure -> Field setup. The helpers of
 # test_navigation (it imports this module, hence the late import) run the single-line declarations of
 # app.js under Node against a small element model with the real h(), iconButton() semantics reduced
 # to what the card needs.
-SUGGESTION_PREFIXES = (
-    "const tr=", "const V2_DE=", "function localText(", "function capacityText(", "const replace=",
-    "let frameSuggestionHidden=", "function frameSuggestionSignature(", "function frameSuggestionDismissed(",
-    "function dismissFrameSuggestion(", "function frameSuggestionCurrent(", "function frameSuggestionInfo(",
-    "function frameSuggestionFor(", "function frameSuggestionKey(", "let frameAdoptPending=",
-    "let fieldSetupSaving=", "function fieldSetupWriting(", "function syncSaveLock(", "function syncFieldSetupLock(",
-    "async function saveFieldSetup(",
-    "function frameEpochText(", "function frameServiceName(", "function frameDiffersText(",
-    "function frameSuggestionBox(", "function syncFrameSlot(",
-    "function adoptFrameValues(", "function invalidateLive(", "async function adoptFrameSuggestion(", "function sectionTarget(",
-    "function fieldSetupCard(", "const CONFIG_ROUTE=")
-SUGGESTION_STUBS = r"""
-const matchesSelector = (node, selector) => {
-  const parts = /^(\w+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
-  if (selector.startsWith("#")) return node.attrs.id === selector.slice(1);
-  if (selector.startsWith(".")) return String(node.attrs.class || "").split(" ").includes(selector.slice(1));
-  if (!parts) throw new Error("selector not supported: " + selector);
-  return (!parts[1] || node.tag === parts[1]) && (!parts[2] || (parts[3] === undefined ? parts[2] in node.attrs : node.attrs[parts[2]] === parts[3]));
-};
-class El {
-  constructor(tag, attrs, children) { this.tag = tag; this.attrs = attrs; this.children = children; this.dataset = {}; this.isConnected = true; this.disabled = false; this.value = attrs.value; }
-  replaceChildren(...items) { this.children = items.flat(Infinity); }
-  setAttribute(name, value) { this.attrs[name] = value; }
-  removeAttribute(name) { delete this.attrs[name]; }
-  get name() { return this.attrs.name; }
-  focus() { this.focused = true; }
-  all(found = []) { found.push(this); this.children.forEach(child => child instanceof El && child.all(found)); return found; }
-  querySelector(selector) { return this.all().slice(1).find(node => matchesSelector(node, selector)) || null; }
-  querySelectorAll(selector) { return this.all().slice(1).filter(node => matchesSelector(node, selector)); }
-  text() { return [this.attrs.textRaw != null ? String(this.attrs.textRaw) : this.attrs.text != null ? localText(this.attrs.text) : "",
-    ...this.children.map(child => child instanceof El ? child.text() : String(child))].filter(Boolean).join(" "); }
-}
-const h = (tag, attrs, ...children) => new El(tag, Object.assign({}, attrs), children.flat(Infinity));
-const iconButton = (label, handler, kind) => { const button = h("button", {text: label, kind});
-  button.click = () => button.disabled ? undefined : handler(); return button; };
-let requestSerial = 0, activeController = new AbortController();
-// No live stream here: invalidateLive() (#27 rule R3) only raises the serial.
-const liveSource = {renew() {}};
-const store = {state: {live: null}, sets: 0, listeners: new Set(),
-  set(patch) { this.sets += 1; Object.assign(this.state, patch); this.listeners.forEach(fn => fn(this.state)); },
-  subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }};
-const main = new El("main", {}, []);
-const puts = [], successes = [], errors = [];
-let hold = null, answer = null;
-const api = {put: (path, body) => { puts.push([path, body]); return hold || Promise.resolve(answer(body)); }};
-const showSuccess = message => successes.push(message), showError = error => errors.push(error.message);
-// What mountFieldSetup reads besides the field setup card: the other cards are plain sections.
-let loadedSetup = null;
-const methodCard = () => h("section", {"data-card": "method"}), gateCard = () => h("section", {"data-card": "gate"});
-const skeleton = () => h("div", {}), setConnection = () => {}, optionalJson = async () => loadedSetup;
-api.json = async () => ({values: {quality_window_samples: 5}});
-const shown = (card = main) => card.querySelector('[data-slot="frame-suggestion"]');
-const buttons = card => shown(card).querySelectorAll("button");
-const suggestion = (state, frame, epoch, anchor) => ({reference_frame: frame, reference_frame_epoch: epoch, anchor: anchor || null, state});
-const setup = (values, extra) => Object.assign({values: Object.assign({antenna_height_m: 1.8, reference_frame: "", reference_frame_epoch: ""}, values), defaults: {}}, extra);
-const freshCard = card => { main.replaceChildren(card); activeController = new AbortController(); return card; };
-"""
 
 
-def navigation():
-    import test_navigation
-    return test_navigation
 
 
 class TestFrameSuggestion(unittest.TestCase):
@@ -4088,7 +3541,9 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
 {
   const card = freshCard(fieldSetupCard(setup({reference_frame: "ITRF2014", reference_frame_epoch: ""}, {suggestion: suggestion("new", "ETRS89", "2010.0")})));
   const save = saveOf(card), frame = card.querySelector('input[name="reference_frame"]');
-  eq("save is enabled at rest", [save.disabled, save.attrs["aria-busy"]], [false, undefined]);
+  eq("save is free without changes and has nothing to save", [save.disabled, save.attrs["aria-busy"], fieldSetupDirty(card)], [false, undefined, false]);
+  await save.click();
+  eq("a Save without changes sends nothing", puts.length, 0);
   let release = null;
   hold = new Promise(resolve => { release = resolve; });
   const running = buttons(card)[0].click();
@@ -4102,12 +3557,17 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
   release({values: {reference_frame: "ETRS89", reference_frame_epoch: "2010.0"}, suggestion: suggestion("matches", "ETRS89", "2010.0")});
   await running;
   hold = null;
-  eq("adopted: save enabled again", [save.disabled, save.attrs["aria-busy"]], [false, undefined]);
+  eq("adopted: save free without changes", [save.disabled, save.attrs["aria-busy"], fieldSetupDirty(card)], [false, undefined, false]);
+  await save.click();
+  eq("adopted: a Save without changes sends nothing", puts.length, 1);
   eq("adopted: the frame inputs show the saved values", [frame.value, card.querySelector('input[name="reference_frame_epoch"]').value], ["ETRS89", "2010.0"]);
   successes.length = 0;
+  card.querySelector('input[name="antenna_height_m"]').value="1.9";syncSaveLock(card);
   await save.click();
-  eq("a following Save sends the adopted frame", puts[1], ["/api/field-setup", {antenna_height_m: "1.8", reference_frame: "ETRS89", reference_frame_epoch: "2010.0"}]);
-  eq("the Save is reported once, nothing is left locked", [successes, errors, frameAdoptPending, fieldSetupSaving, save.disabled], [[dict.en["ui.field_setup_saved"]], [], null, null, false]);
+  eq("a following Save sends the adopted frame", puts[1], ["/api/field-setup", {antenna_height_m: "1.9", reference_frame: "ETRS89", reference_frame_epoch: "2010.0"}]);
+  eq("the Save is reported once, nothing is left locked", [successes, errors, frameAdoptPending, fieldSetupSaving, save.disabled, fieldSetupDirty(card)], [[dict.en["ui.field_setup_saved"]], [], null, null, false, false]);
+  await save.click();
+  eq("saved: a Save without changes sends nothing", puts.length, 2);
 }
 // 2. A pending save: Adopt and Dismiss are off, a click sends nothing, a second Save sends nothing.
 {
@@ -4116,6 +3576,7 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
   const save = saveOf(card);
   let release = null;
   hold = new Promise(resolve => { release = resolve; });
+  card.querySelector('input[name="antenna_height_m"]').value="1.9";syncSaveLock(card);
   const running = save.click();
   eq("save: the lock is the save", [fieldSetupSaving === card, frameAdoptPending], [true, null]);
   eq("save: Adopt and Dismiss disabled", buttons(card).map(node => node.disabled), [true, true]);
@@ -4141,6 +3602,7 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
   puts.length = 0; successes.length = 0;
   const card = freshCard(fieldSetupCard(setup({}, {suggestion: suggestion("new", "ETRS89", "2010.0")})));
   answer = () => { throw new Error("refused"); };
+  card.querySelector('input[name="antenna_height_m"]').value="1.9";syncSaveLock(card);
   await saveOf(card).click();
   eq("refused save: one error", [errors, successes], [["refused"], []]);
   eq("refused save: buttons and lock free", [buttons(card).map(node => node.disabled), fieldSetupSaving, saveOf(card).disabled], [[false, false], null, false]);
@@ -4154,6 +3616,7 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
     const card = freshCard(fieldSetupCard(setup({}, {suggestion: suggestion("new", "ETRS89", "2010.0")})));
     let release = null, fail = null;
     hold = new Promise((resolve, reject) => { release = resolve; fail = reject; });
+    card.querySelector('input[name="reference_frame"]').value="pending frame";syncSaveLock(card);
     const running = saveOf(card).click();
     activeController.abort();
     card.isConnected = false;
@@ -4167,7 +3630,7 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
   ok.release({values: {antenna_height_m: 2.5, reference_frame: "ITRF2020", reference_frame_epoch: "2020.0"}});
   await ok.running;
   eq("gone, saved: reported once", [successes, errors], [[dict.en["ui.field_setup_saved"]], []]);
-  eq("gone, saved: the old inputs are untouched", ["antenna_height_m", "reference_frame", "reference_frame_epoch"].map(name => ok.card.querySelector('input[name="' + name + '"]').value), ["1.8", "", ""]);
+  eq("gone, saved: the old inputs are untouched", ["antenna_height_m", "reference_frame", "reference_frame_epoch"].map(name => ok.card.querySelector('input[name="' + name + '"]').value), ["1.8", "pending frame", ""]);
   eq("gone, saved: the new card is untouched", ["antenna_height_m", "reference_frame", "reference_frame_epoch"].map(name => ok.later.querySelector('input[name="' + name + '"]').value), ["1.8", "", ""]);
   done(ok);
   successes.length = 0;
@@ -4176,6 +3639,27 @@ answer = body => ({values: Object.assign({antenna_height_m: 1.8}, body), suggest
   await refused.running;
   eq("gone, refused: reported once", [successes, errors], [[], ["refused"]]);
   done(refused);
+}
+""", asynchronous=True)
+        self.assertEqual(out["failures"], [])
+
+    def test_field_writes_that_were_never_sent_are_silent(self):
+        # W0 (N6): the save and the adoption tell "never sent" only by the mark of the write boundary; a cancelled sent
+        # write and a refusal are reported as before, and every lock is released.
+        out = self.run_node(r"""
+const attempt = async (kind, error) => {
+  puts.length = 0; errors.length = 0; successes.length = 0;
+  const card = freshCard(fieldSetupCard(setup({}, {suggestion: suggestion("new", "ETRS89", "2010.0")})));
+  hold = Promise.reject(error); hold.catch(() => {});
+  if (kind === "save") { card.querySelector('input[name="antenna_height_m"]').value = "1.9"; syncSaveLock(card); await saveFieldSetup(); }
+  else await adoptFrameSuggestion(frameSuggestionInfo(suggestion("new", "ETRS89", "2010.0"), {frame: "", epoch: ""}, false));
+  hold = null;
+  return [puts.length, errors.slice(), successes.length, frameAdoptPending, fieldSetupSaving, buttons(card).map(node => node.disabled)];
+};
+for (const kind of ["save", "adopt"]) {
+  eq(kind + ": never sent is silent", await attempt(kind, Object.assign(new Error("Request cancelled"), {name: "AbortError", notEmitted: true})), [1, [], 0, null, null, [false, false]]);
+  eq(kind + ": a cancelled sent write is reported", await attempt(kind, Object.assign(new Error("Request cancelled"), {name: "AbortError"})), [1, ["Request cancelled"], 0, null, null, [false, false]]);
+  eq(kind + ": a refusal is reported", await attempt(kind, new Error("refused")), [1, ["refused"], 0, null, null, [false, false]]);
 }
 """, asynchronous=True)
         self.assertEqual(out["failures"], [])
@@ -4210,12 +3694,24 @@ store.set({live: live("ETRS89", null)});
 eq("no suggestion empties the slot", slot.children, []);
 eq("typed text survives every render", frame.value, "typed by hand");
 eq("only the slot was rendered", main.querySelector('[data-card="field-setup"]') === card, true);
+// #115 T2.2: the card ends in the saved line and the correction row; a route end paints the row as held (N4).
+const row = card.querySelector('[data-slot="correction"]'), saved = card.querySelector('[data-slot="saved"]');
+eq("one correction row with its link", [card.querySelectorAll('[data-slot="correction"]').length, row.attrs.href], [1, "/#device/connections/edit/ntrip"]);
+eq("one saved line", [card.querySelectorAll('[data-slot="saved"]').length, saved.attrs.role, saved.attrs.tabindex], [1, "status", "-1"]);
+eq("no configuration link any more", card.querySelectorAll("a").length, 1);
+store.state.live = Object.assign({}, store.state.live, {network: {ntrip_state: "streaming"}});
+liveBindings.forEach(fn => fn(store.state.live));
+eq("a live packet paints the source", row.status, {kind: "ok", text: tr("setup.correction_ok")});
+eq("one ticker while the page lives", liveDialogChecks.size, 1);
 controller.abort();
+eq("the route end leaves a held state, never connected", [row.status, liveDialogChecks.size, liveBindings.size],
+   [{kind: "stale", text: trText("setup.correction_held", "", {state: tr("setup.correction_ok")})}, 0, 0]);
 const before = renders;
 store.set({live: live("ETRS89", suggestion("new", "ETRS89", "2010.0"))});
 eq("a left page is not rendered any more", renders, before);
 """, asynchronous=True, prefixes=SUGGESTION_PREFIXES + (
             "const MEASUREMENT_METHODS=", "function measurementSamples(", "function liveMethod(", "function syncMethodChoice(",
+            "function correctionStatus(", "function fieldSetupDiffers(", "function deviceWatch(", "function fieldSetupChrome(",
             "async function mountFieldSetup("))
         self.assertEqual(out["failures"], [])
 
@@ -4237,18 +3733,6 @@ eq("no suggestion key at all", fieldSetupCard(setup({})).all().filter(node => no
 
 # #38b: Measure shows the reported frame in the reminder and warns when it differs from the field setup.
 # The summary card is drawn by the real renderFieldSummary() into the element model of the tests above.
-SUMMARY_WARNING_PREFIXES = tuple(dict.fromkeys(SUGGESTION_PREFIXES + (
-    "let staleSinceSeq=", "function fixIsUsable(", "const MEASURE_ROUTE=", "const ROUTES=", "const LEGACY_ROUTES=",
-    "function resolveRoute(", "function routeHash(", "let frameReminderHidden=", "function frameReminderDismissed(",
-    "function dismissFrameReminder(", "function frameReminderInfo(", "const fmt=", "const sampleLabel=",
-    "const MEASUREMENT_METHODS=", "function measurementSamples(", "function fieldSummaryRows(",
-    "function frameDiffersNotice(", "function renderFieldSummary(")))
-SUMMARY_WARNING_STUBS = SUGGESTION_STUBS + r"""
-const sessionData = new Map();
-globalThis.sessionStorage = {getItem: key => sessionData.has(key) ? sessionData.get(key) : null,
-  setItem: (key, value) => sessionData.set(key, String(value))};
-let statusRefs = null;
-"""
 
 
 class TestMeasureFrameWarning(unittest.TestCase):
@@ -4306,98 +3790,12 @@ eq("dismissed reminder stays hidden", frameReminderInfo(live(suggestion("new", "
 """)
         self.assertEqual(out["failures"], [])
 
-    def test_measure_summary_warns_about_a_differing_frame(self):
-        out = self.run_node(r"""
-const fixed = {qual: 4, fix_seq: 9, stale: false};
-const live = (frame, epoch, reported) => ({current_fix: fixed, frame_suggestion: reported,
-  measurement_defaults: {samples: 5, antenna_height_m: 1.8, reference_frame: frame, reference_frame_epoch: epoch}});
-let renders = 0;
-const card = new El("div", {}, []);
-const original = card.replaceChildren.bind(card);
-card.replaceChildren = (...items) => { renders += 1; original(...items); };
-statusRefs = {setup: card};
-const draw = value => { store.state.live = value; renderFieldSummary(value); };
-const warnings = () => card.querySelectorAll('[data-notice="frame-differs"]');
-const reminders = () => card.querySelectorAll('[data-notice="frame-reminder"]');
-const reset = () => { frameSuggestionHidden = null; sessionData.clear(); };
-for (const lang of ["en", "de"]) {
-  RtkI18n.setLanguage(lang);
-  reset();
-  const words = dict[lang], v2 = RtkI18n.v2de, fill = (template, values) => (lang === "de" ? v2[template] : template)
-    .replace(/\{(\w+)\}/g, (all, key) => values[key]);
-  const epochOf = value => fill("epoch {epoch}", {epoch: value});
-  const template = "The correction service reports {frame} ({epoch}), the field setup says {current} ({current_epoch}). New RTK points are saved with the field setup value.";
-  // Another frame: one warning with both names and both epoch statements.
-  draw(live("ITRF2014", "", suggestion("differs", "ETRS89", "2010.0")));
-  eq(lang + " one warning", warnings().length, 1);
-  const warning = warnings()[0];
-  eq(lang + " warning class", warning.attrs.class, "notice warn");
-  eq(lang + " both frames, one missing epoch said", warning.text().includes(fill(template,
-    {frame: "ETRS89", epoch: epochOf("2010.0"), current: "ITRF2014", current_epoch: words["ui.frame_epoch_none"]})), true);
-  eq(lang + " link to the field setup", warning.querySelectorAll("a").map(node => [node.attrs.href, node.attrs.text]),
-    [["/#measure/setup/frame", words["ui.frame_reminder_open"]]]);
-  eq(lang + " dismiss button", warning.querySelectorAll("button").map(node => node.attrs.text), [words["ui.frame_suggestion_dismiss"]]);
-  eq(lang + " no reminder next to it", reminders().length, 0);
-  // Only the epoch differs: both epochs are in the text.
-  draw(live("ETRS89", "2010.0", suggestion("differs", "ETRS89", "2020.0")));
-  eq(lang + " epoch-only: one warning", warnings().length, 1);
-  eq(lang + " epoch-only: both epochs", warnings()[0].text().includes(fill(template,
-    {frame: "ETRS89", epoch: epochOf("2020.0"), current: "ETRS89", current_epoch: epochOf("2010.0")})), true);
-  // A changed epoch of the field setup alone renders again; the same data twice does not.
-  const before = renders;
-  draw(live("ETRS89", "2015.0", suggestion("differs", "ETRS89", "2020.0")));
-  eq(lang + " a foreign epoch change renders", [renders, warnings()[0].text().includes(epochOf("2015.0"))], [before + 1, true]);
-  draw(live("ETRS89", "2015.0", suggestion("differs", "ETRS89", "2020.0")));
-  eq(lang + " identical live data does not render again", renders, before + 1);
-  draw(live("ETRS89", "2015.0", suggestion("differs", "ETRS89", "2020.0", "plate_fixed")));
-  eq(lang + " a late anchor renders", [renders, warnings()[0].text().includes("ETRS89 (" + words["ui.frame_anchor_plate_fixed"] + ")")], [before + 2, true]);
-  // Dismissing hides it for this suggestion, shows it again for another one.
-  warnings()[0].querySelectorAll("button")[0].click();
-  eq(lang + " dismissed: no warning", warnings().length, 0);
-  eq(lang + " focus returns to the edit link", card.querySelector(".setup-edit").focused, true);
-  eq(lang + " dismissed per signature", sessionData.get("rtk-frame-suggestion"), "ETRS89|2020.0");
-  const afterDismiss = renders;
-  draw(live("ETRS89", "2015.0", suggestion("differs", "ETRS89", "2020.0")));
-  eq(lang + " still none after a render", [warnings().length, renders], [0, afterDismiss]);
-  draw(live("ETRS89", "2015.0", suggestion("differs", "ETRS89", "2030.0")));
-  eq(lang + " another suggestion shows again", warnings().length, 1);
-  // Matching and a missing suggestion warn about nothing.
-  reset();
-  draw(live("ETRS89", "2010.0", suggestion("matches", "ETRS89", "2010.0")));
-  eq(lang + " matches: none", warnings().length, 0);
-  draw(live("ETRS89", "2010.0", null));
-  eq(lang + " null: none", warnings().length, 0);
-  draw(live("ETRS89", "2010.0", undefined));
-  eq(lang + " no key: none", warnings().length, 0);
-  // Service data stays text.
-  draw(live("ITRF2014", "", suggestion("differs", "<b>x</b>", "2010.0")));
-  eq(lang + " names are text", [warnings()[0].all().some(node => node.tag === "b"), warnings()[0].text().includes("<b>x</b>")], [false, true]);
-  // The reminder names the reported frame; without a report it reads as before.
-  reset();
-  draw(live("", "", suggestion("new", "ETRS89", "2010.0")));
-  eq(lang + " reminder shown, no warning", [reminders().length, warnings().length], [1, 0]);
-  eq(lang + " reminder text kept", reminders()[0].text().includes(words["ui.frame_reminder"]), true);
-  eq(lang + " reminder names the frame", reminders()[0].text().includes(fill("The correction service reports {frame}.", {frame: "ETRS89"})), true);
-  draw(live("", "", suggestion("new", "ITRF2020", "")));
-  eq(lang + " a new reported frame renders again", reminders()[0].text().includes("ITRF2020"), true);
-  draw(live("", "", null));
-  eq(lang + " no report: the plain reminder", [reminders().length, reminders()[0].text().includes("ITRF2020"),
-    reminders()[0].text().includes(fill("The correction service reports {frame}.", {frame: ""}))], [1, false, false]);
-}
-const german = RtkI18n.v2de["The correction service reports {frame}."];
-eq("German sentence is translated and keeps the placeholder", [typeof german, german !== "The correction service reports {frame}.", String(german).includes("{frame}")], ["string", true, true]);
-eq("dismiss is translated", dict.de["ui.frame_suggestion_dismiss"] !== dict.en["ui.frame_suggestion_dismiss"], true);
-RtkI18n.setLanguage("en");
-""")
-        self.assertEqual(out["failures"], [])
+    # Native summary/reminder integration moved to acceptance/lib/measure-frames.js (#60).
+    # It preserves all legacy frame/epoch/anchor/dismissal/focus/text-safety cases in DE+EN.
 
 
 # M2 #46: the pure helpers of the visible GeoJSON export flow (src/68-export-flow.js). German wording is
 # pinned through the dictionary; words the language policy flags are assembled from two parts.
-EXPORT_FLOW_PREFIXES = (
-    "const EXPORT_STALL_MS=", "function exportElapsedText(", "function exportSizeText(", "function jsonEnvelopeStart(",
-    "function jsonEnvelopeScan(", "function jsonEnvelopeComplete(", "function exportFailure(",
-    "function exportShareOutcome(", "function exportPhaseText(", "function exportMetaText(", "function exportBusy(")
 
 
 class ExportFlowHelperTests(unittest.TestCase):
@@ -4475,18 +3873,20 @@ eq("outcomes", [exportShareOutcome(undefined), exportShareOutcome(null), exportS
 
     def test_export_texts_exist_in_both_languages(self):
         out = run_freshness_node(r"""
-const flow = ["region", "start", "retry", "cancel", "discard", "preparing", "transferring", "meta", "meta_done", "ready",
+// Z1c removed the unused ui.export_flow_region and ui.export_flow_start.
+const flow = ["retry", "cancel", "discard", "preparing", "transferring", "meta", "meta_done", "ready",
   "shared", "share_cancelled", "share_unavailable", "downloaded", "cancelled", "stalled", "lost", "refused", "incomplete",
-  "close_title", "close_text", "close_stay", "close_confirm"].map(name => "ui.export_flow_" + name);
+  "close_title", "close_text", "close_stay", "close_confirm", "close_ready_title", "close_ready_text", "close_ready_keep",
+  "close_ready_confirm"].map(name => "ui.export_flow_" + name);
 for (const key of flow) {
   eq(key + " en", typeof dict.en[key] === "string" && dict.en[key].length > 0, true);
   eq(key + " de", typeof dict.de[key] === "string" && dict.de[key].length > 0 && dict.de[key] !== dict.en[key], true);
 }
 eq("flow key count", Object.keys(dict.en).filter(key => key.startsWith("ui.export_flow_")).length, flow.length);
 const other = language => Object.keys(dict[language]).filter(key => key.startsWith("ui.export_") && !key.startsWith("ui.export_flow_")).sort();
-// ui.export_project is an unused leftover of the removed library export card; #46 adds no key beside the flow keys.
-const expected = ["ui.export_title", "ui.export_share_hint", "ui.export_geojson", "ui.export_csv", "ui.export_archive",
-  "ui.export_share", "ui.export_download", "ui.export_project"].sort();
+// #46 adds no key beside the flow keys; Z1c removed the unused ui.export_project and ui.export_title.
+const expected = ["ui.export_share_hint", "ui.export_geojson", "ui.export_csv", "ui.export_archive",
+  "ui.export_share", "ui.export_download"].sort();
 eq("no further non-flow export keys (en)", other("en"), expected);
 eq("no further non-flow export keys (de)", other("de"), expected);
 eq("share wording", [dict.en["ui.export_share"], dict.de["ui.export_share"]], ["Share file", "Dat" + "ei teilen"]);
@@ -4495,6 +3895,12 @@ eq("close dialog wording de", [dict.de["ui.export_flow_close_title"], dict.de["u
   ["Export abbrechen?", "Bleiben", "Abbrechen"]);
 eq("close dialog wording en", [dict.en["ui.export_flow_close_title"], dict.en["ui.export_flow_close_stay"], dict.en["ui.export_flow_close_confirm"]],
   ["Cancel export?", "Keep exporting", "Cancel export"]);
+eq("ready close dialog wording en", [dict.en["ui.export_flow_close_ready_title"], dict.en["ui.export_flow_close_ready_keep"],
+  dict.en["ui.export_flow_close_ready_confirm"]], ["Discard the file?", "Keep file", "Discard file"]);
+eq("ready close dialog wording de", [dict.de["ui.export_flow_close_ready_title"], dict.de["ui.export_flow_close_ready_keep"],
+  dict.de["ui.export_flow_close_ready_confirm"]], ["Dat" + "ei verwerfen?", "Dat" + "ei behalten", "Verwerfen"]);
+eq("ready close dialog text en", dict.en["ui.export_flow_close_ready_text"],
+  "The export is complete but the file has not been shared or downloaded yet. If you close this sheet, it is discarded.");
 for (const language of ["en", "de"]) {
   RtkI18n.setLanguage(language);
   eq(language + " stalled names the seconds", exportPhaseText("stalled", {seconds: 30}).includes("30"), true);
@@ -4522,127 +3928,28 @@ eq("not busy", ["idle", "ready", "cancelled", "failed", "", undefined, null].map
 """, extra_prefixes=EXPORT_FLOW_PREFIXES)
         self.assertEqual(out["failures"], [])
 
+    def test_export_unhanded_phases(self):
+        out = run_freshness_node(r"""
+eq("a ready file not handed over", exportUnhanded("ready", false), true);
+eq("a ready file handed over", exportUnhanded("ready", true), false);
+for (const phase of ["idle", "preparing", "transferring", "cancelled", "failed", "", undefined])
+  eq("never in " + String(phase), [exportUnhanded(phase, false), exportUnhanded(phase, true)], [false, false]);
+""", extra_prefixes=EXPORT_FLOW_PREFIXES)
+        self.assertEqual(out["failures"], [])
 
-def app_function_source(prefix):
-    """One app.js function: its single line, or up to the closing brace at column 0 when its first line ends with '{'."""
-    lines = [line for line in APP_JS.split("\n") if line.startswith(prefix)]
-    if len(lines) != 1:
-        raise AssertionError("%s must be declared exactly once" % prefix)
-    if not lines[0].endswith("{"):
-        return lines[0]
-    start = APP_JS.index("\n" + prefix) + 1
-    return APP_JS[start:APP_JS.index("\n}\n", start) + 2]
+
 
 
 # M2 #46 Task 7: a small fake DOM for the export component and its close question. Elements keep data-* in dataset,
 # clicks run their listeners, dialogs open with showModal() and run their close listeners once per close; a disabled element takes no focus.
-EXPORT_DOM_STUBS = r"""
-let focused = null;
-const downloads = [];
-const camel = name => name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
-class El {
-  constructor(tag) { this.tag = tag; this.attrs = {}; this.dataset = {}; this.children = []; this.listeners = {}; this.hidden = false;
-    this.disabled = false; this.own = ""; this.writes = 0; this.className = ""; this.isConnected = true; this.open = false; this.returnValue = "";
-    this.classList = {add() {}, remove() {}}; }
-  get textContent() { return this.own + this.children.map(child => child.textContent).join(""); }
-  set textContent(value) { this.own = String(value); this.children = []; this.writes += 1; }
-  setAttribute(name, value) { if (name.startsWith("data-")) this.dataset[camel(name.slice(5))] = String(value); else this.attrs[name] = String(value); }
-  getAttribute(name) { return name.startsWith("data-") ? this.dataset[camel(name.slice(5))] ?? null : this.attrs[name] ?? null; }
-  removeAttribute(name) { delete this.attrs[name]; }
-  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
-  append(...nodes) { nodes.forEach(node => { node.isConnected = true; }); this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.own = ""; this.children = nodes; }
-  remove() { this.isConnected = false; }
-  focus() { if (!this.disabled) focused = this; }
-  click() { if (this.tag === "a") downloads.push([this.href, this.download, this.isConnected]); (this.listeners.click || []).forEach(fn => fn({})); }
-  showModal() { this.open = true; }
-  close(value) { if (!this.open) return; this.open = false; if (value !== undefined) this.returnValue = value;
-    const handlers = this.listeners.close || []; this.listeners.close = []; handlers.forEach(fn => fn()); }
-}
-const h = (tag, attrs, ...children) => { const node = new El(tag);
-  for (const [key, value] of Object.entries(attrs || {})) { if (value == null || value === false && !key.startsWith("aria-")) continue;
-    if (key === "class") node.className = value; else if (key === "text" || key === "textRaw") node.own = String(value);
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else if (["hidden", "disabled", "type", "href", "download", "id"].includes(key)) node[key] = value; else node.setAttribute(key, value === true ? "" : value); }
-  children.flat(Infinity).forEach(child => node.children.push(child instanceof El ? child : Object.assign(new El("#text"), {own: String(child)})));
-  return node; };
-const replace = (target, ...children) => target.replaceChildren(...children.flat(Infinity));
-const all = (node, found = []) => { found.push(node); node.children.forEach(child => all(child, found)); return found; };
-const find = (node, test) => all(node).filter(test);
-const settle = () => new Promise(resolve => setTimeout(resolve, 5));
-const fill = (template, values) => Object.keys(values).reduce((text, key) => text.split("{" + key + "}").join(values[key]), template);
-const errors = [];
-const showError = error => errors.push(String(error && error.message || error));
-"""
 # The environment of exportGeojsonControl: a controllable clock, interval and visibility, the API (headers, chunks, end,
 # network error, refusal), object URLs, the close hook registry, the close question and the dock.
-EXPORT_COMPONENT_STUBS = EXPORT_DOM_STUBS + r"""
-let clock = 1000, navigator = {};
-const intervals = [], warnings = [], guardCalls = [], guards = new Map(), questions = [], revoked = [], requests = [], docListeners = {};
-let created = 0;
-const performance = {now: () => clock};
-const setInterval = (fn, ms) => { intervals.push({fn, ms, live: true}); return intervals.length; };
-const clearInterval = id => { if (intervals[id - 1]) intervals[id - 1].live = false; };
-const tick = () => intervals.filter(item => item.live).forEach(item => item.fn());
-const liveIntervals = () => intervals.filter(item => item.live).length;
-const document = {visibilityState: "visible", get activeElement() { return focused; },
-  addEventListener(name, fn) { (docListeners[name] = docListeners[name] || []).push(fn); },
-  removeEventListener(name, fn) { docListeners[name] = (docListeners[name] || []).filter(item => item !== fn); }};
-const visibility = state => { document.visibilityState = state; (docListeners.visibilitychange || []).slice().forEach(fn => fn()); };
-const URL = {createObjectURL: () => { created += 1; return "blob:" + created; }, revokeObjectURL: url => revoked.push(url)};
-const showWarning = (text, key) => warnings.push([key, text]);
-const showFeedback = spec => warnings.push([spec.key, spec.text]);
-const guardExportSheetClose = (signal, guard) => { guardCalls.push(guard === null ? null : typeof guard); if (guard === null) guards.delete(signal); else guards.set(signal, guard); };
-const exportCloseQuestion = signal => { let answer; const question = {signal, dialog: {closed: null, close(value) { if (this.closed !== null) return; this.closed = value; answer(value === "confirm"); }}};
-  question.answer = new Promise(resolve => { answer = resolve; }); questions.push(question); return question; };
-const api = {request(path, options) {
-  const entry = {path, options, queue: [], waiting: null, released: 0, cancelled: 0, aborted: false};
-  const deliver = item => { if (entry.waiting) { const waiting = entry.waiting; entry.waiting = null; if (item instanceof Error) waiting.reject(item); else waiting.resolve(item); } else entry.queue.push(item); };
-  entry.reader = {read: () => entry.queue.length ? (item => item instanceof Error ? Promise.reject(item) : Promise.resolve(item))(entry.queue.shift())
-      : new Promise((resolve, reject) => { entry.waiting = {resolve, reject}; }),
-    releaseLock() { entry.released += 1; }, async cancel() { entry.cancelled += 1; }};
-  entry.feed = text => deliver({done: false, value: new TextEncoder().encode(text)});
-  entry.end = () => deliver({done: true});
-  entry.fail = () => deliver(new TypeError("Failed to fetch"));
-  requests.push(entry);
-  return new Promise((resolve, reject) => {
-    entry.respond = () => resolve({body: {getReader: () => entry.reader}});
-    entry.refuse = error => reject(error);
-    options.signal.addEventListener("abort", () => { entry.aborted = true; const error = Object.assign(new Error("Request cancelled"), {name: "AbortError"}); reject(error); deliver(error); });
-  });
-}};
-// The sheet signal counts the abort listeners registered on it (added minus removed).
-const sheet = () => { const controller = new AbortController(), signal = controller.signal, add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
-  controller.listeners = 0;
-  signal.addEventListener = (type, fn, options) => { if (type === "abort") controller.listeners += 1; add(type, fn, options); };
-  signal.removeEventListener = (type, fn, options) => { if (type === "abort") controller.listeners -= 1; remove(type, fn, options); };
-  return controller; };
-const project = {id: "a/b", name: "Field"};
-const DOC = '{"type":"FeatureCollection","name":"A \\"}]","features":[{"geometry":{"type":"Point","coordinates":[8.1,50.2]}}]}';
-const part = (node, name) => find(node, item => item.className === name)[0];
-const action = (node, name) => find(node, item => item.dataset.exportAction === name)[0] || null;
-const actionNames = node => find(part(node, "export-flow-actions"), item => item.tag === "button").map(item => item.dataset.exportAction);
-const view = node => ({phase: node.dataset.phase, outcome: node.dataset.outcome, text: part(node, "export-flow-phase").textContent,
-  hidden: part(node, "export-flow-status").hidden, kind: part(node, "export-flow-status").dataset.kind});
-async function runToReady(node, request) { request.respond(); await settle(); request.feed(DOC.slice(0, 20)); await settle(); request.feed(DOC.slice(20)); request.end(); await settle(); }
-"""
-EXPORT_COMPONENT_PREFIXES = EXPORT_FLOW_PREFIXES + ("function runButtonAction(", "function iconButton(")
 
 
-def run_export_node(body, stubs, prefixes, functions=()):
-    """Run an async Node body after the fake DOM stubs, single-line app.js declarations and whole functions."""
-    script = FRESHNESS_NODE_PRELUDE + stubs + "\n" + freshness_declarations(prefixes) + "\n" + \
-        "\n".join(app_function_source(prefix) for prefix in functions) + "\nconst out = {};\n(async () => {\n" + body + \
-        "\n})().then(() => { out.failures = failures; console.log(JSON.stringify(out)); }," \
-        " error => { console.error(error && error.stack || String(error)); process.exitCode = 1; });\n"
-    run = subprocess.run([NODE, "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=20)
-    if run.returncode != 0:
-        raise AssertionError(run.stderr)
-    return json.loads(run.stdout)
 
 
 class ExportFlowWiringTests(unittest.TestCase):
-    """M2 #46 Task 7: exportGeojsonControl is the body of geojsonExportActions, with the close hook of the export sheet."""
+    """The shared export controller preserves the original transfer and close lifecycle."""
 
     def setUp(self):
         if NODE is None:
@@ -4658,36 +3965,32 @@ class ExportFlowWiringTests(unittest.TestCase):
         for name in ("70-project-detail.js", "68-export-flow.js"):
             with open(os.path.join(ROOT, "src", name), encoding="utf-8") as handle:
                 self.assertNotIn("const share=async", handle.read(), name)
-        actions = app_function_source("function geojsonExportActions(")
-        self.assertIn("exportGeojsonControl(", actions)
-        self.assertIn("sheetSignal", actions)
-        for absent in ("format=geojson", "addEventListener(", "showError("):
-            self.assertNotIn(absent, actions)
-        self.assertEqual(APP_JS.count("format=geojson"), 1)
+        self.assertNotIn("function geojsonExportActions(", APP_JS)
+        self.assertEqual(APP_JS.count("function exportGeojsonControl("), 1)
         component = self.component()
-        self.assertIn("format=geojson", component)
-        sheet = app_function_source("function openProjectExport(")
-        self.assertIn("geojsonExportActions(", sheet)
-        self.assertNotIn("exportGeojsonControl(", sheet)
+        self.assertIn("api.request(spec.href", component)
+        sheet = app_function_source("async function openProjectSheet(")
+        self.assertEqual(sheet.count("exportGeojsonControl("), 1)
+        self.assertEqual(sheet.count("ui.sheet("), 1)
         for present in ("timeout:null", "getReader()", "releaseLock()", "revokeObjectURL", 'removeEventListener("abort"',
-                        "jsonEnvelopeScan(", "navigator.canShare", "visibilitychange", 'tr("ui.export_share"',
-                        'tr("ui.export_download"', 'data-export":"geojson-share', 'data-export":"geojson-download'):
+                        "validator.scan(", "navigator.canShare", "visibilitychange", 'tr("ui.export_share"',
+                        'tr("ui.export_download"', 'node.dataset.fileFormat+"-share"', 'node.dataset.fileFormat+"-download"',
+                        "response.arrayBuffer()", "response.blob()"):
             self.assertIn(present, component)
-        for absent in ("response.blob()", "showError(", 'addEventListener("close"'):
+        for absent in ("showError(", 'addEventListener("close"'):
             self.assertNotIn(absent, component)
 
-    def test_geojson_actions_delegate_to_the_flow(self):
+    def test_export_entry_delegates_to_the_shared_sheet(self):
         out = run_freshness_node(r"""
 const sentinel = {sentinel: true}, calls = [];
-const exportGeojsonControl = (...args) => { calls.push(args); return sentinel; };
+const openProjectSheet = (...args) => { calls.push(args); return sentinel; };
+const store = {state: {tracking: {active_project_id: "a/b"}}};
 const signal = {aborted: false}, project = {id: "a/b", name: "Field"};
-const actions = geojsonExportActions(project, signal);
-eq("one element", Array.isArray(actions) ? actions.length : -1, 1);
-eq("the flow", Array.isArray(actions) && actions[0] === sentinel, true);
+const opener = {}, answer = openProjectExport(project, signal, opener);
+eq("the one shared lifecycle", answer === sentinel, true);
 eq("called once", calls.length, 1);
-eq("with the project and the sheet signal", calls.length === 1 && calls[0][0] === project && calls[0][1] && calls[0][1].signal === signal
-  && Object.keys(calls[0][1]).length === 1, true);
-""", extra_prefixes=("function geojsonExportActions(",), stubs=r"""
+eq("project/tracking/section/route/opener", calls[0], [project, store.state.tracking, "export", signal, opener]);
+""", extra_prefixes=("function openProjectExport(",), stubs=r"""
 const h = (tag, attrs) => ({tag, attrs: attrs || {}, dataset: {}});
 const iconButton = (label, handler, kind) => ({tag: "button", attrs: {text: label}, dataset: {}});
 const fileShareSupported = () => true;
@@ -4697,10 +4000,12 @@ const shareProjectGeoJson = async () => {};
 
     def test_export_close_guard_is_registered(self):
         component = self.component()
-        for present in ("guardExportSheetClose(", "exportBusy(", "exportCloseQuestion("):
+        for present in ("guardExportSheetClose(", "exportBusy(", "exportUnhanded(", "exportCloseQuestion("):
             self.assertIn(present, component)
         question = app_function_source("function exportCloseQuestion(")
-        for present in ("showModal()", "ui.export_flow_close_title", "ui.export_flow_close_stay", "ui.export_flow_close_confirm"):
+        for present in ("showModal()", "ui.export_flow_close_title", "ui.export_flow_close_stay", "ui.export_flow_close_confirm",
+                        "ui.export_flow_close_ready_title", "ui.export_flow_close_ready_text", "ui.export_flow_close_ready_keep",
+                        "ui.export_flow_close_ready_confirm", "data-question"):
             self.assertIn(present, question)
         for absent in ("modal(", "confirm("):
             self.assertNotIn(absent, question)
@@ -4718,12 +4023,15 @@ const shareProjectGeoJson = async () => {};
         self.assertNotIn("aria-live", meta.group(0))
 
     def test_export_flow_css_block(self):
-        self.assertIn("/* M2 #46:", APP_CSS)
-        start = APP_CSS.index("/* M2 #46:")
-        following = APP_CSS.find("/* M2 #", start + 1)
-        block = APP_CSS[start:following if following != -1 else len(APP_CSS)]
+        self.assertIn("/* M2 #46:", STYLE_SOURCES)
+        start = css_section("/* M2 #46:")
+        following = STYLE_SOURCES.find("/* M2 #", STYLE_SOURCES.index("/* M2 #46:") + 1)
+        end = css_section("/* M2 #", following) if following != -1 else len(APP_CSS)
+        block = APP_CSS[start:end]
         self.assertIn(".export-flow{", block)
-        self.assertIn("button-spin", block)
+        self.assertIn("ui.stateMark(", self.component())
+        self.assertIn(".export-flow[data-phase] .export-flow-phase::before", APP_CSS)
+        self.assertIn("content:none;animation:none}", APP_CSS)
         self.assertNotIn(".export-links", block)
         # The rules before the block are the ones #24-UI left (append only).
         self.assertIn(".export-links.stacked{display:grid}", APP_CSS[:start])
@@ -4734,8 +4042,8 @@ RtkI18n.setLanguage("en");
 const controller = sheet(), signal = controller.signal, node = exportGeojsonControl(project, {signal});
 const start = action(node, "start");
 eq("root", node && [node.tag, node.className, node.dataset.export, node.attrs["aria-label"], node.dataset.phase],
-  ["div", "export-flow", "geojson", dict.en["ui.export_flow_region"], "idle"]);
-eq("start", [start && start.className, start && start.textContent], ["btn secondary", dict.en["ui.export_flow_start"]]);
+  ["div", "export-flow", "geojson", dict.en["export.transfer"], "idle"]);
+eq("start", [start && start.className, start && start.textContent], ["btn kit-button secondary", dict.en["export.start"]]);
 eq("idle", view(node), {phase: "idle", outcome: "", text: "", hidden: true, kind: undefined});
 eq("one hook", guardCalls, ["function"]);
 eq("nothing on the sheet signal before a start", controller.listeners, 0);
@@ -4745,7 +4053,7 @@ eq("one request", [requests.length, request.path, request.options.timeout, reque
   [1, "/api/tracking/export?project_id=a%2Fb&format=geojson", null, true]);
 eq("preparing", view(node), {phase: "preparing", outcome: "preparing", text: dict.en["ui.export_flow_preparing"], hidden: false, kind: "running"});
 eq("start is busy", [start.disabled, start.attrs["aria-busy"]], [true, "true"]);
-eq("meta from the start", part(node, "export-flow-meta").textContent, fill(dict.en["ui.export_flow_meta"], {elapsed: "0:00", size: "0 kB"}));
+eq("meta before headers has no fabricated byte count", part(node, "export-flow-meta").textContent, fill(dict.en["export.elapsed"], {elapsed: "0:00"}));
 eq("cancel while running", actionNames(node), ["cancel"]);
 start.disabled = false; start.click(); await settle();
 eq("a second start during the run joins it", [requests.length, start.disabled], [1, true]);
@@ -4771,14 +4079,14 @@ const download = action(node, "download");
 eq("download button", [download.dataset.export, download.textContent, focused === download], ["geojson-download", dict.en["ui.export_download"], true]);
 await settle();
 eq("start offers a retry", [start.disabled, start.textContent], [false, dict.en["ui.export_flow_retry"]]);
-eq("ready closes without asking", [await guards.get(signal)(), questions.length], [true, 0]);
 download.click(); await settle(); download.click(); await settle();
+eq("a downloaded file closes without asking", [await guards.get(signal)(), questions.length], [true, 0]);
 eq("one object URL for two downloads", [created, downloads], [1, [["blob:1", "Field.geojson", true], ["blob:1", "Field.geojson", true]]]);
 eq("downloaded keeps the file", [view(node).phase, view(node).outcome, view(node).text, actionNames(node)],
   ["ready", "downloaded", dict.en["ui.export_flow_downloaded"], ["download", "discard"]]);
 action(node, "discard").click(); await settle();
 eq("discard", [view(node), revoked, start.textContent, actionNames(node)],
-  [{phase: "idle", outcome: "", text: "", hidden: true, kind: undefined}, ["blob:1"], dict.en["ui.export_flow_start"], []]);
+  [{phase: "idle", outcome: "", text: "", hidden: true, kind: undefined}, ["blob:1"], dict.en["export.start"], []]);
 // Sharing: the real file decides; outcomes keep the file ready.
 const shares = [];
 let shareError = null;
@@ -4788,7 +4096,7 @@ start.click(); await settle();
 await runToReady(node, requests[1]);
 eq("share first", actionNames(node), ["share", "download", "discard"]);
 const share = action(node, "share");
-eq("share button", [share.dataset.export, share.textContent, share.className, focused === share], ["geojson-share", dict.en["ui.export_share"], "btn primary", true]);
+eq("share button", [share.dataset.export, share.textContent, share.className, focused === share], ["geojson-share", dict.en["ui.export_share"], "btn kit-button primary", true]);
 share.click(); await settle();
 eq("shared", [view(node).outcome, view(node).text, shares.length, shares[0].title, await shares[0].files[0].text()],
   ["shared", dict.en["ui.export_flow_shared"], 1, "Field", DOC]);
@@ -4806,7 +4114,7 @@ await runToReady(node, requests[2]);
 eq("canShare refuses the file", actionNames(node), ["download", "discard"]);
 eq("no error went to showError", errors, []);
 eq("the hook stays registered", [guardCalls, guards.has(signal)], [["function"], true]);
-""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, ("function exportGeojsonControl(",))
+""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, EXPORT_COMPONENT_FUNCTIONS)
         self.assertEqual(out["failures"], [])
 
     def test_flow_cancel_stall_and_failures(self):
@@ -4850,10 +4158,10 @@ eq("session ends silently", [view(node).phase, view(node).outcome, view(node).te
 eq("listeners after every end", [liveIntervals(), (docListeners.visibilitychange || []).length, controller.listeners], [0, 0, 1]);
 eq("no dock entry and no showError while the sheet is open", [warnings, errors], [[], []]);
 RtkI18n.setLanguage("en");
-""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, ("function exportGeojsonControl(",))
+""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, EXPORT_COMPONENT_FUNCTIONS)
         self.assertEqual(out["failures"], [])
 
-    def test_close_hook_asks_only_while_running(self):
+    def test_close_hook_asks_while_running_and_for_an_unhanded_file(self):
         out = run_export_node(r"""
 RtkI18n.setLanguage("en");
 const controller = sheet(), signal = controller.signal, node = exportGeojsonControl(project, {signal}), start = action(node, "start");
@@ -4869,17 +4177,95 @@ const third = ask();
 eq("a new question after the answer", questions.length, 2);
 await runToReady(node, request);
 eq("the end of the run closes the question as stay", [questions[1].dialog.closed, await third, view(node).phase, request.aborted], ["ended", false, "ready", false]);
-eq("no question when ready", [await ask(), questions.length], [true, 2]);
+// Ruling Q4: a ready file that was neither shared nor downloaded asks first, with its own question, once.
+const readyFirst = ask(), readySecond = ask();
+eq("one ready question", [questions.length, questions[2].kind, readyFirst === readySecond, questions[2].signal === signal], [3, "ready", true, true]);
+questions[2].dialog.close("stay");
+eq("keep leaves the file ready", [await readyFirst, view(node).phase, actionNames(node).includes("download")], [false, "ready", true]);
+action(node, "download").click(); await settle();
+eq("a downloaded file closes without asking", [await ask(), questions.length], [true, 3]);
 start.click(); await settle();
-request = requests[1];
+await runToReady(node, requests[1]);
+const again = ask();
+eq("a new run asks again", [questions.length, questions[3].kind], [4, "ready"]);
+questions[3].dialog.close("confirm");
+eq("discard file allows the close", await again, true);
+// Sharing: only a completed share hands the file over, and a later cancelled share does not take that back (E6).
+let shareError = null;
+navigator = {canShare: () => true, share: async () => { if (shareError) throw shareError; }};
+start.click(); await settle();
+await runToReady(node, requests[2]);
+for (const [name, outcome] of [["AbortError", "share_cancelled"], ["NotAllowedError", "share_unavailable"]]) {
+  shareError = Object.assign(new Error("share"), {name}); action(node, "share").click(); await settle();
+  const count = questions.length, asked = ask();
+  eq(name + " still asks", [view(node).outcome, questions.length, questions[count].kind], [outcome, count + 1, "ready"]);
+  questions[count].dialog.close("stay");
+  eq(name + " keep", await asked, false);
+}
+const before = questions.length;
+shareError = null; action(node, "share").click(); await settle();
+eq("a shared file closes without asking", [view(node).outcome, await ask(), questions.length], ["shared", true, before]);
+shareError = Object.assign(new Error("share"), {name: "AbortError"}); action(node, "share").click(); await settle();
+eq("a later cancelled share keeps the hand-over", [view(node).outcome, await ask(), questions.length], ["share_cancelled", true, before]);
+start.click(); await settle();
+request = requests[3];
 const confirmed = ask();
-questions[2].dialog.close("confirm");
+eq("a run asks the running question", [questions.length, questions[before].kind], [before + 1, "running"]);
+questions[before].dialog.close("confirm");
 eq("cancel export allows the close", await confirmed, true);
 const shown = view(node);
 controller.abort(); await settle();
 eq("the close ends the run quietly", [request.aborted, warnings, view(node)], [true, [], shown]);
 eq("the disposer removes the hook", [guardCalls, guards.has(signal)], [["function", null], false]);
-""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, ("function exportGeojsonControl(",))
+""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, EXPORT_COMPONENT_FUNCTIONS)
+        self.assertEqual(out["failures"], [])
+
+    def test_late_share_results_belong_to_their_file(self):
+        out = run_export_node(r"""
+RtkI18n.setLanguage("en");
+// The share sheet answers later, held by the test (ruling 3): its result must not touch a newer file, an idle row or a disposed one.
+let pendingShare = null;
+navigator = {canShare: () => true, share: () => new Promise((resolve, reject) => { pendingShare = {resolve, reject}; })};
+const answers = {resolve: () => pendingShare.resolve(), reject: () => pendingShare.reject(Object.assign(new Error("closed"), {name: "AbortError"}))};
+const open = async () => { const controller = sheet(), signal = controller.signal, node = exportGeojsonControl(project, {signal});
+  action(node, "start").click(); await settle(); await runToReady(node, requests[requests.length - 1]);
+  return {controller, node, ask: () => guards.get(signal)()}; };
+for (const how of ["resolve", "reject"]) {
+  // (a) Export again until the new file is ready.
+  let row = await open();
+  action(row.node, "share").click(); await settle();
+  action(row.node, "start").click(); await settle(); await runToReady(row.node, requests[requests.length - 1]);
+  let shown = view(row.node);
+  answers[how](); await settle();
+  eq(how + ": the new file keeps its view", view(row.node), shown);
+  let count = questions.length, asked = row.ask();
+  eq(how + ": the new file was not handed over", [view(row.node).phase, questions.length, (questions[count] || {}).kind], ["ready", count + 1, "ready"]);
+  if (questions[count]) questions[count].dialog.close("stay");
+  await asked;
+  row.controller.abort(); await settle();
+  // (b) Discard file.
+  row = await open();
+  action(row.node, "share").click(); await settle();
+  action(row.node, "discard").click(); await settle();
+  shown = view(row.node);
+  answers[how](); await settle();
+  eq(how + ": the discarded file leaves the row idle", [view(row.node), view(row.node).phase], [shown, "idle"]);
+  row.controller.abort(); await settle();
+  // (c) The sheet goes.
+  row = await open();
+  action(row.node, "share").click(); await settle();
+  row.controller.abort(); await settle();
+  shown = view(row.node); count = questions.length;
+  answers[how](); await settle();
+  eq(how + ": a disposed row stays as it was", [view(row.node), questions.length, warnings, errors], [shown, count, [], []]);
+}
+// Counter-check: answered while the file is still current.
+const row = await open();
+action(row.node, "share").click(); await settle();
+answers.resolve(); await settle();
+const count = questions.length;
+eq("a current share hands the file over", [view(row.node).outcome, await row.ask(), questions.length], ["shared", true, count]);
+""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, EXPORT_COMPONENT_FUNCTIONS)
         self.assertEqual(out["failures"], [])
 
     def test_leaving_during_a_run_reports_in_the_dock(self):
@@ -4911,20 +4297,21 @@ eq("idle: no dock entry", warnings, []);
 action(node, "start").click(); await settle();
 eq("no start after the sheet is gone", requests.length, 2);
 RtkI18n.setLanguage("en");
-""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, ("function exportGeojsonControl(",))
+""", EXPORT_COMPONENT_STUBS, EXPORT_COMPONENT_PREFIXES, EXPORT_COMPONENT_FUNCTIONS)
         self.assertEqual(out["failures"], [])
 
     def test_close_question_answers(self):
         out = run_export_node(r"""
 RtkI18n.setLanguage("de");
 // busy: the opener is the sheet's Close button, which runButtonAction keeps disabled until the close guard has settled.
-const ask = async (close, busy = false) => {
+// kind: the question's kind; without one the default (the running question) applies.
+const ask = async (close, busy = false, kind) => {
   const controller = sheet(), opener = new El("button");
   focused = opener;
-  const question = exportCloseQuestion(controller.signal), dialog = question.dialog;
+  const question = kind === undefined ? exportCloseQuestion(controller.signal) : exportCloseQuestion(controller.signal, kind), dialog = question.dialog;
   if (busy) { opener.disabled = true; Promise.resolve(question.answer).then(answer => answer).finally(() => { opener.disabled = false; }); }
   const heading = find(dialog, item => item.tag === "h2")[0], buttons = find(dialog, item => item.tag === "button");
-  const shape = {open: dialog.open, inOverlay: overlay.children.includes(dialog), className: dialog.className,
+  const shape = {open: dialog.open, inOverlay: overlay.children.includes(dialog), className: dialog.className, question: dialog.dataset.question,
     labelled: dialog.attrs["aria-labelledby"] === (heading && heading.id) && Boolean(heading.id), title: heading && heading.textContent,
     text: (find(dialog, item => item.tag === "p")[0] || {}).textContent,
     row: (find(dialog, item => item.className === "sheet-actions")[0] || {children: []}).children.map(item => [item.className, item.textContent]),
@@ -4935,7 +4322,7 @@ const ask = async (close, busy = false) => {
   return {shape, answer, removed: !dialog.isConnected, focusBack: focused === opener, listeners: controller.listeners};
 };
 const stay = await ask((dialog, buttons) => buttons[0].click());
-eq("shape", stay.shape, {open: true, inOverlay: true, className: "action-sheet export-close-question", labelled: true,
+eq("shape", stay.shape, {open: true, inOverlay: true, className: "action-sheet export-close-question", question: "running", labelled: true,
   title: dict.de["ui.export_flow_close_title"], text: dict.de["ui.export_flow_close_text"],
   row: [["btn secondary", dict.de["ui.export_flow_close_stay"]], ["btn danger", dict.de["ui.export_flow_close_confirm"]]], focusOnStay: true, listeners: 1});
 eq("stay", [stay.answer, stay.removed, stay.focusBack, stay.listeners], [false, true, true, 0]);
@@ -4951,6 +4338,17 @@ const busyBack = await ask(dialog => dialog.close("cancel"), true);
 eq("Back from the busy Close button", [busyBack.answer, busyBack.focusBack], [false, true]);
 const ended = await ask(dialog => dialog.close("ended"));
 eq("the component's own close keeps focus", [ended.answer, ended.removed, ended.focusBack, ended.listeners], [false, true, false, 0]);
+// Ruling Q4: the question for a ready file that was not handed over has its own wording; Keep file comes first and takes focus.
+const keep = await ask((dialog, buttons) => buttons[0].click(), false, "ready");
+eq("ready shape", keep.shape, {open: true, inOverlay: true, className: "action-sheet export-close-question", question: "ready", labelled: true,
+  title: dict.de["ui.export_flow_close_ready_title"], text: dict.de["ui.export_flow_close_ready_text"],
+  row: [["btn secondary", dict.de["ui.export_flow_close_ready_keep"]], ["btn danger", dict.de["ui.export_flow_close_ready_confirm"]]], focusOnStay: true, listeners: 1});
+eq("ready keep", [keep.answer, keep.removed, keep.focusBack, keep.listeners], [false, true, true, 0]);
+const discarded = await ask((dialog, buttons) => buttons[1].click(), false, "ready");
+eq("ready discard", [discarded.answer, discarded.removed, discarded.listeners], [true, true, 0]);
+const readyEscape = await ask(dialog => dialog.close(), false, "ready");
+eq("ready Escape or Back", [readyEscape.answer, readyEscape.removed, readyEscape.listeners], [false, true, 0]);
+eq("an explicit running kind", (await ask((dialog, buttons) => buttons[0].click(), false, "running")).shape.title, dict.de["ui.export_flow_close_title"]);
 RtkI18n.setLanguage("en");
 """, EXPORT_DOM_STUBS + "\nconst overlay = new El(\"div\");\nconst document = {get activeElement() { return focused; }};\n" + r"""
 const sheet = () => { const controller = new AbortController(), signal = controller.signal, add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);

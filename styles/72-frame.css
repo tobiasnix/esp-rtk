@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.frame-assignment-sheet .kit-sheet-content{display:grid;gap:var(--space-12)}
+.frame-scope-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-8);padding-block:var(--space-8);border-top:1px solid var(--line-subtle);font-size:var(--text-size-14)}
+.frame-scope-row span{overflow-wrap:anywhere}
+.frame-scope-row b{font-family:var(--mono);font-weight:var(--weight-semibold)}
+.frame-block{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--space-12);margin-bottom:var(--s4);padding:var(--space-12) var(--space-16);border:1px solid var(--line-subtle);border-left:4px solid var(--warn);border-radius:var(--r-sm);background:var(--surface)}
+.frame-block[data-frame-block="assigned"]{border-left-color:var(--ok)}
+.frame-block[data-frame-block="busy"]{border-left-color:var(--action)}
+.frame-block-body{display:grid;gap:var(--space-8);min-width:0}
+.frame-block-body p{margin:0;overflow-wrap:anywhere}
+.frame-block-actions{display:flex;flex-wrap:wrap;gap:var(--space-8)}
+.frame-block [data-frame-elapsed]{font-family:var(--mono);color:var(--text-muted)}

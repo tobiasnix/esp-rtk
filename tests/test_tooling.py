@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Requires no board: push.py can be imported since the __main__ guard without opening a serial port.
 """
+from host_fakes import temporary_directory
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import ast
 import base64
 import contextlib
 import gzip
+import hashlib
+import json
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +23,7 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 import push
-from source_checks import production_packages
+from source_checks import has_internal_sources, production_packages
 
 
 def loaded_repository_files(module):
@@ -54,7 +59,7 @@ class TestDirsOf(unittest.TestCase):
 
 class TestTargets(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-push-")
+        self.tmp = temporary_directory(self, prefix="esp-rtk-push-")
 
     def write_file(self, rel, content=b"x"):
         path = os.path.join(self.tmp, rel)
@@ -87,21 +92,47 @@ class TestTargets(unittest.TestCase):
     def test_empty_folder(self):
         self.assertEqual(push.targets(self.tmp), [])
 
-    def test_host_metadata_and_python_cache_are_ignored(self):
+    def test_python_cache_and_hidden_files_are_ignored(self):
         self.write_file("main.py")
-        self.write_file(".git/objects/ab/cd")
         self.write_file("__pycache__/main.cpython-313.pyc")
         self.write_file(".env")
         board = [dp for _lp, dp in push.targets(self.tmp)]
         self.assertEqual(board, ["/main.py"])
 
-    def test_an_external_build_project_uses_the_allowlist(self):
+    def test_an_external_build_project_requires_its_own_uploader(self):
         for rel in ("src/10-a.js", "assets.py", "push.py", "app.js", "web.py", "README.md",
                     "tests/test_x.py"):
             self.write_file(rel)
-        board = [dp for _lp, dp in push.targets(self.tmp)]
-        self.assertEqual(board, ["/" + n for n in push.BOARD_FILES
-                                 if n in ("assets.py", "app.js", "web.py")])
+        with self.assertRaisesRegex(ValueError, "own push.py"):
+            push.targets(self.tmp)
+
+    def test_repository_markers_refuse_tree_transfer_before_device_access(self):
+        for marker in (".git", "tests", "push.py"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as folder:
+                if marker == "tests":
+                    os.mkdir(os.path.join(folder, marker))
+                else:
+                    with open(os.path.join(folder, marker), "w") as target:
+                        target.write("synthetic checkout")
+                with mock.patch.object(push, "with_retry") as access, \
+                        mock.patch.object(sys, "argv", ["push.py", folder, "/dev/ttyFAKE", "--yes"]), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                    push.main()
+                self.assertEqual(caught.exception.code, 2)
+                access.assert_not_called()
+
+    def test_every_root_python_module_has_one_owner(self):
+        if os.path.exists(os.path.join(REPO, ".git")):
+            files = subprocess.check_output(["git", "ls-files", "--", "*.py"], cwd=REPO, text=True)
+            root = {name for name in files.splitlines() if "/" not in name}
+        else:
+            # Release source archives have no Git metadata; check their actual modules.
+            root = {name for name in os.listdir(REPO) if name.endswith(".py")}
+        firmware = {name for name in push.BOARD_FILES if name.endswith(".py") and "/" not in name}
+        host = set(push.HOST_TOOLS)
+        self.assertEqual(firmware & host, set())
+        self.assertEqual(firmware | host, root)
+        self.assertEqual(len(host), len(push.HOST_TOOLS))
 
     def test_a_backup_with_a_stray_src_folder_is_pushed_as_a_tree(self):
         # A board backup never contains push.py (not in BOARD_FILES).
@@ -125,8 +156,7 @@ class TestTargets(unittest.TestCase):
         self.assertIn("/qr.js", board)
         self.assertIn("/i18n.js.gz", board)
         for runtime_file in ("cfg_validation.py", "web_routing.py",
-                             "base.css", "app.css", "app.js",
-                             "pages.css", "pages.js"):
+                             "app.css", "app.js"):
             self.assertIn("/" + runtime_file, board)
 
     def test_board_files_import_only_modules_that_are_on_the_board(self):
@@ -171,14 +201,17 @@ class TestTargets(unittest.TestCase):
         for _retired, successor in push.RETIRED_BOARD_FILES:
             self.assertIn(successor.lstrip("/"), push.BOARD_FILES)
 
-    def test_every_retired_module_is_replaced_by_its_package(self):
+    def test_retired_files_have_verified_successors(self):
         packages = production_packages(REPO)
         for retired, successor in push.RETIRED_BOARD_FILES:
             with self.subTest(retired=retired):
-                package = retired[1:-len(".py")]
-                self.assertEqual(retired, "/%s.py" % package)
-                self.assertEqual(successor, "/%s/__init__.py" % package)
-                self.assertIn(package, packages)
+                if retired.endswith(".py"):
+                    package = retired[1:-len(".py")]
+                    self.assertEqual(successor, "/%s/__init__.py" % package)
+                    self.assertIn(package, packages)
+                else:
+                    self.assertEqual(successor, {"/pages.js": "/app.js", "/pages.css": "/app.css",
+                                                 "/base.css": "/app.css"}[retired])
                 self.assertIn(successor[1:], push.BOARD_FILES)
                 self.assertNotIn(retired[1:], push.BOARD_FILES)
 
@@ -204,7 +237,21 @@ class TestChunkSize(unittest.TestCase):
         self.assertGreaterEqual(push.CHUNK, 1024)
 
 
+def build_project_fixture(case):
+    """Own the on-disk build markers required by real CLI source validation."""
+    root = temporary_directory(case, prefix="esp-rtk-cli-build-")
+    os.mkdir(os.path.join(root, "src"))
+    for name, content in (("push.py", "# synthetic build tool\n"),
+                          ("assets.py", "ASSET_VERSION = '0.0.0'\n")):
+        with open(os.path.join(root, name), "w", encoding="utf-8") as target:
+            target.write(content)
+    return root
+
+
 class TestPushCli(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(contextlib.chdir(build_project_fixture(self)))
+
     def test_help_does_not_open_a_port(self):
         # The unused port argument is a safety net: should --help ever reach the
         # board, it fails on this path instead of a real device.
@@ -213,16 +260,16 @@ class TestPushCli(unittest.TestCase):
         self.assertFalse(os.path.exists(command[3]))
         result = subprocess.run(command, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0)
-        self.assertIn("Use:", result.stdout)
+        self.assertIn("Usage:", result.stdout)
         self.assertNotIn("Port:", result.stdout)
 
     def test_missing_source_aborts(self):
-        code, calls, board = self.run_main()
-        self.assertIn("Source is missing", str(code))
+        code, calls, board = self.invoke()
+        self.assertEqual(code, 2)
         self.assertEqual(calls, [])
         board.assert_not_called()
 
-    def run_main(self, *argv, build_effect=None, check_result=None):
+    def invoke(self, *argv, build_effect=None, check_result=None):
         calls = []
 
         def build(root):
@@ -236,7 +283,10 @@ class TestPushCli(unittest.TestCase):
             calls.append(("board",))
             return True
 
-        with mock.patch.object(sys, "argv", ["push.py", *argv]), \
+        # A literal '.' belongs to this owned synthetic uploader checkout.
+        origin = (mock.patch.object(push, "__file__", os.path.join(os.getcwd(), "push.py"))
+                  if argv and argv[0] == "." else contextlib.nullcontext())
+        with origin, mock.patch.object(sys, "argv", ["push.py", *argv]), \
                 mock.patch.object(push, "build_assets", side_effect=build_effect or build), \
                 mock.patch.object(push, "check_build", side_effect=check), \
                 mock.patch.object(push, "with_retry", side_effect=board) as board_mock, \
@@ -252,12 +302,12 @@ class TestPushCli(unittest.TestCase):
         for argv in ((".", "--build_only"), (".", "--buildonly"),
                      (".", "--skip-unchanged=1"), (".", "--check")):
             with self.subTest(argv=argv):
-                code, calls, board = self.run_main(*argv)
+                code, calls, board = self.invoke(*argv)
                 self.assertEqual((code, calls), (2, []))
                 board.assert_not_called()
 
     def test_build_only_never_opens_the_board(self):
-        code, calls, board = self.run_main(REPO, "--build-only")
+        code, calls, board = self.invoke(REPO, "--build-only")
         self.assertEqual((code, calls), (0, [("build", REPO)]))
         board.assert_not_called()
 
@@ -285,15 +335,15 @@ class TestPushCli(unittest.TestCase):
                 self.assertEqual(fh.read(), b"backup app\n")
 
     def test_build_only_defaults_to_the_repository(self):
-        _code, calls, board = self.run_main("--build-only")
+        _code, calls, board = self.invoke("--build-only")
         self.assertEqual(calls, [("build", os.path.dirname(os.path.abspath(push.__file__)))])
         board.assert_not_called()
 
     def test_a_build_error_in_build_only_is_reported(self):
         def fail(_root):
             raise push.BuildError("boom")
-        code, _calls, board = self.run_main(".", "--build-only", build_effect=fail)
-        self.assertIn("Build failed: boom", str(code))
+        code, _calls, board = self.invoke(".", "--build-only", build_effect=fail)
+        self.assertEqual(code, 1)
         board.assert_not_called()
 
     def test_build_only_needs_an_existing_folder(self):
@@ -302,28 +352,28 @@ class TestPushCli(unittest.TestCase):
                          (os.path.join(tmp, "missing"), "--build-only", "--check"),
                          (os.path.join(REPO, "web.py"), "--build-only", "--check")):
                 with self.subTest(argv=argv):
-                    code, calls, board = self.run_main(*argv)
+                    code, calls, board = self.invoke(*argv)
                     self.assertEqual((code, calls), (2, []))
                     board.assert_not_called()
 
     def test_a_missing_source_is_rejected_before_any_board_access(self):
         with tempfile.TemporaryDirectory() as tmp:
-            code, calls, board = self.run_main(os.path.join(tmp, "missing"),
+            code, calls, board = self.invoke(os.path.join(tmp, "missing"),
                                                os.path.join(tmp, "no-such-port"))
         self.assertEqual((code, calls), (2, []))
         board.assert_not_called()
 
     def test_check_builds_nothing_and_reports(self):
-        code, calls, board = self.run_main(".", "--build-only", "--check")
+        code, calls, board = self.invoke(".", "--build-only", "--check")
         self.assertEqual((code, calls), (0, [("check", ".")]))
         board.assert_not_called()
-        code, _calls, board = self.run_main(".", "--build-only", "--check",
+        code, _calls, board = self.invoke(".", "--build-only", "--check",
                                             check_result=["app.js.gz: stale"])
         self.assertEqual(code, 1)
         board.assert_not_called()
 
     def test_push_builds_before_the_board(self):
-        code, calls, _board = self.run_main(REPO)
+        code, calls, _board = self.invoke(REPO, "/dev/ttyFAKE")
         self.assertEqual((code, calls), (0, [("build", REPO), ("board",)]))
 
     def test_a_backup_is_pushed_byte_for_byte_and_never_written(self):
@@ -342,7 +392,7 @@ class TestPushCli(unittest.TestCase):
                 current = None
 
                 def ex(self, command):
-                    if command == push.BOARD_HELFER:
+                    if command == push.BOARD_HELPERS:
                         return b""
                     call = ast.parse(command, mode="eval").body
                     name, arg = call.func.id, (call.args[0].value if call.args else None)
@@ -359,7 +409,7 @@ class TestPushCli(unittest.TestCase):
                 return operation(FakeRepl())
 
             with mock.patch.object(sys, "argv", ["push.py", backup,
-                                                 os.path.join(backup, "no-such-port")]), \
+                                                 os.path.join(backup, "no-such-port"), "--yes"]), \
                     mock.patch.object(push, "with_retry", side_effect=board), \
                     mock.patch("sys.stdout"):
                 with self.assertRaises(SystemExit) as caught:
@@ -389,7 +439,7 @@ class TestPushCli(unittest.TestCase):
                 return True
 
             with mock.patch.object(sys, "argv", ["push.py", backup,
-                                                 os.path.join(backup, "no-such-port")]), \
+                                                 os.path.join(backup, "no-such-port"), "--yes"]), \
                     mock.patch.object(push, "with_retry", side_effect=board), \
                     mock.patch.object(push, "build_app_js", wraps=push.build_app_js) as build, \
                     mock.patch("sys.stdout"):
@@ -403,12 +453,12 @@ class TestPushCli(unittest.TestCase):
             self.assertIn("/src/10-a.js", pushed)
 
     def test_the_board_call_keeps_port_name_and_restart(self):
-        # rpush (device protocol H11) replaces push.with_retry and relies on these keywords.
+        # Transfer setup preserves the selected port, restart policy, and watchdog deadline.
         with tempfile.TemporaryDirectory() as tmp:
             port = os.path.join(tmp, "no-such-port")
-            _code, _calls, board = self.run_main(".", port, "--keep", "--skip-unchanged")
+            _code, _calls, board = self.invoke(".", port, "--keep", "--skip-unchanged")
         self.assertEqual(board.call_args.kwargs,
-                         {"port": port, "name": "push", "restart": False})
+                         {"port": port, "name": "push", "restart": False, "wdt_timeout_ms": 90000})
 
     def test_the_board_operation_builds_nothing(self):
         class FakeRepl:
@@ -432,21 +482,21 @@ class TestPushCli(unittest.TestCase):
                     mock.patch.object(push, "build_app_js") as build_app_js, \
                     mock.patch.object(push, "build_precompressed_assets") as build_gz, \
                     mock.patch("sys.stdout"):
-                self.assertTrue(push.push(repl, tmp, False))
+                self.assertTrue(push.push(repl, tmp))
         build_assets.assert_not_called()
         build_app_js.assert_not_called()
         build_gz.assert_not_called()
         self.assertIn("_ow('/main.py')", repl.commands)
 
     def test_a_single_file_push_builds_its_directory(self):
-        _code, calls, _board = self.run_main(os.path.join(REPO, "web.py"))
+        _code, calls, _board = self.invoke(os.path.join(REPO, "web.py"), "/dev/ttyFAKE")
         self.assertEqual(calls[0], ("build", REPO))
 
     def test_a_build_error_stops_before_the_board(self):
         def fail(_root):
             raise push.BuildError("boom")
-        code, _calls, board = self.run_main(REPO, build_effect=fail)
-        self.assertIn("boom", str(code))
+        code, _calls, board = self.invoke(REPO, "/dev/ttyFAKE", build_effect=fail)
+        self.assertEqual(code, 1)
         board.assert_not_called()
 
     def test_a_build_error_in_the_check_is_reported(self):
@@ -455,7 +505,7 @@ class TestPushCli(unittest.TestCase):
                 mock.patch.object(push, "with_retry") as board:
             with self.assertRaises(SystemExit) as caught:
                 push.main()
-        self.assertIn("bad src", str(caught.exception.code))
+        self.assertEqual(caught.exception.code, 1)
         board.assert_not_called()
 
     def test_build_only_and_check_end_to_end(self):
@@ -519,7 +569,7 @@ class FakeRepl:
         if self.fail_on is not None and self.fail_on(command, self):
             raise OSError(5, "EIO")
         self.commands.append(command)
-        if command == push.BOARD_HELFER:
+        if command == push.BOARD_HELPERS:
             return b""
         call = ast.parse(command, mode="eval").body
         name = call.func.id
@@ -558,7 +608,7 @@ class FakeRepl:
 
 
 class TestBoardHelper(unittest.TestCase):
-    """BOARD_HELFER runs on the board; here under CPython with ubinascii = binascii."""
+    """BOARD_HELPERS runs on the board; here under CPython with ubinascii = binascii."""
 
     def helper(self, fail_after=None):
         """The helper's functions; with fail_after, the n-th read of a file raises EIO."""
@@ -584,7 +634,7 @@ class TestBoardHelper(unittest.TestCase):
 
         namespace = {"open": board_open}
         with mock.patch.dict(sys.modules, {"ubinascii": binascii}):
-            exec(push.BOARD_HELFER, namespace)
+            exec(push.BOARD_HELPERS, namespace)
         return namespace
 
     def output(self, function, path):
@@ -657,8 +707,12 @@ class PushTreeMixin:
 
     def run_push(self, repl, src, allow=False):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            result = push.push(repl, src, False, allow)
+        # These fixtures model invoking each checkout's own uploader. Foreign
+        # checkout rejection is exercised separately before any serial access.
+        uploader = (mock.patch.object(push, "__file__", os.path.join(src, "push.py"))
+                    if push.is_build_project(src) else contextlib.nullcontext())
+        with uploader, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            result = push.push(repl, src, allow_stale_assets=allow)
         return result, out.getvalue()
 
 
@@ -870,7 +924,9 @@ class TestAssetVersionGuard(PushTreeMixin, unittest.TestCase):
         self.assertNotIn("ABORTED", out)
 
     def test_the_override_flag_reaches_push(self):
-        with mock.patch.object(sys, "argv", ["push.py", ".", "--allow-stale-asset-version"]), \
+        with contextlib.chdir(build_project_fixture(self)), \
+                mock.patch.object(push, "__file__", os.path.join(os.getcwd(), "push.py")), \
+                mock.patch.object(sys, "argv", ["push.py", ".", "/dev/ttyFAKE", "--allow-stale-asset-version"]), \
                 mock.patch.object(push, "build_assets"), \
                 mock.patch.object(push, "push", return_value=True) as fn, \
                 mock.patch.object(push, "with_retry", side_effect=lambda op, **kw: op("REPL")), \
@@ -878,7 +934,7 @@ class TestAssetVersionGuard(PushTreeMixin, unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_:
                 push.main()
         self.assertEqual(exit_.exception.code, 0)
-        fn.assert_called_once_with("REPL", ".", False, True)
+        fn.assert_called_once_with("REPL", ".", allow_stale_assets=True)
 
 
 # A build project with the complete state package; state/link.py needs three
@@ -889,6 +945,7 @@ PACKAGE_TREE = {
     "state/link.py": b"LINK = 1\n" * (2 * push.CHUNK // 9 + 10),
     "state/system.py": b"SYSTEM = 1\n",
     "state/storage.py": b"STORAGE = 1\n",
+    "state/transport.py": b"TRANSPORT = 1\n",
     "state/__init__.py": b"from state.system import _instances\n",
 }
 PACKAGE_FILES = {"/" + rel: data for rel, data in PACKAGE_TREE.items() if rel.startswith("state/")}
@@ -927,6 +984,10 @@ class TestRetiredBoardFiles(PushTreeMixin, unittest.TestCase):
         repl = FakeRepl(board, **options)
         result, out = self.run_push(repl, src)
         return repl, result, out
+
+    def test_state_package_fixture_matches_the_declared_board_inventory(self):
+        self.assertEqual({rel for rel in PACKAGE_TREE if rel.startswith("state/")},
+                         {rel for rel in push.BOARD_FILES if rel.startswith("state/")})
 
     def test_push_removes_the_retired_state_module_after_every_file_checked_out(self):
         repl, result, out = self.package_push()
@@ -995,7 +1056,8 @@ class TestRetiredBoardFiles(PushTreeMixin, unittest.TestCase):
         result, out = self.run_push(repl, src)
         self.assertTrue(result, out)
         file_lines = [line for line in out.splitlines() if line.startswith("  ")]
-        self.assertEqual(len(file_lines), len(push.targets(src)))
+        with mock.patch.object(push, "__file__", os.path.join(src, "push.py")):
+            self.assertEqual(len(file_lines), len(push.targets(src)))
         for line in file_lines:
             self.assertTrue(line.startswith("  == ") and line.endswith("unchanged"), line)
         self.assertFalse([command for command in repl.commands
@@ -1022,7 +1084,7 @@ class TestRetiredBoardFiles(PushTreeMixin, unittest.TestCase):
         repl = FakeRepl(TRACKING_BOARD)
         result, out = self.run_push(repl, src)
         self.assertTrue(result, out)
-        self.assertEqual(len(TRACKING_RELS), 14)
+        self.assertEqual(len(TRACKING_RELS), 15)
         self.assert_tracking_checks_out(repl, src)
         self.assertNotIn("/tracking.py", sorted(repl.files))
         self.assertIn("  xx /tracking.py removed (replaced by /tracking/__init__.py)", out)
@@ -1203,6 +1265,520 @@ class TestInterruptedPackagePush(PushTreeMixin, unittest.TestCase):
         for path in PACKAGE_FILES:
             self.assertRegex(out, r"  == %s +\d+ bytes  unchanged" % path)
         self.assertIn("  xx /state.py removed (replaced by /state/__init__.py)", out)
+
+
+# These asset groups share the established fake-port failure/resume machinery;
+# they are not Python packages and must never acquire a fake __init__.py.
+def font_tree():
+    files = {}
+    for name in push.BOARD_FILES:
+        if name.startswith("fonts/"):
+            with open(os.path.join(REPO, name), "rb") as handle:
+                files[name] = handle.read()
+    return files
+
+
+FONT_TREE = font_tree()
+FONT_TREE.update({"assets.py": ver("2")})
+
+
+class TestFontAssetGroupPush(PushTreeMixin, unittest.TestCase):
+    def test_exact_group_is_complete_and_has_no_python_initializer(self):
+        self.assertEqual(push.ASSET_GROUPS, ("fonts",))
+        self.assertNotIn("fonts", push.PACKAGES)
+        self.assertEqual(set(FONT_TREE) - {"assets.py"}, {
+            "fonts/fira-sans-400.woff2", "fonts/fira-sans-600.woff2",
+            "fonts/fira-code-600.woff2", "fonts/OFL-Sans.txt", "fonts/OFL-Code.txt"})
+        self.assertFalse(os.path.exists(os.path.join(REPO, "fonts", "__init__.py")))
+
+    def test_every_missing_font_or_notice_aborts_before_any_board_command(self):
+        for missing in FONT_TREE.keys() - {"assets.py"}:
+            with self.subTest(missing=missing):
+                source = self.tree({name: data for name, data in FONT_TREE.items() if name != missing})
+                repl = FakeRepl()
+                result, output = self.run_push(repl, source)
+                self.assertFalse(result, output)
+                self.assertEqual(repl.commands, [])
+                self.assertIn("ABORTED: incomplete asset group fonts/", output)
+                self.assertIn(missing, output)
+
+    def enabled_source(self, files=None):
+        # Preserve the real uploader declaration even if callers replace all
+        # asset references; a caller's available-file list is not enablement.
+        with open(os.path.join(REPO, "push.py"), "rb") as uploader:
+            declaration = uploader.read()
+        defaults = {"assets.py": ver("2"), "push.py": declaration,
+                    "app.css": b'@font-face{src:url("/fonts/fira-sans-400.woff2?v=2")}\n',
+                    "ui.py": b'# /fonts/fira-sans-400.woff2?v=2\n',
+                    "web.py": b'# runtime after font assets\n'}
+        defaults.update(files or {})
+        return self.tree(defaults)
+
+    def assert_no_font_transfer(self, source, allow=False):
+        repl = FakeRepl({"/assets.py": ver("1")})
+        result, output = self.run_push(repl, source, allow=allow)
+        self.assertFalse(result, output)
+        self.assertEqual(repl.commands, [], "incomplete source must fail before any board command")
+        self.assertEqual(repl.writes, [])
+        self.assertEqual(repl.files, {"/assets.py": ver("1")})
+        self.assertIn("ABORTED: incomplete asset group fonts/", output)
+        return output
+
+    def test_all_five_font_members_absent_refuses_enabled_source_before_board_access(self):
+        for overrides in (None, {"app.css": b"body{}\n", "ui.py": b"# no preload\n",
+                                 "web.py": b"# no font routes here\n"}):
+            for allow in (False, True):
+                with self.subTest(overrides=bool(overrides), allow=allow):
+                    source = self.enabled_source(overrides)
+                    self.assertEqual(push.missing_package_files(source), list(push.ASSET_GROUP_FILES["fonts"]))
+                    output = self.assert_no_font_transfer(source, allow)
+                    for name in push.ASSET_GROUP_FILES["fonts"]:
+                        self.assertIn(name, output)
+
+    def test_complete_application_with_all_font_members_absent_refuses_despite_clean_build(self):
+        files = {}
+        for name in (*push.BOARD_FILES, "push.py"):
+            if not name.startswith("fonts/"):
+                with open(os.path.join(REPO, name), "rb") as handle:
+                    files[name] = handle.read()
+        source = self.tree(files)
+        os.remove(os.path.join(source, "src", "10-a.js"))
+        for folder in ("src", "styles", "i18n"):
+            shutil.copytree(os.path.join(REPO, folder), os.path.join(source, folder), dirs_exist_ok=True)
+        self.assertEqual(push.check_build(source), [])
+        self.assert_no_font_transfer(source)
+
+    def test_each_font_declaration_requires_the_absent_group_without_font_inventory(self):
+        # This new target has a minimal uploader, no fonts/ directory and no
+        # group inventory file. Each actual app dependency is sufficient alone.
+        for name in ("styles/02-fonts.css", "app.css", "ui.py", "web.py"):
+            with self.subTest(declaration=name):
+                source = self.tree({"assets.py": ver("2"), name: b'/fonts/fira-sans-400.woff2\n'})
+                self.assert_no_font_transfer(source)
+
+    def test_every_missing_member_of_enabled_source_refuses_before_board_access(self):
+        for missing in push.ASSET_GROUP_FILES["fonts"]:
+            with self.subTest(missing=missing):
+                source = self.enabled_source({name: data for name, data in FONT_TREE.items() if name != missing})
+                self.assertEqual(push.missing_package_files(source), [missing])
+                self.assert_no_font_transfer(source)
+
+    def test_cli_rejects_enabled_missing_groups_before_with_retry_or_port_access(self):
+        for missing in (None, *push.ASSET_GROUP_FILES["fonts"]):
+            with self.subTest(missing=missing):
+                files = {} if missing is None else {name: data for name, data in FONT_TREE.items() if name != missing}
+                source = self.enabled_source(files)
+                argv = ["push.py", source, "/dev/ttyFAKE", "--allow-stale-asset-version"]
+                with mock.patch.object(push, "__file__", os.path.join(source, "push.py")), \
+                        mock.patch.object(push, "with_retry") as port, \
+                        mock.patch.object(sys, "argv", argv), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                    push.main()
+                self.assertEqual(caught.exception.code, 1)
+                port.assert_not_called()
+
+    def test_fontless_partial_checkout_and_wholly_absent_python_packages_still_work(self):
+        source = self.tree({"assets.py": ver("2"), "app.css": b"body{font-family:system-ui}\n",
+                            "ui.py": b"# fontless partial source\n"})
+        self.assertEqual(push.missing_package_files(source), [])
+        repl = FakeRepl({"/assets.py": ver("1")})
+        result, output = self.run_push(repl, source)
+        self.assertTrue(result, output)
+        self.assertEqual(repl.writes[-1], "/assets.py")
+        self.assertFalse(any(name.startswith(("/fonts/", "/state/", "/tracking/")) for name in repl.files))
+
+    def test_raw_legacy_backup_restores_saved_bytes_even_with_historical_font_references(self):
+        # A raw snapshot has no uploader/src markers and is never an allowlist
+        # checkout. Preserve rollback bytes without inventing missing assets.
+        source = self.tree({"assets.py": ver("old"), "state.py": b"OLD = 1\n",
+                            "app.css": b'body{font-family:system-ui}/* /fonts/fira-sans-400.woff2 */\n',
+                            "ui.py": b"# legacy runtime\n"}, src=False)
+        repl = FakeRepl()
+        result, output = self.run_push(repl, source)
+        self.assertTrue(result, output)
+        self.assertEqual(repl.files["/state.py"], b"OLD = 1\n")
+        self.assertEqual(repl.files["/assets.py"], ver("old"))
+        self.assertFalse(any(name.startswith("/fonts/") for name in repl.files))
+
+    def test_failed_checksum_stops_later_files_and_asset_version_then_resumes(self):
+        source = self.tree(FONT_TREE)
+        first = FakeRepl(corrupt="/fonts/fira-sans-600.woff2")
+        result, output = self.run_push(first, source)
+        self.assertFalse(result, output)
+        self.assertNotIn("/fonts/fira-code-600.woff2", first.files)
+        self.assertNotIn("/assets.py", first.files)
+        self.assertIn("later files and /assets.py are held back", output)
+        resumed = FakeRepl(first.files, dirs=first.dirs)
+        result, output = self.run_push(resumed, source)
+        self.assertTrue(result, output)
+        for name, data in FONT_TREE.items():
+            self.assertEqual(resumed.files["/" + name], data)
+        self.assertNotIn("/fonts/fira-sans-400.woff2", resumed.writes)
+        self.assertEqual(resumed.writes[-1], "/assets.py")
+
+    def test_interrupted_font_chunk_is_replaced_and_verified_on_resume(self):
+        source = self.tree(FONT_TREE)
+        chunks = []
+        def fail_on(command, repl):
+            if command.startswith("_wr(") and repl.current == "/fonts/fira-sans-400.woff2":
+                chunks.append(command)
+            return len(chunks) == 2
+        first = FakeRepl(fail_on=fail_on)
+        with self.assertRaises(OSError):
+            self.run_push(first, source)
+        self.assertNotIn("/assets.py", first.files)
+        resumed = FakeRepl(first.files, dirs=first.dirs)
+        result, output = self.run_push(resumed, source)
+        self.assertTrue(result, output)
+        self.assertEqual(resumed.files["/fonts/fira-sans-400.woff2"], FONT_TREE["fonts/fira-sans-400.woff2"])
+        self.assertEqual(resumed.writes[-1], "/assets.py")
+
+    def test_font_change_obeys_same_asset_version_guard(self):
+        source = self.tree({**FONT_TREE, "assets.py": ver("1")})
+        first = FakeRepl({"/assets.py": ver("1")})
+        result, output = self.run_push(first, source)
+        self.assertFalse(result, output)
+        self.assertEqual(first.writes, [])
+        self.assertIn("/fonts/fira-sans-400.woff2", output)
+
+    def test_no_host_font_sources_requirements_or_gzip_are_transferred(self):
+        paths = {name for _path, name in push.targets(REPO)}
+        self.assertNotIn("/tools/build_fonts.py", paths)
+        self.assertNotIn("/requirements-fonts.txt", paths)
+        self.assertNotIn("/fonts/source-manifest.json", paths)
+        self.assertFalse(any(name.endswith((".ttf", ".zip", ".woff2.gz")) for name in paths))
+        self.assertFalse(any(name.endswith(".woff2") for name in push.COMPRESSED_ASSETS))
+
+
+
+class _FakeBoard:
+    """The raw REPL of a board whose file system is a host folder; ex() runs the
+    device code with CPython in that folder and returns its output."""
+
+    boards = []
+
+    def __init__(self, port, root, soft_rebooted=True):
+        self.port, self.root, self.soft_rebooted = port, root, soft_rebooted
+        self.calls, self.closed, self.resets = [], False, []
+        _FakeBoard.boards.append(self)
+
+    def open(self): self.calls.append("open"); return self
+    def enter_raw(self): self.calls.append("enter_raw")
+    def defuse_wdt(self, timeout_ms=None): self.calls.append("defuse_wdt")
+    def close(self): self.closed = True
+
+    def reset_board(self):
+        with open(os.path.join(self.root, "main.py"), "rb") as source:
+            self.resets.append(source.read())
+
+    def ex(self, code, timeout=None):
+        import support  # noqa: F401 - ubinascii for the device code
+        self.calls.append(code)
+        cwd = os.getcwd()
+        output = io.StringIO()
+        os.chdir(self.root)
+        try:
+            with contextlib.redirect_stdout(output):
+                exec(code, {})
+        finally:
+            os.chdir(cwd)
+        return output.getvalue().encode()
+
+
+@unittest.skipUnless(has_internal_sources(REPO), "The hardware drill tool stays in the development tree")
+class FenceDrillToolTests(unittest.TestCase):
+    """tools/device_fence_drill.py (#138 2a, D2a.1) against a fake board."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        self.addCleanup(sys.path.remove, os.path.join(REPO, "tools"))
+        import device_fence_drill
+        self.tool = device_fence_drill
+        self.board = temporary_directory(self, prefix="esp-rtk-drill-board-")
+        self.host = os.path.join(temporary_directory(self, prefix="esp-rtk-drill-host-"), "kept")
+        self.original = b"# the release main.py\nprint('synthetic')\n" * 40
+        with open(os.path.join(self.board, "main.py"), "wb") as target:
+            target.write(self.original)
+        os.mkdir(os.path.join(self.board, "lib"))
+        for name, data in (("config.json", b"{}"), ("lib/x.py", b"x = 1\n"),
+                           ("survey.segment-000001.jsonl", b"{}\n")):
+            with open(os.path.join(self.board, name), "wb") as target:
+                target.write(data)
+        _FakeBoard.boards = []
+
+    def board_files(self):
+        return file_tree(self.board)
+
+    def factory(self, soft_rebooted=True):
+        return lambda port: _FakeBoard(port, self.board, soft_rebooted)
+
+    @staticmethod
+    def serial(lines):
+        class Link:
+            def __init__(self, port): self.data = lines
+            def read(self, size):
+                data, self.data = self.data[:size], self.data[size:]
+                return data
+            def close(self): pass
+        return Link
+
+    def test_drill_tool_backs_up_installs_and_restores_main_and_verifies_hashes(self):
+        before = self.board_files()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.tool.run("fake:board", 5, self.host, 5, self.factory(),
+                                   self.serial(b"FENCE-DRILL BOOT streak=4\n"
+                                               b"FENCE-DRILL DONE streak=5 op=1 errno=28\n"))
+        digest = hashlib.sha256(self.original).hexdigest()
+        self.assertEqual(result["done"], "FENCE-DRILL DONE streak=5 op=1 errno=28")
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(result["changes"], [])
+        # The host copy and its record were written before the board changed.
+        with open(os.path.join(self.host, "main.py.drill-backup"), "rb") as source:
+            self.assertEqual(source.read(), self.original)
+        with open(os.path.join(self.host, "drill-backup.json")) as source:
+            record = json.load(source)
+        self.assertEqual(record["sha256"], digest)
+        self.assertEqual(record["inventory"]["main.py"], [len(self.original), digest])
+        self.assertIn("lib/x.py", record["inventory"])
+        # First connect: the drill main.py (with the requested boots) at the reset;
+        # second connect: the original back at the reset; both soft-reboot confirmed.
+        first, second = _FakeBoard.boards
+        with open(self.tool.ASSET, "rb") as source:
+            asset = source.read()
+        self.assertEqual(first.resets, [asset])
+        self.assertEqual(second.resets, [self.original])
+        self.assertTrue(first.closed and second.closed)
+        for board in (first, second):
+            self.assertEqual(board.calls[:3], ["open", "enter_raw", "defuse_wdt"])
+        # Writes go through the temporary name and a checked rename.
+        writes = [code for code in first.calls + second.calls if "'wb'" in code or "'ab'" in code]
+        self.assertTrue(writes)
+        self.assertTrue(all("main.py.drill-tmp" in code for code in writes))
+        self.assertEqual(self.board_files(), before)
+        # A second run with the same backup folder is refused before any change.
+        with self.assertRaisesRegex(self.tool.DrillError, "already holds a drill backup"):
+            self.tool.run("fake:board", 5, self.host, 5, self.factory(), self.serial(b""))
+        self.assertEqual(self.board_files(), before)
+
+    def test_drill_tool_refuses_without_confirmed_soft_reboot(self):
+        before = self.board_files()
+        for command in (lambda: self.tool.run("fake:board", 5, self.host, 5,
+                                              self.factory(False), self.serial(b"")),
+                        lambda: self.tool.restore_command("fake:board", self.host,
+                                                          self.factory(False))):
+            with self.assertRaisesRegex(self.tool.DrillError, "soft reboot was not confirmed"):
+                command()
+        self.assertEqual(self.board_files(), before)
+        self.assertFalse(os.path.exists(self.host))
+        for board in _FakeBoard.boards:
+            self.assertEqual(board.calls, ["open", "enter_raw"])
+            self.assertTrue(board.closed)
+
+    def test_drill_tool_restores_an_interrupted_drill_and_refuses_to_back_up_the_drill(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaisesRegex(self.tool.DrillError, "FAILED"):
+                self.tool.run("fake:board", 5, self.host, 5, self.factory(),
+                              self.serial(b"FENCE-DRILL FAILED capture 12: OSError: 5\n"))
+        with open(os.path.join(self.board, "main.py"), "rb") as source:
+            self.assertIn(b"FENCE-DRILL", source.read())
+        # The drill main.py itself is never taken for the original.
+        other = os.path.join(os.path.dirname(self.host), "other")
+        with self.assertRaisesRegex(self.tool.DrillError, "is the drill main.py"):
+            self.tool.run("fake:board", 5, other, 5, self.factory(), self.serial(b""))
+        with contextlib.redirect_stdout(out):
+            self.tool.restore_command("fake:board", self.host, self.factory())
+        with open(os.path.join(self.board, "main.py"), "rb") as source:
+            self.assertEqual(source.read(), self.original)
+        # A host copy that does not match its record is never written.
+        with open(os.path.join(self.host, "main.py.drill-backup"), "ab") as target:
+            target.write(b"#")
+        with self.assertRaisesRegex(self.tool.DrillError, "does not match"):
+            self.tool.restore_command("fake:board", self.host, self.factory())
+
+    def test_drill_assets_are_not_board_files(self):
+        for name in ("tools/drill/fence_drill_main.py", "tools/device_fence_drill.py"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO, name)), name)
+            self.assertNotIn(name, push.BOARD_FILES)
+        paths = [board for _local, board in push.targets(REPO)]
+        self.assertTrue(paths)
+        self.assertEqual([path for path in paths if "drill" in path.lower()], [])
+        # The release main.py on the board is the repository's main.py.
+        self.assertIn((os.path.join(REPO, "main.py"), "/main.py"), push.targets(REPO))
+
+
+class FlushRecorder(io.StringIO):
+    """stdout that records what had been written at each flush."""
+
+    def __init__(self):
+        super().__init__()
+        self.flushed = []
+
+    def flush(self):
+        self.flushed.append(self.getvalue())
+        super().flush()
+
+
+@unittest.skipUnless(has_internal_sources(REPO), "The hardware drill tool stays in the development tree")
+class DrillWaitTests(unittest.TestCase):
+    """wait_done() follows the board through resets (drill rework after the first
+    device run): a silent stale handle is reopened, a vanished device node is waited
+    for, every relayed line is flushed at once, a timeout names the last drill line."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        self.addCleanup(sys.path.remove, os.path.join(REPO, "tools"))
+        import device_fence_drill
+        self.tool = device_fence_drill
+        self.now = [0.0]
+        self.opens = []
+
+    def clock(self):
+        return self.now[0]
+
+    def pause(self, seconds):
+        self.now[0] += seconds
+
+    def board(self, sessions):
+        """open_serial for a board whose n-th open yields sessions[n] (bytes), then
+        stays silent: each empty read takes the serial timeout of 1 s."""
+        test = self
+
+        class Link:
+            def __init__(self, port):
+                index = len(test.opens)
+                test.opens.append(port)
+                self.data = sessions[index] if index < len(sessions) else b""
+
+            def read(self, size):
+                data, self.data = self.data[:size], self.data[size:]
+                test.now[0] += 0.01 if data else 1.0
+                return data
+
+            def close(self): pass
+        return Link
+
+    def wait(self, sessions, timeout=120, port="fake:board", exists=None):
+        out = FlushRecorder()
+        with contextlib.redirect_stdout(out):
+            try:
+                return self.tool.wait_done(port, timeout, self.board(sessions), self.clock,
+                                           self.pause, **({"exists": exists} if exists else {})), out
+            except self.tool.DrillError as error:
+                return error, out
+
+    def test_a_silent_stale_handle_is_reopened(self):
+        # The board reset after the first line; the old handle never raises, it is silent.
+        result, out = self.wait([b"FENCE-DRILL BOOT streak=0\nFENCE-DRILL MKFS blocks=112\n",
+                                 b"FENCE-DRILL BOOT streak=1\n",
+                                 b"FENCE-DRILL DONE streak=5 op=1 errno=28\n"])
+        self.assertEqual(result, "FENCE-DRILL DONE streak=5 op=1 errno=28")
+        self.assertEqual(len(self.opens), 3)
+        self.assertLess(self.now[0], 60)
+        # Each relayed line reached the console with a flush of its own.
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines, ["FENCE-DRILL BOOT streak=0", "FENCE-DRILL MKFS blocks=112",
+                                 "FENCE-DRILL BOOT streak=1",
+                                 "FENCE-DRILL DONE streak=5 op=1 errno=28"])
+        self.assertEqual([text.count("\n") for text in out.flushed][:4], [1, 2, 3, 4])
+
+    def test_a_vanished_device_node_is_waited_for_and_reopened(self):
+        gone_at, answers = [None], []
+
+        def exists(port):
+            # The node is missing for 5 s after the reset, then back.
+            answer = gone_at[0] is None or self.now[0] >= gone_at[0] + 5
+            answers.append(answer)
+            return answer
+        sessions = [b"FENCE-DRILL BOOT streak=0\n", b"FENCE-DRILL DONE streak=5 op=1 errno=28\n"]
+        real_board = self.board(sessions)
+        test = self
+
+        def open_serial(port):
+            link = real_board(port)
+            if len(test.opens) == 1:
+                read = link.read
+
+                def vanishing(size):
+                    data = read(size)
+                    if not data and gone_at[0] is None:
+                        gone_at[0] = test.now[0]      # the board resets: the node goes
+                    return data
+                link.read = vanishing
+            return link
+        out = FlushRecorder()
+        with contextlib.redirect_stdout(out):
+            result = self.tool.wait_done("/dev/fake-node", 120, open_serial, self.clock,
+                                         self.pause, exists=exists)
+        self.assertEqual(result, "FENCE-DRILL DONE streak=5 op=1 errno=28")
+        self.assertEqual(self.opens, ["/dev/fake-node", "/dev/fake-node"])
+        self.assertIn(False, answers)
+        # Left as soon as the node vanished, not only after the stale limit.
+        self.assertLess(gone_at[0], 2)
+
+    def test_the_timeout_names_the_last_drill_line(self):
+        result, _out = self.wait([b"FENCE-DRILL BOOT streak=0\nFENCE-DRILL FILLED bytes=1\n"
+                                  b"FENCE-DRILL CAPTURE 12\nnoise\n"], timeout=30)
+        self.assertIsInstance(result, self.tool.DrillError)
+        self.assertIn("No FENCE-DRILL DONE within 30 s", str(result))
+        self.assertIn("last drill line: FENCE-DRILL CAPTURE 12", str(result))
+        self.assertGreater(len(self.opens), 1)          # reopened while silent
+        result, _out = self.wait([], timeout=10)
+        self.assertIn("no drill line seen", str(result))
+
+    def test_a_failed_drill_stops_at_once(self):
+        result, _out = self.wait([b"FENCE-DRILL FAILED capture 12: OSError: 5\n"])
+        self.assertIsInstance(result, self.tool.DrillError)
+        self.assertIn("FENCE-DRILL FAILED capture 12", str(result))
+
+
+class EnterRawSoftRebootTests(unittest.TestCase):
+    PROMPT = b"raw REPL; CTRL-B to exit\r\n>"
+
+    class Board(host_fakes.FakeSerial):
+        """Answers the raw-REPL control bytes; banner says whether Ctrl-D soft-reboots."""
+
+        def __init__(self, banner):
+            super().__init__()
+            self.banner = banner
+
+        def write(self, data):
+            prompt = EnterRawSoftRebootTests.PROMPT
+            if data == b"\r\x01" or data.endswith(b"\r\x01"):
+                self.incoming += prompt
+            elif data == b"\x04":
+                self.incoming += self.banner
+            return super().write(data)
+
+    def enter(self, banner):
+        import rawrepl
+        repl = rawrepl.RawRepl("/dev/ttyFAKE")
+        repl.ser = self.Board(banner)
+        with mock.patch.object(rawrepl.time, "sleep"), \
+                mock.patch.object(rawrepl, "SOFT_REBOOT_TIMEOUT_S", 0.05):
+            repl.enter_raw()
+        return repl
+
+    def test_enter_raw_reports_whether_a_soft_reboot_happened(self):
+        import rawrepl
+        self.assertIs(rawrepl.RawRepl("/dev/ttyFAKE").soft_rebooted, False)
+        repl = self.enter(b"soft reboot\r\n" + self.PROMPT)
+        self.assertIs(repl.soft_rebooted, True)
+        # Without the banner the fallback enters the raw REPL again: not confirmed.
+        repl = self.enter(b"")
+        self.assertIs(repl.soft_rebooted, False)
+        self.assertEqual(repl.ser.writes[-1], b"\r\x03\x03\r\x01")
+
+
+def file_tree(root):
+    result = {}
+    for folder, _dirs, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "rb") as source:
+                result[os.path.relpath(path, root)] = source.read()
+    return result
 
 
 if __name__ == "__main__":

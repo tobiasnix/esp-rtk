@@ -1,5 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Independent BLE/TCP NMEA distribution and optional TCP authentication."""
+
+from fanout_fixtures import (
+    ControlledReader,
+    DripReader,
+    FakeServer,
+    MpWriter,
+    _HandshakeTestCase,
+    run_async,
+    start_client_patches,
+    stop_client_patches,
+    until
+)
+
+from support import FakeStreamWriter as FakeWriter, FakeStreamReader as FakeReader
 import asyncio
 import inspect
 import unittest
@@ -9,133 +23,22 @@ import support
 from support import cfg, fanout, state
 
 
-class FakeReader:
-    def __init__(self, line):
-        self.line = line
-
-    async def read(self, amount):
-        result, self.line = self.line[:amount], self.line[amount:]
-        return result
 
 
-class FakeWriter:
-    def __init__(self, fails=False):
-        self.buf = bytearray()
-        self.geschlossen = False
-        self.fails = fails
-
-    def write(self, data):
-        if self.fails:
-            raise OSError(104, "Connection reset by peer")
-        self.buf.extend(data)
-
-    async def drain(self):
-        if self.fails:
-            raise OSError(104, "Connection reset by peer")
-
-    def close(self):
-        self.geschlossen = True
-
-    async def wait_closed(self):
-        pass
-
-    def get_extra_info(self, key):
-        return ("192.168.4.9", 5555)
 
 
-class MpWriter(FakeWriter):
-    """MicroPython-style stream: close() is a no-op, wait_closed() closes the socket.
-    drain number n in block_drains waits on gate (default: none blocks)."""
-    def __init__(self, block_drains=()):
-        super().__init__()
-        self.block_drains = set(block_drains)
-        self.gate = asyncio.Event()
-        self.drains = 0
-        self.fail_drains = set()
-        self.closes = 0
-
-    async def drain(self):
-        self.drains += 1
-        if self.drains in self.fail_drains:
-            raise OSError(104, "Connection reset by peer")
-        if self.drains in self.block_drains or 0 in self.block_drains:
-            await self.gate.wait()
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        self.geschlossen = True
-        self.closes += 1
 
 
-class DripReader:
-    """Sends the bytes of data (default: endless b"A") one every gap seconds."""
-    def __init__(self, gap, data=None):
-        self.gap, self.data, self.reads = gap, data, 0
-
-    async def read(self, amount):
-        await asyncio.sleep(self.gap)
-        self.reads += 1
-        if self.data is None:
-            return b"A"
-        chunk, self.data = self.data[:1], self.data[1:]
-        return chunk
 
 
-class ControlledReader:
-    """Returns scripted bytes one read at a time, then blocks until eof() or forever."""
-    def __init__(self, data=b""):
-        self.data = bytearray(data)
-        self.ended = asyncio.Event()
-
-    async def read(self, amount):
-        if self.data:
-            chunk = bytes(self.data[:amount]); del self.data[:amount]
-            return chunk
-        await self.ended.wait()
-        return b""
-
-    def eof(self):
-        self.ended.set()
 
 
-async def until(predicate, timeout=1.0):
-    loop = asyncio.get_running_loop()
-    end = loop.time() + timeout
-    while not predicate():
-        if loop.time() > end:
-            raise AssertionError("condition not reached within %.2f s" % timeout)
-        await asyncio.sleep(0.001)
 
 
-def lauf(coro):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        # Session writer tasks outlive the coroutine; settle them before closing.
-        pending = asyncio.all_tasks(loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending,
-                                                   return_exceptions=True))
-        loop.close()
 
 
-def start_client_patches(test):
-    """Isolate fanout's module state; the patches stop in tearDown."""
-    test.patches = [mock.patch.object(fanout, "clients", []),
-                    mock.patch.object(fanout, "_sessions", {}),
-                    mock.patch.dict(state.app.stats, {"nmea_tcp_client_stats": []})]
-    for patch in test.patches:
-        patch.start()
 
 
-def stop_client_patches(test):
-    for patch in reversed(test.patches):
-        patch.stop()
 
 
 class TestClientManagement(unittest.TestCase):
@@ -178,9 +81,9 @@ class TestClientManagement(unittest.TestCase):
         state.app.identity = {"stream_token": "STREAM123"}
         try:
             accepted, rejected = FakeWriter(), FakeWriter()
-            self.assertTrue(lauf(fanout._authenticate_client(
+            self.assertTrue(run_async(fanout._authenticate_client(
                 FakeReader(b"AUTH STREAM123\r\n"), accepted)))
-            self.assertFalse(lauf(fanout._authenticate_client(
+            self.assertFalse(run_async(fanout._authenticate_client(
                 FakeReader(b"AUTH WRONG\r\n"), rejected)))
         finally:
             state.app.identity = old
@@ -192,7 +95,7 @@ class TestClientManagement(unittest.TestCase):
         state.app.identity = {"stream_token": "STREAM123"}
         try:
             writer = FakeWriter()
-            self.assertFalse(lauf(fanout._authenticate_client(
+            self.assertFalse(run_async(fanout._authenticate_client(
                 FakeReader(b"A" * 97 + b"\n"), writer)))
         finally:
             state.app.identity = old
@@ -200,9 +103,9 @@ class TestClientManagement(unittest.TestCase):
     def test_tcp_authentication_can_be_disabled_without_sending_auth_bytes(self):
         cfg.CONFIG["nmea_tcp_auth_required"] = False
         writer = FakeWriter()
-        lauf(fanout._handle_client(FakeReader(b""), writer))
+        run_async(fanout._handle_client(FakeReader(b""), writer))
         self.assertEqual(bytes(writer.buf), b"")
-        self.assertTrue(writer.geschlossen)
+        self.assertTrue(writer.closed)
 
     def test_synchronous_removal_cancels_tasks_without_running_loop(self):
         # MicroPython's current_task() raises RuntimeError outside a task.
@@ -221,7 +124,7 @@ class TestClientManagement(unittest.TestCase):
         self.assertTrue(cfg.DEFAULT_CONFIG["nmea_tcp_auth_required"])
 
 
-class TestVerteilung(unittest.TestCase):
+class TestDistribution(unittest.TestCase):
     def setUp(self):
         start_client_patches(self)
         self.saved = dict(cfg.CONFIG)
@@ -232,7 +135,7 @@ class TestVerteilung(unittest.TestCase):
         cfg.CONFIG.update(self.saved)
 
     def test_without_clients_nothing_happens(self):
-        lauf(fanout.broadcast(b"$GNGGA,1\r\n"))
+        run_async(fanout.broadcast(b"$GNGGA,1\r\n"))
 
     def test_router_decouples_ble_and_tcp_with_separate_queues(self):
         class Ble:
@@ -241,7 +144,7 @@ class TestVerteilung(unittest.TestCase):
         router.route(b"one")
         self.assertEqual(router.ble_queue.qsize(), 1)
         self.assertEqual(router.tcp_queue.qsize(), 1)
-        self.assertEqual(lauf(router.ble_queue.get()), b"one")
+        self.assertEqual(run_async(router.ble_queue.get()), b"one")
         self.assertEqual(router.tcp_queue.qsize(), 1)
 
     def test_full_transport_only_loses_its_own_copy(self):
@@ -253,7 +156,7 @@ class TestVerteilung(unittest.TestCase):
         router.ble_queue.put_nowait(b"occupied")
         router.route(b"new")
         self.assertEqual(state.app.stats["ble_drops"], old_ble + 1)
-        self.assertEqual(lauf(router.tcp_queue.get()), b"new")
+        self.assertEqual(run_async(router.tcp_queue.get()), b"new")
 
     def test_ble_worker_yields_between_bounded_sentence_batches(self):
         source = inspect.getsource(fanout.NmeaSenderTask.run_ble)
@@ -367,7 +270,7 @@ class TestPerClientFanout(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.app.stats["nmea_tcp_drops"], 16)
             self.assertEqual(state.app.stats["tcp_queue_overflows"], 16)
             await until(lambda: a not in fanout.clients)
-        self.assertTrue(a.geschlossen)
+        self.assertTrue(a.closed)
         with self.assertRaises(asyncio.CancelledError):
             await reader_a
         await until(lambda: sa.writer_task.done())
@@ -453,7 +356,7 @@ class TestPerClientFanout(unittest.IsolatedAsyncioTestCase):
         await fanout.broadcast(b"$GNGGA,1\r\n")
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(reader, 1)
-        self.assertTrue(stalled.geschlossen)
+        self.assertTrue(stalled.closed)
         self.assertEqual(fanout.clients, [healthy])
         self.assertNotIn(id(stalled), fanout._sessions)
         self.assertEqual(bytes(healthy.buf), b"$GNGGA,1\r\n")
@@ -471,7 +374,7 @@ class TestPerClientFanout(unittest.IsolatedAsyncioTestCase):
             await until(lambda: a not in fanout.clients)
             await until(lambda: reader.done() and sa.writer_task.done())
         self.assertTrue(reader.cancelled())
-        self.assertTrue(a.geschlossen)
+        self.assertTrue(a.closed)
         logged.assert_called_once_with("RuntimeError")
         self.assertIsNone(sa.writer_task.exception())
         self.assertEqual(sa.stats["drops"], 1)
@@ -512,60 +415,6 @@ class TestPerClientFanout(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
 
-class _HandshakeTestCase(unittest.IsolatedAsyncioTestCase):
-    """Fanout state isolated for AUTH handshake and client-limit tests."""
-    max_clients = 4
-
-    async def asyncSetUp(self):
-        self.old_identity = state.app.identity
-        state.app.identity = {"stream_token": "STREAM123"}
-        self.writers = []
-        self.tasks = []
-        self.patches = [
-            mock.patch.object(fanout, "AUTH_TIMEOUT_SEC", 0.05),
-            mock.patch.object(fanout, "AUTH_DEADLINE_SEC", 0.2),
-            mock.patch.object(fanout, "clients", []),
-            mock.patch.object(fanout, "_sessions", {}),
-            mock.patch.object(fanout, "pending_auth", 0),
-            mock.patch.object(fanout, "log"),
-            mock.patch.dict(fanout.CONFIG, {"nmea_tcp_auth_required": True,
-                                            "nmea_tcp_max_clients": self.max_clients}),
-            mock.patch.dict(state.app.stats, {
-                "nmea_tcp_auth_failures": 0, "tcp_auth_failures": 0,
-                "nmea_tcp_rejected_full": 0, "nmea_tcp_client_stats": []}),
-        ]
-        for patch in self.patches:
-            patch.start()
-
-    async def asyncTearDown(self):
-        for writer in self.writers:
-            gate = getattr(writer, "gate", None)
-            if gate is not None:
-                gate.set()
-        pending = [task for task in self.tasks if not task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for patch in reversed(self.patches):
-            patch.stop()
-        state.app.identity = self.old_identity
-
-    def mp_writer(self, block_drains=()):
-        writer = MpWriter(block_drains)
-        self.writers.append(writer)
-        return writer
-
-    def handler(self, reader, writer):
-        task = asyncio.create_task(fanout._handle_client(reader, writer))
-        self.tasks.append(task)
-        return task
-
-    async def timed(self, coro):
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        result = await asyncio.wait_for(coro, 1)
-        return result, loop.time() - started
 
 
 class TestAuthDeadline(_HandshakeTestCase):
@@ -647,7 +496,7 @@ class TestAuthDeadline(_HandshakeTestCase):
         _result, elapsed = await self.timed(
             fanout._handle_client(DripReader(0.03), w))
         self.assertLess(elapsed, 0.35)
-        self.assertTrue(w.geschlossen)
+        self.assertTrue(w.closed)
         self.assertEqual(fanout.pending_auth, 0)
         self.assertEqual(fanout.clients, [])
         self.assertEqual(state.app.stats["nmea_tcp_auth_failures"], 1)
@@ -670,7 +519,7 @@ class TestAuthDeadline(_HandshakeTestCase):
                     task.cancel()
                     with self.assertRaises(asyncio.CancelledError):
                         await task
-                    self.assertTrue(w.geschlossen)     # only wait_closed() sets it
+                    self.assertTrue(w.closed)     # only wait_closed() sets it
                     self.assertEqual(fanout.pending_auth, 0)
                     self.assertNotIn(w, fanout.clients)
 
@@ -690,7 +539,7 @@ class TestClientLimit(_HandshakeTestCase):
                 await asyncio.sleep(0)
             self.assertEqual(bytes(w1.buf), b"AUTH REQUIRED\r\n")
             self.assertEqual(bytes(w2.buf), b"")
-            self.assertTrue(w2.geschlossen)
+            self.assertTrue(w2.closed)
             self.assertEqual(fanout.pending_auth, 1)
             self.assertEqual(state.app.stats["nmea_tcp_rejected_full"], 1)
             self.assertEqual(fanout.pending_auth + len(fanout.clients), 2)
@@ -698,7 +547,7 @@ class TestClientLimit(_HandshakeTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await t1
         self.assertEqual(fanout.pending_auth, 0)
-        self.assertTrue(w1.geschlossen)
+        self.assertTrue(w1.closed)
 
     async def test_limit_applies_without_authentication(self):
         fanout.CONFIG["nmea_tcp_auth_required"] = False
@@ -707,21 +556,12 @@ class TestClientLimit(_HandshakeTestCase):
         w = FakeWriter()
         await asyncio.wait_for(fanout._handle_client(FakeReader(b""), w), 1)
         self.assertEqual(bytes(w.buf), b"")
-        self.assertTrue(w.geschlossen)
+        self.assertTrue(w.closed)
         self.assertEqual(state.app.stats["nmea_tcp_rejected_full"], 1)
         self.assertEqual(len(fanout.clients), 1)
 
 
 
-class FakeServer:
-    def __init__(self):
-        self.closed = False
-
-    def close(self):
-        self.closed = True
-
-    async def wait_closed(self):
-        pass
 
 
 class TestSessionLifetime(unittest.IsolatedAsyncioTestCase):
@@ -798,7 +638,7 @@ class TestSessionLifetime(unittest.IsolatedAsyncioTestCase):
                                               return_exceptions=True), 1)
         self.assertTrue(sa.writer_task.done())
         self.assertTrue(sb.writer_task.done())
-        self.assertTrue(a.geschlossen and b.geschlossen)   # only wait_closed() sets it
+        self.assertTrue(a.closed and b.closed)   # only wait_closed() sets it
         self.assertEqual((a.closes, b.closes), (1, 1))
         self.assertEqual(fanout.clients, [])
         self.assertEqual(fanout._sessions, {})
@@ -831,7 +671,7 @@ class TestSessionLifetime(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(handler, 1)
         # The handshake itself succeeded; the epoch check rejected it.
         self.assertEqual(state.app.stats.get("nmea_tcp_auth_failures", 0), 0)
-        self.assertTrue(w.geschlossen)
+        self.assertTrue(w.closed)
         self.assertEqual(fanout.pending_auth, 0)
 
     async def test_handshake_after_rotation_uses_new_token(self):
@@ -853,7 +693,7 @@ class TestSessionLifetime(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(session.writer_task,
                                               return_exceptions=True), 1)
         self.assertTrue(session.writer_task.cancelled())
-        self.assertTrue(w.geschlossen)
+        self.assertTrue(w.closed)
         self.assertEqual(fanout.clients, [])
         self.assertEqual(state.app.stats["tcp_write_timeouts"], 0)
         self.assertEqual(session.stats["drops"], 1)

@@ -1,0 +1,210 @@
+{
+  "approved": false,
+  "review": "Provisional review before the device and text freeze",
+  "source": "V17.0.0 application visual coverage",
+  "fontDecision": "fonts/source-manifest.json sha256:c6727d5e673dc9ab15149d0fb0ede5301426f3c982e157af8d06100f47e0e6c5",
+  "targets": [
+    "80-ntrip/login.default",
+    "50-measure/measure.ready",
+    "76-field-setup/setup.current",
+    "76-field-setup/setup.rules",
+    "60-projects/projects.current",
+    "60-projects/projects.archive",
+    "70-project-detail/project.small-active",
+    "94-stakeout-projection/stakeout.import-counted",
+    "93-stakeout-guide/stakeout.guide-coarse",
+    "95-stakeout-list/stakeout.list-mixed",
+    "75-device/device.overview",
+    "80-ntrip/ntrip.confirmed",
+    "85-diag/diag.rtcm-streaming",
+    "85-diag/diag.log-errors",
+    "50-measure/measure.position-stale",
+    "93-stakeout-guide/stakeout.guide-fine",
+    "68-project-export/export.export",
+    "80-ntrip/restart.reconnecting",
+    "70-project-detail/project.line-detail",
+    "87-changelog/changelog.current",
+    "60-projects/projects.first-start"
+  ],
+  "cases": [
+    {
+      "id": "80-ntrip/login.default",
+      "target": "80-ntrip/login.default",
+      "screen": "S01",
+      "behavior": "tests/acceptance/80-ntrip.js login.default"
+    },
+    {
+      "id": "50-measure/measure.ready",
+      "target": "50-measure/measure.ready",
+      "screen": "S03",
+      "behavior": "tests/acceptance/50-measure.js measure.ready"
+    },
+    {
+      "id": "76-field-setup/setup.current",
+      "target": "76-field-setup/setup.current",
+      "screen": "S05",
+      "behavior": "tests/acceptance/76-field-setup.js setup.current"
+    },
+    {
+      "id": "76-field-setup/setup.rules",
+      "target": "76-field-setup/setup.rules",
+      "screen": "S05",
+      "behavior": "tests/acceptance/76-field-setup.js setup.rules"
+    },
+    {
+      "id": "60-projects/projects.current",
+      "target": "60-projects/projects.current",
+      "screen": "S07",
+      "behavior": "tests/acceptance/60-projects.js projects.current"
+    },
+    {
+      "id": "60-projects/projects.archive",
+      "target": "60-projects/projects.archive",
+      "screen": "S08",
+      "behavior": "tests/acceptance/60-projects.js projects.archive"
+    },
+    {
+      "id": "70-project-detail/project.small-active",
+      "target": "70-project-detail/project.small-active",
+      "screen": "S09",
+      "behavior": "tests/acceptance/70-project-detail.js project.small-active"
+    },
+    {
+      "id": "94-stakeout-projection/stakeout.import-counted",
+      "target": "94-stakeout-projection/stakeout.import-counted",
+      "screen": "S12",
+      "behavior": "tests/acceptance/94-stakeout-projection.js stakeout.import-counted"
+    },
+    {
+      "id": "93-stakeout-guide/stakeout.guide-coarse",
+      "target": "93-stakeout-guide/stakeout.guide-coarse",
+      "screen": "S13",
+      "behavior": "tests/acceptance/93-stakeout-guide.js stakeout.guide-coarse"
+    },
+    {
+      "id": "95-stakeout-list/stakeout.list-mixed",
+      "target": "95-stakeout-list/stakeout.list-mixed",
+      "screen": "S14",
+      "behavior": "tests/acceptance/95-stakeout-list.js stakeout.list-mixed"
+    },
+    {
+      "id": "75-device/device.overview",
+      "target": "75-device/device.overview",
+      "screen": "S15",
+      "behavior": "tests/acceptance/75-device.js device.overview"
+    },
+    {
+      "id": "80-ntrip/ntrip.confirmed",
+      "target": "80-ntrip/ntrip.confirmed",
+      "screen": "S17",
+      "behavior": "tests/acceptance/80-ntrip.js ntrip.confirmed"
+    },
+    {
+      "id": "85-diag/diag.rtcm-streaming",
+      "target": "85-diag/diag.rtcm-streaming",
+      "screen": "S20",
+      "behavior": "tests/acceptance/85-diag.js diag.rtcm-streaming"
+    },
+    {
+      "id": "85-diag/diag.log-errors",
+      "target": "85-diag/diag.log-errors",
+      "screen": "S21",
+      "behavior": "tests/acceptance/85-diag.js diag.log-errors"
+    },
+    {
+      "id": "50-measure/measure.position-stale",
+      "target": "50-measure/measure.position-stale",
+      "screen": "S30",
+      "behavior": "tests/acceptance/50-measure.js measure.position-stale"
+    },
+    {
+      "id": "93-stakeout-guide/stakeout.guide-fine",
+      "target": "93-stakeout-guide/stakeout.guide-fine",
+      "screen": "S31",
+      "behavior": "tests/acceptance/93-stakeout-guide.js stakeout.guide-fine"
+    },
+    {
+      "id": "68-project-export/export.export",
+      "target": "68-project-export/export.export",
+      "screen": "S32",
+      "behavior": "tests/acceptance/68-project-export.js export.export"
+    },
+    {
+      "id": "80-ntrip/restart.reconnecting",
+      "target": "80-ntrip/restart.reconnecting",
+      "screen": "S33",
+      "behavior": "tests/acceptance/80-ntrip.js restart.reconnecting"
+    },
+    {
+      "id": "70-project-detail/project.line-detail",
+      "target": "70-project-detail/project.line-detail",
+      "screen": "S40",
+      "behavior": "tests/acceptance/70-project-detail.js project.line-detail"
+    },
+    {
+      "id": "87-changelog/changelog.current",
+      "target": "87-changelog/changelog.current",
+      "screen": "S40",
+      "behavior": "tests/acceptance/87-changelog.js changelog.current"
+    },
+    {
+      "id": "60-projects/projects.first-start",
+      "target": "60-projects/projects.first-start",
+      "screen": "S41",
+      "behavior": "tests/acceptance/60-projects.js projects.first-start"
+    },
+    {
+      "id": "S34.high-contrast",
+      "target": "50-measure/measure.ready",
+      "screen": "S34",
+      "behavior": "tests/acceptance/50-measure.js measure.ready in high-contrast variants",
+      "equivalenceReview": "The high-contrast variants use the same descriptor, with the high-contrast tokens and variant-specific audits."
+    }
+  ],
+  "requiredScreens": [
+    "S01",
+    "S03",
+    "S05",
+    "S07",
+    "S08",
+    "S09",
+    "S12",
+    "S13",
+    "S14",
+    "S15",
+    "S17",
+    "S20",
+    "S21",
+    "S30",
+    "S31",
+    "S32",
+    "S33",
+    "S34",
+    "S40",
+    "S41"
+  ],
+  "requiredCases": [
+    "80-ntrip/login.default",
+    "50-measure/measure.ready",
+    "76-field-setup/setup.current",
+    "76-field-setup/setup.rules",
+    "60-projects/projects.current",
+    "60-projects/projects.archive",
+    "70-project-detail/project.small-active",
+    "94-stakeout-projection/stakeout.import-counted",
+    "93-stakeout-guide/stakeout.guide-coarse",
+    "95-stakeout-list/stakeout.list-mixed",
+    "75-device/device.overview",
+    "80-ntrip/ntrip.confirmed",
+    "85-diag/diag.rtcm-streaming",
+    "85-diag/diag.log-errors",
+    "50-measure/measure.position-stale",
+    "93-stakeout-guide/stakeout.guide-fine",
+    "68-project-export/export.export",
+    "80-ntrip/restart.reconnecting",
+    "70-project-detail/project.line-detail",
+    "87-changelog/changelog.current",
+    "60-projects/projects.first-start",
+    "S34.high-contrast"
+  ]
+}

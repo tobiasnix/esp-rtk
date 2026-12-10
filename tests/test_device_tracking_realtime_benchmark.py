@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
+
 import json
 import re
 import unittest
 
 import device_tracking_realtime_benchmark as benchmark
-from test_device_tracking_benchmark import BOUND, fake_device_modules, real_bindings, run_isolated
+from device_tracking_benchmark_fixtures import BOUND, fake_device_modules, real_bindings, run_isolated
 
 
 class TestRealtimeBenchmark(unittest.TestCase):

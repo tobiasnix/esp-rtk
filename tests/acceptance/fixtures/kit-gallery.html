@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- The harness inserts this template into current ui.APP_V2, whose real asset
+     links load app.js, app.css and i18n.js. No duplicated production shell. -->
+<template id="kit-template"><section id="kit-gallery" aria-labelledby="kit-title"><h1 id="kit-title"></h1><p id="kit-reference-phase"></p><div class="kit-gallery-grid"></div></section></template>
+<style>
+#kit-gallery{display:grid;gap:var(--space-16)}#kit-title{margin:0;font-size:var(--text-size-24)}
+.kit-gallery-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:var(--space-16);align-items:start}
+.kit-gallery-grid>.kit-card{display:grid;gap:var(--space-12)}.kit-gallery-grid .gallery-row{display:flex;flex-wrap:wrap;gap:var(--space-8);align-items:center}
+.kit-gallery-grid p{margin:0}.kit-gallery-grid .kit-button{max-width:100%}.kit-gallery-grid .kit-actions{align-self:start}
+.gallery-jump{display:grid;gap:var(--space-8)}.gallery-jump-section{min-height:600px}.gallery-jump-section h3{margin:0 0 var(--space-8)}
+@media(min-width:900px){.gallery-jump{grid-template-columns:200px minmax(0,1fr);align-items:start}}
+.gallery-gate-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-8);margin-block:var(--space-12)}
+</style>

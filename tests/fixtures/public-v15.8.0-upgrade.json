@@ -1,0 +1,186 @@
+{
+  "source_tag": "v15.8.0",
+  "synthetic": true,
+  "files": {
+    "survey.index.json": "{\"kind\": \"survey_index\", \"schema_version\": 4, \"global_sequence\": 6, \"checkpoint_order\": 6, \"active_segment\": 2, \"active_project_id\": \"project-6553f100-0001\", \"active_line_id\": null, \"feature_count\": 3, \"point_store_order\": 5, \"point_store_bytes\": 821}",
+    "survey.checkpoint.json": "{\"kind\": \"survey_checkpoint_stream\", \"schema_version\": 4, \"record\": \"header\", \"order\": 6, \"segment\": 1, \"offset\": 1063, \"profiles\": [{\"id\": \"profile-9bbce097\", \"version\": 1, \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}]}\n{\"record\": \"project\", \"project\": {\"id\": \"project-6553f100-0001\", \"name\": \"Synthetic public upgrade\", \"description\": \"\", \"created_at\": 1700000000}}\n{\"record\": \"line\", \"project_id\": \"project-6553f100-0001\", \"line\": {\"id\": \"line-6553f100-0002\", \"name\": \"Synthetic route\", \"state\": \"finished\", \"created_at\": 1700000000, \"finished_at\": 1700000000, \"properties\": {}, \"recording_mode\": \"route\", \"_summary\": {\"vertex_count\": 3, \"length_m\": 3.6220903491624243, \"quality_accepted_count\": 0, \"large_gap_count\": 0, \"max_gap_m\": 1.811045291877421, \"large_vertical_step_count\": 2, \"max_vertical_step_m\": 1.0, \"overlapping\": false}, \"finish_diagnostics\": null, \"point_count\": 3}}\n{\"record\": \"footer\", \"active_project_id\": \"project-6553f100-0001\", \"active_line_id\": null, \"auto_distance_m\": 1.0}\n",
+    "survey.points-v1.jsonl.g6553f100-0001.pjs": "[2, 3, \"line-6553f100-0002\", [8.0, 50.0, 100.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 3, 11, [-1, \"@\", 0]]]\n[2, 4, \"line-6553f100-0002\", [8.00002, 50.00001, 101.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 4, 11, [-1, \"@\", 0]]]\n[2, 5, \"line-6553f100-0002\", [8.00004, 50.00002, 102.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 5, 11, [-1, \"@\", 0]]]\n",
+    "survey.points-v1.jsonl.segments.json": "{\"kind\": \"point_store\", \"schema\": 3, \"generation\": 1700000000, \"segments\": [1], \"strings\": [\"profile-9bbce097\", \"SYNTH\"]}",
+    "identity.json": "{\"schema_version\": 3, \"device_code\": \"SYNTHETIC123\", \"stream_token\": \"0123456789abcdef0123456789abcdef\", \"ble_pin\": \"123456\"}",
+    "config.json": "{\"config_schema_version\": 3, \"wifi_ssid\": \"Synthetic-upgrade\", \"wifi_pass\": \"synthetic-only\", \"wifi_networks\": [], \"uart_id\": 1, \"uart_baud\": 115200, \"tx_pin\": 18, \"rx_pin\": 17, \"http_port\": 80, \"uart_rxbuf_bytes\": 16384, \"nmea_queue_size\": 512, \"status_led_pin\": 2, \"ble_mtu_size\": 20, \"ble_mtu_max\": 247, \"nmea_tcp_port\": 10110, \"nmea_tcp_legacy_port\": 2947, \"nmea_tcp_legacy_enabled\": true, \"nmea_tcp_max_clients\": 4, \"nmea_tcp_auth_required\": true, \"ap_ssid\": \"ESP-RTK-Setup\", \"ap_pass\": \"gnss-123456abcdef\", \"ap_ip\": \"192.168.4.1\", \"ap_channel_switch_interval_sec\": 60, \"ntrip_enabled\": true, \"ntrip_host\": \"\", \"ntrip_port\": 2101, \"ntrip_mount\": \"\", \"ntrip_user\": \"\", \"ntrip_pass\": \"\", \"ntrip_fallback_host\": \"\", \"ntrip_fallback_port\": 2101, \"ntrip_fallback_mount\": \"\", \"ntrip_fallback_user\": \"\", \"ntrip_fallback_pass\": \"\", \"ntrip_read_timeout_sec\": 5, \"ntrip_idle_timeout_sec\": 15, \"ntrip_connect_timeout_sec\": 15, \"ntrip_header_timeout_sec\": 10, \"ntrip_retry_delay_sec\": 5, \"ntrip_retry_max_sec\": 300, \"ntrip_max_retries\": 0, \"ntrip_gga_interval_sec\": 10, \"measurement_required_fix\": \"RTK_FIXED\", \"measurement_min_satellites\": 10, \"measurement_max_hdop\": 1.5, \"measurement_max_correction_age_sec\": 5.0, \"measurement_max_horizontal_spread_m\": 0.05, \"measurement_max_gst_horizontal_sigma_m\": 0.05, \"measurement_max_gst_vertical_sigma_m\": 0.1, \"measurement_quality_window_samples\": 5, \"ntrip_version\": 1, \"wdt_timeout\": 15000, \"gc_interval_ms\": 10000, \"fix_update_interval_ms\": 950, \"heartbeat_timeout_sec\": 60, \"log_level\": \"INFO\", \"log_mute\": \"GC\", \"hostname\": \"\", \"status_token\": \"\", \"config_token\": \"\", \"ntp_sync\": true, \"gsv_limit_per_sec\": 8, \"telemetry_interval_sec\": 1}"
+  },
+  "backup": {
+    "schema_version": 4,
+    "kind": "survey_backup",
+    "profiles": [
+      {
+        "id": "profile-9bbce097",
+        "version": 1,
+        "limits": {
+          "min_satellites": 10,
+          "max_hdop": 1.5,
+          "max_correction_age_sec": 5.0,
+          "max_horizontal_spread_m": 0.05,
+          "max_gst_horizontal_sigma_m": 0.05,
+          "max_gst_vertical_sigma_m": 0.1,
+          "quality_window_samples": 5,
+          "fix_quality": "RTK_FIXED"
+        }
+      }
+    ],
+    "projects": [
+      {
+        "id": "project-6553f100-0001",
+        "name": "Synthetic public upgrade",
+        "description": "",
+        "created_at": 1700000000,
+        "lines": [
+          {
+            "id": "line-6553f100-0002",
+            "name": "Synthetic route",
+            "state": "finished",
+            "created_at": 1700000000,
+            "finished_at": 1700000000,
+            "coordinates": [
+              [
+                8.0,
+                50.0,
+                100.0
+              ],
+              [
+                8.00002,
+                50.00001,
+                101.0
+              ],
+              [
+                8.00004,
+                50.00002,
+                102.0
+              ]
+            ],
+            "measurements": [
+              {
+                "recorded_at": 1700000000,
+                "fix_quality": 4,
+                "fix_status": "RTK_FIXED",
+                "satellites": 24,
+                "hdop": 0.6,
+                "correction_age_sec": 0.5,
+                "station_id": "SYNTH",
+                "accuracy_observation": null,
+                "receiver_accuracy": null,
+                "quality": {
+                  "accepted": false,
+                  "reasons": [
+                    "gst_required"
+                  ],
+                  "limits": {
+                    "min_satellites": 10,
+                    "max_hdop": 1.5,
+                    "max_correction_age_sec": 5.0,
+                    "max_horizontal_spread_m": 0.05,
+                    "max_gst_horizontal_sigma_m": 0.05,
+                    "max_gst_vertical_sigma_m": 0.1,
+                    "quality_window_samples": 5,
+                    "fix_quality": "RTK_FIXED"
+                  }
+                },
+                "source": "automatic",
+                "record_order": 3,
+                "profile_id": "profile-9bbce097"
+              },
+              {
+                "recorded_at": 1700000000,
+                "fix_quality": 4,
+                "fix_status": "RTK_FIXED",
+                "satellites": 24,
+                "hdop": 0.6,
+                "correction_age_sec": 0.5,
+                "station_id": "SYNTH",
+                "accuracy_observation": null,
+                "receiver_accuracy": null,
+                "quality": {
+                  "accepted": false,
+                  "reasons": [
+                    "gst_required"
+                  ],
+                  "limits": {
+                    "min_satellites": 10,
+                    "max_hdop": 1.5,
+                    "max_correction_age_sec": 5.0,
+                    "max_horizontal_spread_m": 0.05,
+                    "max_gst_horizontal_sigma_m": 0.05,
+                    "max_gst_vertical_sigma_m": 0.1,
+                    "quality_window_samples": 5,
+                    "fix_quality": "RTK_FIXED"
+                  }
+                },
+                "source": "automatic",
+                "record_order": 4,
+                "profile_id": "profile-9bbce097"
+              },
+              {
+                "recorded_at": 1700000000,
+                "fix_quality": 4,
+                "fix_status": "RTK_FIXED",
+                "satellites": 24,
+                "hdop": 0.6,
+                "correction_age_sec": 0.5,
+                "station_id": "SYNTH",
+                "accuracy_observation": null,
+                "receiver_accuracy": null,
+                "quality": {
+                  "accepted": false,
+                  "reasons": [
+                    "gst_required"
+                  ],
+                  "limits": {
+                    "min_satellites": 10,
+                    "max_hdop": 1.5,
+                    "max_correction_age_sec": 5.0,
+                    "max_horizontal_spread_m": 0.05,
+                    "max_gst_horizontal_sigma_m": 0.05,
+                    "max_gst_vertical_sigma_m": 0.1,
+                    "quality_window_samples": 5,
+                    "fix_quality": "RTK_FIXED"
+                  }
+                },
+                "source": "automatic",
+                "record_order": 5,
+                "profile_id": "profile-9bbce097"
+              }
+            ],
+            "properties": {},
+            "recording_mode": "route",
+            "_summary": {
+              "vertex_count": 3,
+              "length_m": 3.6220903491624243,
+              "quality_accepted_count": 0,
+              "large_gap_count": 0,
+              "max_gap_m": 1.811045291877421,
+              "large_vertical_step_count": 2,
+              "max_vertical_step_m": 1.0,
+              "overlapping": false
+            },
+            "finish_diagnostics": null
+          }
+        ],
+        "points": []
+      }
+    ],
+    "active_project_id": "project-6553f100-0001",
+    "active_line_id": null,
+    "auto_distance_m": 1.0
+  },
+  "journal_files": {
+    "survey.index.json": "{\"kind\": \"survey_index\", \"schema_version\": 4, \"global_sequence\": 6, \"checkpoint_order\": 0, \"active_segment\": 1, \"active_project_id\": \"project-6553f100-0001\", \"active_line_id\": null, \"feature_count\": 3, \"point_store_order\": 5, \"point_store_bytes\": 821}",
+    "survey.points-v1.jsonl.g6553f100-0001.pjs": "[2, 3, \"line-6553f100-0002\", [8.0, 50.0, 100.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 3, 11, [-1, \"@\", 0]]]\n[2, 4, \"line-6553f100-0002\", [8.00002, 50.00001, 101.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 4, 11, [-1, \"@\", 0]]]\n[2, 5, \"line-6553f100-0002\", [8.00004, 50.00002, 102.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, [-1, \"@\", 1], 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 5, 11, [-1, \"@\", 0]]]\n",
+    "survey.points-v1.jsonl.segments.json": "{\"kind\": \"point_store\", \"schema\": 3, \"generation\": 1700000000, \"segments\": [1], \"strings\": [\"profile-9bbce097\", \"SYNTH\"]}",
+    "survey.segment-000001.jsonl": "{\"event\": \"project_created\", \"project\": {\"id\": \"project-6553f100-0001\", \"name\": \"Synthetic public upgrade\", \"description\": \"\", \"created_at\": 1700000000, \"lines\": [], \"points\": []}, \"order\": 1, \"schema_version\": 4}\n{\"event\": \"line_started\", \"project_id\": \"project-6553f100-0001\", \"line\": {\"id\": \"line-6553f100-0002\", \"name\": \"Synthetic route\", \"state\": \"recording\", \"created_at\": 1700000000, \"finished_at\": null, \"coordinates\": [], \"measurements\": [], \"properties\": {}, \"recording_mode\": \"route\"}, \"auto_distance_m\": 1.0, \"order\": 2, \"schema_version\": 4}\n{\"event\": \"profile_registered\", \"order\": 3, \"schema_version\": 4, \"profile\": {\"id\": \"profile-9bbce097\", \"version\": 1, \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}}\n{\"event\": \"line_finished\", \"project_id\": \"project-6553f100-0001\", \"line_id\": \"line-6553f100-0002\", \"at\": 1700000000, \"order\": 6, \"schema_version\": 4}\n"
+  },
+  "backup_ndjson": "{\"kind\": \"survey_backup\", \"schema_version\": 4, \"record\": \"header\", \"profiles\": [{\"id\": \"profile-9bbce097\", \"version\": 1, \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}]}\n{\"record\": \"project\", \"project\": {\"id\": \"project-6553f100-0001\", \"name\": \"Synthetic public upgrade\", \"description\": \"\", \"created_at\": 1700000000}}\n{\"record\": \"line\", \"project_id\": \"project-6553f100-0001\", \"line\": {\"id\": \"line-6553f100-0002\", \"name\": \"Synthetic route\", \"state\": \"finished\", \"created_at\": 1700000000, \"finished_at\": 1700000000, \"properties\": {}, \"recording_mode\": \"route\", \"_summary\": {\"vertex_count\": 3, \"length_m\": 3.6220903491624243, \"quality_accepted_count\": 0, \"large_gap_count\": 0, \"max_gap_m\": 1.811045291877421, \"large_vertical_step_count\": 2, \"max_vertical_step_m\": 1.0, \"overlapping\": false}, \"finish_diagnostics\": null}}\n{\"record\": \"vertex\", \"project_id\": \"project-6553f100-0001\", \"line_id\": \"line-6553f100-0002\", \"coordinate\": [8.0, 50.0, 100.0], \"measurement\": {\"recorded_at\": 1700000000, \"fix_quality\": 4, \"fix_status\": \"RTK_FIXED\", \"satellites\": 24, \"hdop\": 0.6, \"correction_age_sec\": 0.5, \"station_id\": \"SYNTH\", \"accuracy_observation\": null, \"receiver_accuracy\": null, \"quality\": {\"accepted\": false, \"reasons\": [\"gst_required\"], \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}, \"source\": \"automatic\", \"record_order\": 3, \"profile_id\": \"profile-9bbce097\"}}\n{\"record\": \"vertex\", \"project_id\": \"project-6553f100-0001\", \"line_id\": \"line-6553f100-0002\", \"coordinate\": [8.00002, 50.00001, 101.0], \"measurement\": {\"recorded_at\": 1700000000, \"fix_quality\": 4, \"fix_status\": \"RTK_FIXED\", \"satellites\": 24, \"hdop\": 0.6, \"correction_age_sec\": 0.5, \"station_id\": \"SYNTH\", \"accuracy_observation\": null, \"receiver_accuracy\": null, \"quality\": {\"accepted\": false, \"reasons\": [\"gst_required\"], \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}, \"source\": \"automatic\", \"record_order\": 4, \"profile_id\": \"profile-9bbce097\"}}\n{\"record\": \"vertex\", \"project_id\": \"project-6553f100-0001\", \"line_id\": \"line-6553f100-0002\", \"coordinate\": [8.00004, 50.00002, 102.0], \"measurement\": {\"recorded_at\": 1700000000, \"fix_quality\": 4, \"fix_status\": \"RTK_FIXED\", \"satellites\": 24, \"hdop\": 0.6, \"correction_age_sec\": 0.5, \"station_id\": \"SYNTH\", \"accuracy_observation\": null, \"receiver_accuracy\": null, \"quality\": {\"accepted\": false, \"reasons\": [\"gst_required\"], \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}, \"source\": \"automatic\", \"record_order\": 5, \"profile_id\": \"profile-9bbce097\"}}\n{\"record\": \"footer\", \"active_project_id\": \"project-6553f100-0001\", \"active_line_id\": null, \"auto_distance_m\": 1.0}\n{\"record\": \"integrity\", \"algorithm\": \"sha256\", \"content_sha256\": \"afd5e4b9b8ca8d7f484169b7aee10269ff6ff9d08ce159fb88e4370ea3c1f928\", \"records\": 7}\n",
+  "archive_files": {
+    "survey.archives/index.json": "{\"kind\": \"survey_archive_index\", \"schema_version\": 4, \"archives\": [{\"id\": \"archive-6553f100-0003\", \"project_id\": \"project-6553f100-0001\", \"name\": \"Synthetic public upgrade\", \"created_at\": 1700000000, \"archived_at\": 1700000000, \"point_count\": 3, \"line_count\": 1, \"size_bytes\": 2087, \"schema_version\": 4, \"sha256\": \"798f79ed541c8dc448a042f6dc93f5e840767c80389d4d91b7142bdbff551367\"}]}",
+    "survey.archives/archive-6553f100-0003.ndjson": "{\"kind\": \"survey_backup\", \"schema_version\": 4, \"record\": \"header\", \"profiles\": [{\"id\": \"profile-9bbce097\", \"version\": 1, \"limits\": {\"min_satellites\": 10, \"max_hdop\": 1.5, \"max_correction_age_sec\": 5.0, \"max_horizontal_spread_m\": 0.05, \"max_gst_horizontal_sigma_m\": 0.05, \"max_gst_vertical_sigma_m\": 0.1, \"quality_window_samples\": 5, \"fix_quality\": \"RTK_FIXED\"}}], \"encoding\": \"compact-measurements-v1\"}\n{\"record\": \"project\", \"project\": {\"id\": \"project-6553f100-0001\", \"name\": \"Synthetic public upgrade\", \"description\": \"\", \"created_at\": 1700000000}}\n{\"record\": \"line\", \"project_id\": \"project-6553f100-0001\", \"line\": {\"id\": \"line-6553f100-0002\", \"name\": \"Synthetic route\", \"state\": \"finished\", \"created_at\": 1700000000, \"finished_at\": 1700000000, \"properties\": {}, \"recording_mode\": \"route\", \"_summary\": {\"vertex_count\": 3, \"length_m\": 3.6220903491624243, \"quality_accepted_count\": 0, \"large_gap_count\": 0, \"max_gap_m\": 1.811045291877421, \"large_vertical_step_count\": 2, \"max_vertical_step_m\": 1.0, \"overlapping\": false}, \"finish_diagnostics\": null}}\n[\"v\", \"project-6553f100-0001\", \"line-6553f100-0002\", [8.0, 50.0, 100.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, \"SYNTH\", 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 3, 11, \"profile-9bbce097\"]]\n[\"v\", \"project-6553f100-0001\", \"line-6553f100-0002\", [8.00002, 50.00001, 101.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, \"SYNTH\", 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 4, 11, \"profile-9bbce097\"]]\n[\"v\", \"project-6553f100-0001\", \"line-6553f100-0002\", [8.00004, 50.00002, 102.0], [-1, 0, 1700000000, 1, 4, 2, {\"$\": 3}, 3, 24, 4, 0.6, 5, 0.5, 6, \"SYNTH\", 8, null, 9, null, 10, [-1, 29, false, 30, [\"gst_required\"]], 7, {\"$\": 0}, 12, 5, 11, \"profile-9bbce097\"]]\n{\"record\": \"footer\", \"active_project_id\": \"project-6553f100-0001\", \"active_line_id\": null, \"auto_distance_m\": 1.0}\n{\"record\": \"integrity\", \"algorithm\": \"sha256\", \"content_sha256\": \"798f79ed541c8dc448a042f6dc93f5e840767c80389d4d91b7142bdbff551367\", \"records\": 7}\n"
+  }
+}

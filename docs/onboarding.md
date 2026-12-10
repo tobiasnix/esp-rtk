@@ -8,8 +8,8 @@ the first quick start are in [../README.md](../README.md).
 
 Device ID, hostname, device code, BLE passkey, setup network name, and stream
 token belong in a protected device record. All of them are served only to an
-authenticated session, by the label page `/label` and by `GET /api/label`
-(`web.py`). The label page renders two QR codes: one for joining the setup
+authenticated session in **Device → Access & label** and through
+`GET /api/label`. The label renders two QR codes: one for joining the setup
 access point and one for opening the portal (`wifi_qr_payload()`,
 `portal_qr_payload()` in `web.py`).
 
@@ -29,9 +29,10 @@ device code in clear text, next to the stored Wi-Fi and NTRIP credentials
    device-specific password (`net.py`, `cfg_factory.py`).
 3. Most phones open the sign-in page by themselves (captive portal) and show
    **Device -> Connections -> Internet & corrections** after signing in.
-   Otherwise open `http://192.168.4.1/#device/configuration` (an old link that
-   the portal forwards to that page) and sign in with the device code from the
-   label.
+   Otherwise open `http://192.168.4.1/#device/connections/edit` in the
+   browser and sign in with the device code from the label. Sign-in requires
+   JavaScript. The receiver opens the same hotspot automatically when none
+   of its saved networks is reachable.
 4. Under **Device -> Connections -> Internet & corrections**, enter the primary Wi-Fi network, any
    fallback networks (one `SSID` or `SSID:password` per line), and the NTRIP
    caster host, port, mountpoint, and credentials. A caster host looks like
@@ -80,11 +81,33 @@ device code in clear text, next to the stored Wi-Fi and NTRIP credentials
 - A restart keeps the configuration and the projects.
 - A test point shows a running state and its result in the action bar of the
   measure screen, and **Undo** removes it within 6 seconds.
+- Expand **Session overview** below the measurement gate to see the receiver,
+  the current line and up to 128 recorded points received in this browser tab.
+  Missing line points remain gaps; this view does not load the whole project.
+  Reloading starts a new view. Outdated positions are marked explicitly.
 - With NTRIP switched off, the measure screen and the header say so and offer
   the NTRIP settings.
 
 Bluetooth Classic and SPP are not part of the acceptance: the ESP32-S3
 supports Bluetooth LE only.
+
+## Control-point check
+
+Before field work, set the antenna height in **Measure → Field setup** from
+the ground point to the antenna phase centre, including the pole and antenna
+offset. Keep the antenna level, the pole vertical, the ground plane centred
+and the mounting repeatable; record the ground-plane diameter, reference
+height and mount, and keep the setup unchanged between control and survey.
+
+1. Use a known control point with a clear sky view and a compatible coordinate
+   and height reference.
+2. Take at least five independent setups, lifting and centring the pole again
+   between observations.
+3. Record time to RTK FIXED, satellites, HDOP, correction age, GST, and the
+   horizontal and vertical residuals against the control point.
+4. Repeat on a second day. Adopt a changed antenna or ground-plane setup only
+   when repeatability and residuals do not worsen and no systematic offset
+   appears. A good GST estimate alone does not establish absolute accuracy.
 
 ## Reset
 
@@ -94,23 +117,14 @@ the configured network list, both NTRIP user and password pairs, and the two
 obsolete tokens; it rotates the stream token, and it deletes the BLE bonds,
 the staged configuration files, and the survey event journal.
 
-Three things it does **not** do:
+The reset also removes the point store, archived projects, imported stakeout
+sets (including retained migration folders), and field-diagnostics recordings.
+The recorder is stopped before its files are deleted. A failed deletion is
+reported as an incomplete reset; repeat the reset after correcting the storage
+error. Do not interrupt the reset or hand the device on after a reported failure.
 
-- It does not delete the point store or the archived projects. Measured points
-  survive a factory reset; delete the projects in the portal before handing a
-  device on (see [known-limitations.md](known-limitations.md)).
-- It does not delete the field-diagnostics recordings, `field-diagnostics-*.jsonl`
-  and `field-diagnostics.state` (`field_diagnostics.py`), which also contain
-  measured positions. The portal offers no way to delete or export-then-delete
-  them: the field-diagnostics endpoints only start, stop, and mark the
-  recorder, or export it (`web.py`). The only way recordings leave the device
-  on their own is the recorder's oldest-first rotation, once 32 segments of
-  128 KiB exist or sooner if the flash reserve is tight, so existing
-  recordings can still be present when a device is handed on. To be sure
-  they are gone, erase the filesystem or reflash the device (see
-  [known-limitations.md](known-limitations.md)).
-- It does not change the device identity or the access-point password, so the
-  printed label, the device code, and both QR codes stay valid.
+The device identity and access-point password are retained, so the printed
+label, device code, and both QR codes stay valid.
 
 After a reset, the full setup and acceptance above are required again. The
 details of what is cleared are in [technical.md](technical.md),

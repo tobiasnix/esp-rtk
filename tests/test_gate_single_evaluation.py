@@ -38,7 +38,23 @@ class FakeReceiver:
     """The receiver facade a MeasurementSession reads, without NMEA or a gate."""
 
     def __init__(self, last_fix):
+        self._seq = 0
+        self.version_calls = 0
         self.last_fix = last_fix
+
+    @property
+    def last_fix(self):
+        return self._last_fix
+
+    @last_fix.setter
+    def last_fix(self, fix):
+        # Every assignment is a newly published fix version, like ReceiverState.
+        self._last_fix = fix
+        self._seq += 1
+
+    def fix_version(self):
+        self.version_calls += 1
+        return (self._seq, 0)
 
     def fix_is_stale(self, now_ms=None):
         return False
@@ -266,7 +282,6 @@ class TestGateSingleEvaluation(unittest.TestCase):
                                                    lat=50.0 + 0.000001))
             await real_sleep(0)
 
-        self.now = clock["now"]
         with mock.patch.object(time, "ticks_ms", side_effect=lambda: clock["now"]), \
                 mock.patch.object(measurement.asyncio, "sleep_ms", sleep_ms), \
                 mock.patch.object(measurement, "quality_check",
@@ -275,6 +290,109 @@ class TestGateSingleEvaluation(unittest.TestCase):
         self.assertEqual(2, result["accuracy_observation"]["samples"])
         self.assertEqual(4, clock["sleeps"])
         self.assertEqual(2, counted.call_count)
+        # Polls 2-4 saw the accepted marker again and never asked for the version.
+        self.assertEqual(2, receiver.version_calls)
+
+    def run_sampling(self, receiver, mode, swaps, cancel_after=None):
+        """collect(mode) over receiver; swaps[n] replaces last_fix at the n-th poll sleep.
+
+        Returns (session, clock, quality_check calls, result or the raised ValueError);
+        clock["seen"] holds (phase, waiting_reasons, rejected_samples, collected) at every sleep,
+        taken before the swap; at sleep cancel_after the session is cancelled."""
+        session = MeasurementSession(receiver)
+        clock = {"now": 100_000, "sleeps": 0, "seen": []}
+        real_sleep = asyncio.sleep
+
+        async def sleep_ms(ms):
+            clock["now"] += ms
+            clock["sleeps"] += 1
+            progress = session.progress
+            clock["seen"].append((progress["phase"], list(progress["waiting_reasons"]),
+                                  progress["rejected_samples"], progress["collected"]))
+            if clock["sleeps"] in swaps:
+                receiver.last_fix = swaps[clock["sleeps"]]
+            if clock["sleeps"] == cancel_after:
+                session.cancel()
+            await real_sleep(0)
+
+        with mock.patch.object(time, "ticks_ms", side_effect=lambda: clock["now"]), \
+                mock.patch.object(measurement.asyncio, "sleep_ms", sleep_ms), \
+                mock.patch.object(measurement, "quality_check",
+                                  wraps=measurement.quality_check) as counted:
+            try:
+                result = asyncio.run(session.collect(mode))
+            except ValueError as error:
+                result = error
+        return session, clock, counted.call_count, result
+
+    @staticmethod
+    def fixes():
+        """good (exact, with GST), second and third: later epochs 10 and 20 e8 units north."""
+        good = exact_fix(dict(GGA, utc="120000.00", receiver_accuracy=dict(GST)))
+        second = dict(good, utc="120001.00", lat_e8=good["lat_e8"] + 10)
+        third = dict(good, utc="120002.00", lat_e8=good["lat_e8"] + 20)
+        return good, second, third
+
+    def test_sampling_judges_a_rejected_fix_once(self):
+        good, second, third = self.fixes()
+        session, clock, calls, result = self.run_sampling(
+            FakeReceiver(dict(good, hdop=9.9)), 2, {4: second, 5: third})
+        self.assertEqual(2, result["accuracy_observation"]["samples"])
+        self.assertEqual(3, calls)                       # refused once, then two new fixes
+        self.assertEqual(1, session.progress["rejected_samples"])
+        # The verdict of the refused fix stands over all four polls.
+        self.assertEqual([("waiting_fix", ["hdop_too_high"], 1, 0)] * 4, clock["seen"][:4])
+
+    def test_sampling_judges_the_gst_completion_of_a_rejected_fix(self):
+        good, second, _third = self.fixes()
+        bare = {key: value for key, value in good.items() if key != "receiver_accuracy"}
+        session, _clock, calls, result = self.run_sampling(
+            FakeReceiver(bare), 2, {2: dict(good), 4: second})
+        self.assertEqual(2, result["accuracy_observation"]["samples"])
+        self.assertEqual(3, calls)                       # bare, completed, second
+        self.assertEqual(1, session.progress["rejected_samples"])
+
+    def test_sampling_judges_a_corrected_gst_of_the_same_fix(self):
+        good, second, _third = self.fixes()
+        coarse = dict(good, receiver_accuracy=dict(GST, horizontal_sigma_m=5.0))
+        session, _clock, calls, result = self.run_sampling(
+            FakeReceiver(coarse), 2, {2: dict(good), 4: second})
+        self.assertEqual(2, result["accuracy_observation"]["samples"])
+        self.assertEqual(3, calls)
+        self.assertEqual(1, session.progress["rejected_samples"])
+
+    def test_sampling_judges_a_corrected_gga_of_the_same_fix(self):
+        good, second, _third = self.fixes()
+        session, _clock, calls, result = self.run_sampling(
+            FakeReceiver(dict(good, hdop=9.9)), 2, {2: dict(good), 4: second})
+        self.assertEqual(2, result["accuracy_observation"]["samples"])
+        self.assertEqual(3, calls)                       # refused, corrected, second
+        self.assertEqual(1, session.progress["rejected_samples"])
+
+    def test_sampling_never_takes_the_same_marker_twice(self):
+        # M with GST accepted -> M without GST -> M with GST again: still one sample.
+        good, second, _third = self.fixes()
+        bare = {key: value for key, value in good.items() if key != "receiver_accuracy"}
+        for mode in (2, "quality"):
+            with self.subTest(mode=mode), \
+                    mock.patch.dict(cfg.CONFIG, {"measurement_quality_window_samples": 2}):
+                # cancel_after=30 only ends a regressed loop that would take the
+                # same marker forever; a passing run finishes at the sixth sleep.
+                _session, clock, _calls, result = self.run_sampling(
+                    FakeReceiver(dict(good)), mode, {2: bare, 3: dict(good), 6: second},
+                    cancel_after=30)
+                self.assertEqual([1] * 5, [seen[3] for seen in clock["seen"][1:6]])
+                self.assertEqual(2, result["accuracy_observation"]["samples"])
+                self.assertEqual(6, clock["sleeps"])     # done only after the second marker
+
+    def test_quality_mode_judges_a_rejected_fix_once(self):
+        good, _second, _third = self.fixes()
+        session, _clock, calls, result = self.run_sampling(
+            FakeReceiver(dict(good, hdop=9.9)), "quality", {}, cancel_after=6)
+        self.assertIsInstance(result, ValueError)        # "Measurement cancelled."
+        self.assertEqual(1, calls)
+        self.assertEqual(1, session.progress["rejected_samples"])
+        self.assertEqual(["hdop_too_high"], session.progress["waiting_reasons"])
 
 
 if __name__ == "__main__":

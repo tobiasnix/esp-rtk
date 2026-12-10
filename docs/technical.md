@@ -25,15 +25,30 @@ mDNS.
 
 | Item | Value | Defined in |
 |---|---|---|
-| Firmware version string | `ESP-RTK V16.0.0` | `cfg.py` `CONFIG["version"]` |
+| Firmware version string | `ESP-RTK V16.0.1` | `cfg.py` `CONFIG["version"]` |
 | Configuration schema | 3 | `cfg.py` `CONFIG["config_schema_version"]` |
-| Survey data schema | 5 (schemas 2 to 4 are still readable) | `tracking/common.py` `SCHEMA_VERSION`, `LEGACY_SCHEMA_VERSIONS` |
+| Survey data schema | 5 (schema 4 is still readable) | `tracking/common.py` `SCHEMA_VERSION`, `LEGACY_SCHEMA_VERSIONS` |
 | Point-store schema | 4 (record markers 2 legacy, 3 exact) | `pointstore.py` `POINT_STORE_SCHEMA` |
 | Device identity schema | 3 | `identity.py` `IDENTITY_SCHEMA_VERSION` |
-| Browser asset version | `16.0.0` | `assets.py` `ASSET_VERSION` |
+| Browser asset version | `16.0.1` | `assets.py` `ASSET_VERSION` |
 
 The firmware version is deliberately excluded from `config.json`, so an old
 configuration file cannot pin an old version string after an update.
+
+### Upgrade guarantee
+
+Upgrades from every public release starting with **V15.8.0** are supported
+indefinitely. This includes configuration schema 3, identity schema 3, survey
+schema 4 journals, stream checkpoints, indices, archives and backups, point-store
+manifest 3 with record marker 2, and profile IDs written in hash order. Float
+coordinates retain the `legacy_float32` precision label; the `.v4` migration copy
+and exact coordinates relabelled by V15.8.1 remain supported. Port 2947 remains
+a documented compatibility listener. A downgrade to V15.8.1 is not supported;
+a subsequent upgrade does read the data that V15.8.1 wrote back.
+
+Private configuration, point-store and survey formats predating V15.8.0 are
+no longer migrated. Survey schemas 1, 2 and 3 are rejected on restore; use a
+verified schema-5 copy made before upgrading. Schema 4 support has no expiry.
 
 ### Device identity
 
@@ -67,17 +82,19 @@ documentation.
 | `boot.py` | Unmodified MicroPython boot template; kept under version control so a freshly flashed board matches a grown one. |
 | `cfg.py` | `CONFIG` defaults, the apply policy per key, constants, and the public configuration and logging API; the lowest layer, with no dependency on other application modules. |
 | `cfg_validation.py` | Pure validation and presentation helpers: settings validation, Wi-Fi network lists, HTML escaping, subnet comparison. |
-| `cfg_store.py` | Transactional persistence: atomic JSON writes, crash recovery, schema migration, pending and last-good staging. |
+| `cfg_store.py` | Configuration validation and recovery policy, pending and last-good staging; verified replacement through `fsutil.py`. |
 | `cfg_boot.py` | Boot health: exponential backoff, boot counter, planned-reset marker, reset-cause naming. |
 | `cfg_factory.py` | Factory reset, BOOT-button hold evaluation, access-point password generation. |
 | `cfg_logging.py` | RTC flight recorder and the wear-limited persistent error log. |
 | `identity.py` | Stable device identity, device code, stream token, BLE passkey, and the names derived from the factory MAC. |
+| `fsutil.py` | Leaf helpers for clocks, encodings and verified file replacement/promotion. Writers, format validators and recovery candidate policies remain with each owner. |
 | `access.py` | Short-lived administrator sessions: login throttling, session and CSRF tokens, cookie parsing. |
 | `state/__init__.py` | The `state` interface and runtime core: the `app` object and its statistics literal, the bounded `SimpleQueue` (backed by a `deque`), task heartbeats, the `supervise()` restart wrapper, and `shutdown_event`. Callers import only from `state`, never from its parts. |
 | `state/receiver.py` | Fix, freshness and gate state of `app`: `update_fix`, `attach_gst`, fix age, the RTK gate cache and its hold, quality streaks, and `GST_GRACE_MS`. |
 | `state/link.py` | Link state of `app`: access and NTRIP state, receiver UART silence and link health, and `corrections_health`. |
 | `state/system.py` | System state of `app`: uptime, clock steps, loop lag window, task heartbeat, the error list, device identity, `clock_is_valid`, and the `_instances` registry. |
 | `state/storage.py` | Storage state of `app`: the maintenance flag and the recording probe. |
+| `state/transport.py` | Lazy typed, read-only `TransportStats`, `LinkStats` and `SystemStats` views of the same `app.stats` dict; first acquired by an opt-in parallel benchmark, never imported by ordinary boot/status/SSE. |
 | `net.py` | Wi-Fi station and access point management plus the NTRIP client and the RTCM message counter. |
 | `discovery.py` | Captive DNS during setup and a small mDNS responder for the portal and the NMEA service. |
 | `gnss.py` | UART reader, NMEA checksum and whitelist filtering, GGA and GST parsing, GST re-enable retries, the route startup guard, and the status LED. |
@@ -95,6 +112,7 @@ documentation.
 | `tracking/journal.py` | The event journal, index and checkpoint: append, load, replay and compaction. |
 | `tracking/archive.py` | Project archives: write, verify, reactivate and stream archived projects. |
 | `tracking/restore.py` | Survey backups and the one restore entry with its staged, power-cut safe activation. |
+| `tracking/reactivation.py` | Lazy archive-only reactivation transaction: staged new point segments, immutable project metadata, durable commit, boot recovery and archive cleanup. |
 | `tracking/summary.py` | Survey status, capacity and the cached line summaries. |
 | `tracking/exports.py` | Map data and the GeoJSON and CSV export streams. |
 | `tracking/recording.py` | Live recording: lines, vertices, asset points, undo and the fix worker. |
@@ -104,7 +122,7 @@ documentation.
 | `stakeout_progress.py` | Stakeout progress and confirmation: the point checker, the per-project `progress.jsonl` log, the fold of its events with the target generations, the decision rule, compaction, the restore floor, and the count of unowned folders. |
 | `stakeout_export.py` | Streamed stakeout export (GeoJSON and CSV) as a snapshot of its start; imported only by the export handler. |
 | `measurement.py` | Measurement session: progress, cancel, and the sample loop that averages distinct accepted fixes. |
-| `parallel_benchmark.py` | Isolated synthetic tracking load used as a release gate; refuses to run while production survey data exists. |
+| `parallel_benchmark.py` | Isolated synthetic tracking load used as a release gate. Boot loads it only if `parallel-benchmark.json`, `.tmp` or `.previous` may exist; authenticated benchmark handlers also load it on demand. Inventory and recording safeguards remain enforced. |
 | `field_diagnostics.py` | Optional bounded NDJSON field recorder with explicit UTC validity, boot and session IDs, and RTCM signal observations. |
 | `events.py` | The server-sent event stream `GET /api/events`: frame encoding, bounded drain and flush, and the hub that builds one live frame per tick for all subscribers. The sources are injected by `main.py`, so the module does not import `web`. |
 | `web_routing.py` | Declarative transport policy per path: allowed methods, method-error text, and request body limit. |
@@ -115,8 +133,6 @@ documentation.
 | `app.js`, `app.css` | The field application (status, projects, device) served to the browser. `app.js` is built from `src/` – never edit it directly. |
 | `src/*.js` | Build sources of `app.js`, concatenated in file-name order by `push.py`; never on the board. |
 | `app.js.gz`, `app.css.gz`, `i18n.js.gz` | Pre-compressed copies of the above, rebuilt by `push.py` and served when the client accepts gzip. |
-| `pages.js`, `pages.css` | Shared behaviour and styling for the support pages: sign-in, setup, diagnostics, label. |
-| `base.css` | Base stylesheet loaded before `pages.css`. |
 | `i18n.js` | Complete German and English dictionaries for the browser; machine-readable results stay English. |
 | `qr.js` | Local QR code rendering for the Wi-Fi and portal codes on the label page. |
 
@@ -152,8 +168,8 @@ a shutdown; the only shutdown path resets the board one second later.
 |---|---|---|
 | `field_diagnostics` | `recorder.run` | Periodic sampling and bounded flushing of the field recorder. |
 | `watchdog` | `watchdog_task` | Feeds the hardware watchdog only while every watched task is alive. |
-| `gc` | `gc_task` | Periodic `gc.collect()` on `gc_interval_ms`. |
-| `loop_lag` | `loop_lag_task` | Measures event-loop lag every 100 ms into `stats.loop_lag_ms`/`loop_lag_max_ms` (since boot) and the field recorder's per-sample maximum; not a watched task. |
+| `gc` | `gc_task` | Periodic `gc.collect()` on `gc_interval_ms`; `stats.periodic_gc` reports count, last and maximum duration in ms, free bytes before/after, and completion uptime in seconds. Field samples copy this report. |
+| `loop_lag` | `loop_lag_task` | Measures event-loop lag every 100 ms into `stats.loop_lag_ms`/`loop_lag_max_ms` (since boot) and the field recorder's per-sample maximum; not a watched task. On a lag over 1 s it copies `fsutil.STORAGE_STEP` (the longest storage leaf step since the previous tick, the sum and count of all of them) with the lag into `stats.loop_lag_step` and the recorder's `lag_steps`; every tick resets the step in place without allocating. Classes: `storage` (sum ≥ 0.8 × lag), `partial`, `unknown` (nothing tagged), never "not storage". |
 | `led` | `StatusLED.run` | Status LED: fast blink without a fix, one-second blink with any other fix, steady on at RTK FIXED. |
 | `network` | `NetworkManager.run` | Station and access-point lifecycle, reconnects, pending-configuration verdict. |
 | `ntrip` | `NtripClient.run` | Caster connection, failover, backoff, RTCM to UART, periodic GGA upload. |
@@ -203,6 +219,12 @@ storage stay down, so the portal remains reachable for repair. The network
 manager is registered as in normal operation, so the Wi-Fi scan in Diagnostics
 (`/api/wifi-scan`) works in safe mode.
 
+A second, independent condition also starts safe mode: five boots in a row
+that ended in an automatic storage restart (see [Write fence and storage
+restart](#write-fence-and-storage-restart)). That streak lives in RTC memory, so
+it counts even when `bootcount.json` cannot be written, for example on a full
+flash.
+
 The counter is stored in `bootcount.json` and written atomically. A power-on,
 a planned reset, or any other non-crash cause removes the file together with
 its `.tmp` and `.previous` copies; otherwise the recovery after the next crash
@@ -215,8 +237,9 @@ write case existed before the atomic write.
 ### Persistent error log
 
 Warnings and errors go to three places: the console, the RTC flight recorder
-(RTC memory, at most 1900 bytes, shown by `/errors`), and the persistent error
-log in flash (`errors.log`, rotated to `errors.log.1`; `/api/log` and
+(RTC memory: a 16-byte storage-reset slot, then at most 1900 bytes of history,
+the whole never more than the 2048 bytes `RTC.memory()` accepts; shown by
+`/errors`), and the persistent error log in flash (`errors.log`, rotated to `errors.log.1`; `/api/log` and
 `/errors`). Two separate stages keep a fault that repeats from wearing the
 flash.
 
@@ -270,12 +293,23 @@ counts every rejected NMEA-TCP sign-in, including timeouts and malformed
 requests; `tcp_auth_failures` is the part with a wrong or missing stream key.
 `ble_auth_failures` counts BLE security events that did not end encrypted and
 authenticated, so a pairing that disconnects without such an event is not
-counted. `gga_parsed` counts parsed GGA sentences (its alias `gnss_msgs` has the
-same value) and `wifi_ssid_active` is the SSID in use (alias `wifi_ssid_aktiv`);
-the aliases stay for one release. `uart_read_gap_ms` is the gap between the last
+counted. `gga_parsed` counts parsed GGA sentences and `wifi_ssid_active` is the SSID in
+use; the temporary aliases `gnss_msgs` and `wifi_ssid_aktiv` are removed (#102). `uart_read_gap_ms` is the gap between the last
 two UART reads, not the running silence, which is `link.uart_silence_ms`.
 `uart_rx_rate_bytes_sec` is 0 as soon as a full one-second window has passed
 without bytes, that is at most about 2 s after the last byte.
+`nmea_backlog_bytes` is the NMEA backlog behind the latest RMC sentence (status
+`A` or `V`): the bytes received after it and not yet parsed, that is the
+parse-buffer tail plus `uart.any()` at the moment the line is handled. About
+1.5 KB is one second of NMEA, so a nearly full 16 KiB receive buffer means
+about 10 s of delay. `nmea_backlog_max_bytes` is the largest of these values in
+the current and the previous 5-s window (at least the last 5 s, at most the last
+10 s; the windows advance in whole 5-s steps), so a reader polling every 5 s
+sees each peak without resetting anything. Both are refreshed only by RMC
+sentences; while the receiver is silent they keep their last values. They are
+diagnostics only: the clock does not use them. `clock_backlog_skips` counts RMC
+sentences that showed a clock deviation but had no arrival bound within
+`CLOCK_FRESH_MAX_AGE_MS` (see Correction ages).
 
 ### Data flow
 
@@ -328,7 +362,10 @@ Every configuration write is atomic: the new content goes to `<file>.tmp`,
 is parsed back to verify it, the current file is renamed to `<file>.previous`,
 and the temporary file is renamed into place. The temporary file is flushed
 before it is closed and renamed; `os.sync()` is not used. A failure at the
-last step restores the previous file. On load, `recover_atomic()` repairs a file whose
+last step restores the previous file when the rename definitely did not move.
+A rename that moves then raises is checked in place; an outcome that cannot be
+determined retains every surviving copy without retrying the mutation. On load,
+`recover_atomic()` repairs a file whose
 rename lost power in the middle by promoting whichever of `.tmp` or
 `.previous` still parses as a JSON object. Without this, a brownout during a
 plain `open(..., "w")` left a truncated file, `load_config()` silently fell
@@ -341,7 +378,8 @@ automatic save replaces the only surviving copy. A file that exists but cannot b
 not an object (`[]`, `5`, `null`, `"x"`), is not loaded: the defaults stay,
 an `ERROR` line is logged, and nothing automatic overwrites the file in this
 boot (`cfg.config_file_protected()`): a newly generated AP password is kept in
-RAM only (`WARN`). An open rollback is completed with the whole
+RAM only (`WARN`; like every AP-password line, without the value, which goes
+to the serial console only). An open rollback is completed with the whole
 `config.last_good.json` (confirmed and complete) instead of the defaults plus
 the changed keys, which ends the protection; if that write fails, the rollback
 and the protection stay. The live PUTs
@@ -349,7 +387,7 @@ and the protection stay. The live PUTs
 config_file_unreadable` without changing anything, because saving one key would
 write the defaults over the whole file. Only a deliberate write of the whole
 configuration releases the protection: `PUT /api/config` with caster keys,
-`/save`, restore, apply after a Wi-Fi `PUT`, or a factory reset (a Wi-Fi-only
+restore, apply after a Wi-Fi `PUT`, or a factory reset (a Wi-Fi-only
 `PUT` without apply keeps it). While the protection holds, `config_warnings`
 lists an entry with `key` `config_file`. A missing file is only an `INFO` line.
 An atomic write never deletes a target that exists but does not parse: it is
@@ -366,10 +404,9 @@ invalid target such as `{}`.
 Values are coerced to the type of their default, because HTTP form data
 arrives as strings and old configuration files stored ports as strings.
 
-Loading also migrates: a file written under schema 1 that still uses port 2947
-as the primary NMEA port is moved to 10110 with 2947 kept as the legacy
-listener, and a file below schema 3 adopts the renamed access-point channel
-key and is rewritten as schema 3.
+Configuration schema 3 has been written since V15.8.0. A missing schema field
+is treated as current. Loading does not rewrite the file or translate private
+pre-V15.8.0 keys. The documented compatibility listener on port 2947 remains.
 
 ### Keys
 
@@ -423,7 +460,7 @@ hand-edited `config.json`:
 | `ble_mtu_size`, `ble_mtu_max` | `20`, `247` | Initial and offered BLE MTU |
 | `ble_commands_enabled` | `false` | Whether BLE writes reach the receiver |
 | `ap_ssid` | `ESP-RTK-Setup` | Overwritten at boot with the per-device SSID |
-| `ap_pass` | `""` | Empty generates a random password on first boot |
+| `ap_pass` | `""` | Empty generates a random password on first boot; the value is printed on the serial console only, never logged, and masked in `/errors`, `/api/log` and the support package |
 | `ap_ip` | `192.168.4.1` | Setup access-point address |
 | `ap_channel_switch_interval_sec` | `60` | How often the AP may yield the radio to a station attempt; `0` gives the AP absolute priority |
 | `ntrip_version` | `1` | `2` adds the `Ntrip-Version: Ntrip/2.0` header |
@@ -448,7 +485,6 @@ hand-edited `config.json`:
 | `log_level`, `log_mute` | `INFO`, `GC` | Severity filter and muted subsystem |
 | `ntp_sync` | `true` | Enables the NTP request each time the Wi-Fi station connects; it is deferred while a line records or a measurement runs. With it off, the receiver's RMC time still sets the clock while it is invalid (`_sync_rmc_clock`); only a device with neither source keeps an unsynchronised clock that counts from 2000-01-01. The 2000-based epoch of `recorded_at` is a time scale and does not depend on this key |
 | `hostname` | `""` | Overwritten at boot from the identity |
-| `config_token` | `""` | Obsolete; read from an old config and kept until a factory reset, never used for authorization. `status_token` is gone: an old value is ignored on load and dropped by the next save |
 
 The four keys `ntrip_max_epoch_age_sec`, `ntrip_reconnect_on_stale_sec`,
 `gps_utc_offset_sec`, and `fix_stale_after_ms` belong to this second table.
@@ -524,10 +560,7 @@ a silent `0.0`, a `WARN` line is logged, and the rejected key with the reason is
 listed in `config_warnings` of `/status` and `/api/ui/live` until the next
 restart. Values that pass are quantised exactly like the endpoint does
 (`"1.805"` becomes `1.81`). The next configuration save writes the default over
-the rejected value; a file from before schema 3 is re-saved right at that load,
-so the typo is gone from the file at once and the warning (and the `WARN` log
-line) is all that remains; that re-save writes the default over every rejected
-key, not only the field setup.
+the rejected value. Loading itself leaves the original file intact.
 While the warning for `antenna_height_m` is listed, measurements stamp no
 antenna height (`null`, no ground height) rather than the default `0.0`, which
 would read as a configured zero; a successful `PUT /api/field-setup` for that
@@ -537,10 +570,9 @@ non-finite values are rejected) and `wdt_timeout` (a whole number from 10000
 to 600000 ms; the upper bound keeps `machine.WDT()` from raising at boot,
 which it does from 2^31 ms on): a rejected value loads as the default with a `WARN` line and a
 `config_warnings` entry. A stored `ntrip_port: 2101.7`, which was silently
-truncated to 2101 before, is now rejected the same way. In a file of schema 3
-or later, a rejected port or timeout stays in the file until the next
-configuration save. A live or caster key sent with `PUT /api/config` (or
-`/save`) while its warning is listed is saved even when the value equals the
+truncated to 2101 before, is now rejected the same way. A rejected port or timeout stays in the file until the next
+configuration save. A live or caster key sent with `PUT /api/config` while its
+warning is listed is saved even when the value equals the
 default already in RAM, which repairs the file and clears the warning. Check
 `config_warnings` after editing the file by hand. When
 a measurement is stamped, the value in the configuration is validated once more
@@ -568,7 +600,7 @@ keys are `live`, 11 `task_restart`, 23 `verified_reboot`):
 | `task_restart` | the eleven `ntrip_*` caster settings | saved to `config.json` at once and handed to the running NTRIP client, which reloads them without a restart (see *Reloading the configuration*); `restart_required` is true only while a handover has not succeeded (no client, as in safe mode, or the reloader failed) |
 | `verified_reboot` | `wifi_ssid`, `wifi_pass`, `wifi_networks`, ports, pins, access point and watchdog settings | held in RAM only until `POST /api/config/apply`, then confirmed by a reboot and rolled back if the device does not come back |
 
-`PUT /api/config`, `/save`, and the restore all run the request through
+`PUT /api/config` and restore all run the request through
 `prepare_config_change()` and then through `stage_config()`. `live` and
 `task_restart` keys are saved right away through `apply_live()`; changed
 `verified_reboot` keys wait in `_STAGED`. `CONFIG`, `config.json`, and the
@@ -585,10 +617,15 @@ connecting (access state `CONNECTING`: each connection round takes at most
 about a minute; a failed verification boot takes up to two rounds plus ten
 seconds), and `409 open_change_pending` while a change is still
 open, that is, while any pending file exists, including one whose rollback is
-not complete. `/save` and the restore refuse in the same way, before they
-validate anything. The restore and `/save` build their own candidate from the
+not complete. The restore refuse in the same way, before they
+validate anything. The restore  build their own candidate from the
 request and the active configuration and drop an unapplied `PUT` staging; if
 they fail, nothing of their change stays staged.
+
+Apply, restore, and manual `/api/reboot` refuse with `409` during
+survey or stakeout storage maintenance. The JSON routes report `storage_busy`.
+If maintenance starts during an already accepted restart's delay, the restart
+waits for it to finish. New write requests received during shutdown get `503`.
 
 `apply_staged_config()` arms the change in this order: the result `pending`,
 then three atomic writes:
@@ -635,7 +672,7 @@ If the connection fails or drops during the ten seconds,
 - As long as the rollback is not complete (`rollback_open()`), the network
   manager keeps the access point on (state `SETUP` while the setup window
   runs, otherwise `RECOVERY`), makes no station attempt, and tries to complete
-  the rollback once a minute (`ROLLBACK_RETRY_SEC`). Apply, `/save` and restore
+  the rollback once a minute (`ROLLBACK_RETRY_SEC`). Apply and restore
   are refused with `409 open_change_pending` meanwhile; `PUT /api/config` and
   the live PUTs still save (Wi-Fi keys are only staged in RAM). After success the manager connects
   with the restored values.
@@ -723,14 +760,19 @@ the end of the rollback.
 
 The page warns before apply, restore and restart while a measurement or line
 recording runs and asks for "Restart anyway". The device has no restart lock;
-the API, `/save` and `/setup` restart without one.
+the API restarts without one.
 
 ### Configuration backup
 
 `GET /api/config/backup` returns a JSON document of kind
 `esp-rtk-config-backup` containing the settable keys, `wifi_networks`, and a
-`credentials` block with the access-point password and the device code.
-`POST /api/config/restore`, `PUT /api/config`, and `/save` validate through the
+`credentials` block with the access-point password and the device code. A
+top-level `contains_plaintext_credentials: true` marks the file as holding
+credentials in clear text (#3). A restore ignores that marker and the whole
+`credentials` block: it never restores the access-point password or the device
+code from the file, so a backup without the marker (older firmware) restores
+unchanged.
+`POST /api/config/restore`, `PUT /api/config`,  validate through the
 same `prepare_config_change()`: the settings, at most 8 fallback networks, the
 password lengths, and for keys that have one the same field check the loader
 applies. The restore then saves the result as its own candidate (see
@@ -759,7 +801,7 @@ same rules as `prepare_config_change`, plus an empty caster host and mountpoint
 (NTRIP switched off or not set up), empty secrets that mean empty rather than
 "keep", and an empty primary SSID when fallback networks exist. A backup without
 any Wi-Fi network leaves the device's own Wi-Fi access unchanged and reports
-`kept: ["wifi"]`. The settings forms, `PUT /api/config` and `/save` stay on the
+`kept: ["wifi"]`. The settings forms, `PUT /api/config`  stay on the
 strict `prepare_config_change`.
 
 The field app names the scope of the backup next to the download: the
@@ -794,18 +836,15 @@ configured network list, both NTRIP user and password pairs, and the two
 obsolete tokens — saves the configuration, rotates the stream token, and
 deletes the BLE bonds, the staged configuration files, and the event journal
 (`tracking.index.json`, `tracking.checkpoint.json`, and the
-`tracking.segment-*.jsonl` segments). **The point store
-(`tracking.points-v1.jsonl` and its generation files) and `tracking.archives/`
-are not touched by a factory reset: measured points and archived projects
-survive it.** Delete projects in the portal before handing a device on (see
-[known limitations](known-limitations.md)). The field-diagnostics recordings
-(`field-diagnostics-*.jsonl`, `field-diagnostics.state`) are not touched
-either, and the portal offers no way to delete them: the field-diagnostics
-endpoints only start, stop, mark, or export the recorder. Recordings leave
-the device only through the recorder's own oldest-first rotation, once 32
-segments of 128 KiB exist or sooner under flash pressure, so existing
-recordings can still be present when a device is handed on; erase the
-filesystem or reflash it to be sure they are gone. Hardware keys such as
+`tracking.segment-*.jsonl` segments). It also removes the point store and all
+its generations, checkpoint migration copies, journal-recovery sidecars,
+interrupted restore files, project archives, imported stakeout sets and their
+retained migration folders, and field-diagnostics recordings and resume state.
+The reset obtains runtime paths from the tracker, point store and recorder;
+it closes writers and stops the recorder before deletion. A storage error
+returns failure and logs an incomplete reset; only a completed reset is a
+successful removal. The firmware package directories are retained.
+Hardware keys such as
 `tx_pin` are kept, since a wrong pin makes the device unusable and has nothing
 to do with credentials. The device identity, and therefore the device name,
 hostname, and device code, is retained, so the physical label stays valid.
@@ -910,16 +949,14 @@ or `APPLYING`, and answers every `A` or `ANY` query with the AP address. The
 known captive-portal probe paths (`/generate_204`, `/gen_204`,
 `/hotspot-detect.html`, `/library/test/success.html`, `/ncsi.txt`,
 `/connecttest.txt`, `/redirect`) are redirected to
-`http://<ap_ip>/#device/configuration` rather than claiming that Internet
+`http://<ap_ip>/#device/connections/edit` rather than claiming that Internet
 access exists. The redirect is absolute so that the portal window runs on the
 AP address, for which the origin rules of the setup mode apply. It opens the
-field app at Device > Connections > Internet & corrections (the old
-`#device/configuration` is an alias, see [Field App routes](#field-app-routes));
+field app at Device > Connections > Internet & corrections;
 without a session the sign-in page comes
 first, and after signing in the field app opens the requested target.
-`/api/captive` names the same URL and answers the RFC 8908 shape. The basic
-page `/setup` stays reachable as a marked fallback, linked from the sign-in
-page, for web views that cannot run the field app. If the build supports it, the
+`/api/captive` names the same URL and answers the RFC 8908 shape. If the captive web view cannot run JavaScript, open the portal address in
+the phone browser. If the build supports it, the
 AP also advertises the portal through
 DHCP option 114.
 
@@ -957,6 +994,77 @@ and `/api/ui/live` check `_read_allowed`, which requires a device-code
 session (`_admin_allowed`). `GET /api/diagnostics` also needs an administrator
 session.
 
+### NTRIP trial and automatic caster recovery
+
+A changed set of the eleven `task_restart` NTRIP values gets a 60-second trial
+only when the previous enabled caster set supplied a complete, CRC24Q-valid MSM
+epoch in this boot and the correction link is still streaming (fresh or stale).
+The proof contains the station, the observed constellation epochs and monotonic
+receipt time in RAM. A change of endpoint set clears it. First setup, an empty
+previous caster and intentionally switching NTRIP off have no automatic rollback.
+
+The RTCM parser continuously checks CRC24Q for MSM1–7, including outside a trial.
+A complete observed epoch is a sequence from one reference station, with matching
+epochs within each constellation, ending with Multiple Message Bit zero. Every
+member must have valid CRC, complete mask/data lengths and at least one observation
+cell. A damaged member poisons the sequence until a CRC-valid terminal frame;
+a reconnect discards an unfinished sequence. A standalone terminal frame qualifies.
+This does not assert that every constellation or satellite is present, nor require
+a position fix or a synchronized wall clock. Counts and diagnostic age retain their
+existing semantics. Storage stays bounded: a 22-byte header and seven epoch slots,
+with streaming CRC and cell-mask counts, rather than a frame buffer.
+
+The window begins at the first candidate connection attempt, or when an unchanged
+active endpoint takes over a fallback-only change. An incomplete candidate begins
+on the next client monitor tick. The clock includes connected-Wi-Fi time spent in
+DNS, authentication, backoff and retry parking, and pauses without Wi-Fi. A
+client-owned one-second monitor handles the deadline even while socket I/O waits;
+synchronous DNS can still block the whole event loop. Valid epoch receipt time,
+rather than the later monitor wake-up time, decides success at the deadline. The
+first proof is latched for the configuration generation; a timely confirmation
+keeps retrying its journal write even after the clock reaches zero.
+
+`cfg` writes `config.ntrip-trial.json` before saving the candidate, independently
+of `config.apply.result.json`. Its atomic `.tmp`, `.previous` and `.unreadable`
+variants belong to the same reset/ignore owner. The journal contains the previous
+and candidate NTRIP values, including credentials, and is never included in a
+configuration export or diagnostics package. Its structure has two fixed endpoint
+records and a sparse cancellation change set; it introduces no credential-length
+limit beyond the existing configuration contract. A journal storage failure
+refuses the candidate before changing the working configuration or its authority.
+Recovery reuses matching CONFIG strings instead of retaining duplicate credentials.
+Factory reset deletes all variants. With no journal, upgrades from public V15.8 keep their existing
+configuration behavior.
+
+Start, pause and each ten elapsed seconds checkpoint the remaining budget. A
+normal restart can repeat at most the uncheckpointed ten seconds; storage failures
+can extend recovery until writes succeed. Boot compares the saved candidate and
+previous values with `config.json` to distinguish an interrupted preparation from
+a running trial. A durable `reverting` decision precedes the save of previous
+NTRIP values and the task reload. A subsequent full Wi-Fi rollback honors that
+decision, while a Wi-Fi rollback without a trial rejection keeps its existing
+caster behavior. If that full recovery supersedes a later running candidate, its
+mismatched trial is cancelled after readback, without changing a matching trial's
+clock. Failed persistence retains rollback authority for retry. An
+unreadable journal blocks new endpoint changes with `ntrip_trial_storage`.
+
+An identical retry keeps the existing deadline. A different endpoint change during
+a trial returns `409 ntrip_trial_pending`; unrelated live edits remain possible
+under the existing apply policy. Intentional disable cancels the trial, but a
+failed disable save leaves the running trial recoverable. There is no separate
+cancel endpoint. Confirmation/reversion emits one `ntrip_trial` recorder event
+with `result` and `reason`; an actual reversion emits one `WARN NTRIP` line. These
+contain no credentials. A power cut can lose a notification without losing the
+durable rollback decision.
+
+`network.ntrip_trial` is `null` without a trial, otherwise a compact object:
+`s` is `running`, `confirmed` or `reverted`; `r` is remaining whole seconds rounded
+up; `p` is an eight-character ASCII-safe previous mount label; `e` is a bounded
+NTRIP error code or `no_valid_epoch`. Its complete JSON field contribution stays
+within 120 bytes. Diagnostics exposes the same safe view. `PUT /api/config` adds
+`trial: {applies: bool, window_sec: 60}`. Trial presentation belongs to the later
+NTRIP screen work.
+
 ### Reloading the configuration
 
 The connection rules (endpoint list and index, retry counter, backoff, parking,
@@ -965,7 +1073,7 @@ stale substate) live in `NtripMachine`, which has no socket code;
 task reloader that `main.py` registers with `cfg.set_task_reloader()`.
 
 **Triggers.** `apply_live()` calls the reloader after it has saved a changed
-`task_restart` value (`PUT /api/config`, `/save`, and the restore take this
+`task_restart` value (`PUT /api/config` and restore take this
 path). A full rollback that replaced the caster values (for example after an
 unreadable `config.json`) hands them over as well, also when the cleanup of the
 staging files failed, and a handover that failed earlier is repeated at the
@@ -1253,11 +1361,52 @@ and keeps growing between messages. Rules that follow from this:
 - The device clock has a resolution of one second and is the reference. It is
   set by NTP when the Wi-Fi station connects or reconnects (if `ntp_sync` is on;
   while a line records or a measurement runs the sync is deferred and caught up
-  after it ends) and by RMC time: while it is invalid and when it deviates from
-  RMC by more than 1 s (a one-second difference is sub-second phase and is
-  ignored, also at the hourly check). An NTP sync of an already valid clock that
+  after it ends) and by RMC time: immediately while it is invalid; otherwise
+  after three fresh RMC lines with increasing receiver seconds show a deviation
+  over 1 s in the same direction, with at most 1 s of phase variation, within
+  `CLOCK_CONFIRM_WINDOW_MS` (30 s) of the first of them (#100). Each deviation
+  is measured against the device clock at that line's own arrival, and the
+  three lines need not be consecutive seconds: in host simulations with a 1-s
+  stall every 3 s or an 8-s stall every 10 s the offset is corrected after
+  about 3 s and 10 s, where three consecutive fresh seconds never occur. A line
+  that is not fresh is ignored; it neither adds evidence nor resets it, and
+  counts in `clock_backlog_skips` when it shows a deviation. Freshness is an
+  upper bound of the line's age, not a byte count, and it holds under stated
+  driver assumptions: `uart.read()` takes every byte the driver's ring buffer
+  holds (MicroPython's unsized read repeats until no byte is left), so a line
+  whose last byte came with a read arrived after the last empty `uart.any()`
+  poll before that read, provided bytes that `uart.any()` does not count yet
+  (hardware FIFO) are recent. That assumption fails after the ring buffer was
+  full, when the driver can release old bytes after the drain; so a read of at
+  least the configured `uart_rxbuf_bytes` minus 256 bytes, or a parse-buffer
+  overflow, makes the bound unknown until an empty poll at least
+  `UART_RECOVERY_MS` (500 ms) later. The parser keeps the moment for its
+  buffered bytes (two segments; a rest spanning both keeps the older moment)
+  and the line is fresh when now minus that moment is at most
+  `CLOCK_FRESH_MAX_AGE_MS` (450 ms). Loop sleeps are 1, 5 or 100 ms, and 450 ms
+  stays below the 1 s that whole-second comparison tolerates. Lines with no
+  known moment (bytes already waiting at the first read) are not fresh. The
+  bound does not depend on the receiver's sentence order or burst size, and it
+  keeps growing while a line waits in the parse buffer across yields. A
+  constant backlog keeps late lines paced and advancing, so pacing alone let a
+  line 10 s late step the clock back and the next fresh lines step it forward
+  again. Host tests through the read loop cover a steady 10-s backlog, old
+  lines paced by parse stalls, the old tail of an overflowed driver buffer, old
+  bytes released a few ms after a full-buffer drain, a full same-epoch burst
+  behind RMC, a 100-ms poll cadence, stall patterns and tick wrap; the real
+  ESP32 driver is only modelled, not verified. A fresh line in sync or with
+  another drift, invalid solutions, a reversed receiver second, an expired
+  window and another clock step restart confirmation; repeated seconds add no
+  evidence. An invalid
+  clock is still set from the first valid RMC sentence, even a late one: a clock
+  a few seconds behind is corrected later in one forward step. A one-second
+  difference is sub-second phase and
+  is ignored, also at the hourly check. An NTP sync of an already valid clock that
   moves it by more than 1 s counts as a step too. Each step is logged and
-  recorded as a `clock_resync` event (reason `drift` or `ntp`); the cached epoch
+  recorded as a `clock_resync` event (reason `drift` or `ntp`); a `drift` event
+  also carries `evidence_age_ms` (the largest age bound of the three samples),
+  `evidence_span_ms` (from the first to the third sample), `backlog_bytes` (behind the confirming line) and `backlog_max_bytes` (the
+  largest of the three samples). The cached epoch
   age is dropped at the step and the next MSM frame restores it. Intervals (fix
   age, GGA interval, epoch age growth) run on ticks and do not move with the
   step.
@@ -1508,8 +1657,13 @@ coordinate failed validation in `route_invalid_fixes`.
 A route does not start recording the moment the receiver powers up.
 `RouteStartupGuard` requires a valid device clock, a fix of quality 1, 2, 4, or
 5, at least 6 satellites, an HDOP of at most 3.0, and 10 s of continuous
-stability. A gap of more than 3 s between samples, or an implied speed above
-60 m/s, resets the guard to `settling`. Until it reports `ready`, automatic
+stability. Before the route is ready, a gap of more than 3 s between samples,
+or an implied speed above 60 m/s, resets the guard to `settling`. A running
+route survives a gap of up to 15 s (`ROUTE_STALL_TOLERANCE_MS`) when the receiver
+did not go silent and the implied speed across the gap stays at most 60 m/s: an
+event-loop stall delays the next GGA, but the receiver kept sending (#129). A
+reported receiver silence (`receiver_link` turned `silent`), a longer gap or an
+implausible jump still resets the guard. Until it reports `ready`, automatic
 route vertices are refused with a clear reason.
 
 ### Acceptance gate
@@ -1521,7 +1675,9 @@ rules must supply all eight fields.
 
 The gate limits are cached rather than rebuilt per check, and each published
 fix version is judged once: a GST that completes the same fix takes over the
-verdict, while a different GGA version of the same UTC time is judged again.
+verdict, while a different GGA version of the same UTC time is judged again. A
+running measurement likewise judges each fix version once, also a refused one,
+and keeps the reasons of a refused fix until the next fix version arrives.
 
 **Measurement method.** `measurement_samples` (`1`, `5`, `10` or `quality`;
 factory value 5) is the device-wide default for new measurements. It is
@@ -1602,9 +1758,12 @@ The verdict is one cached value (`app.gate_state()`), so the endpoints agree
 with each other. Two situations shape it:
 
 - A GGA normally arrives before the GST of the same epoch. While GST output is
-  running and the only missing item is that GST, the previous verdict is held
-  for up to 2 s (`GST_GRACE_MS`) and `pending_gst` is `true`; after the grace
-  the epoch is judged without it (`gst_required`).
+  running and the verdict of that GGA differs from the previous one only by the
+  missing GST (`gst_required` instead of the previous GST-derived reasons), the
+  previous verdict is held for up to 2 s (`GST_GRACE_MS`) and `pending_gst` is
+  `true`. This also applies to a blocked fix, for example RTK FLOAT while RTK
+  FIXED is required; any other new reason applies at once. After the grace the
+  epoch is judged without the GST (`gst_required`).
 - A fix older than `fix_stale_after_ms` is judged like no fix at all, and
   measurements refuse it with "GNSS position is stale".
 
@@ -1628,6 +1787,48 @@ trusted.
 Progress is published by `GET /api/tracking?view=progress`: phase, collected
 and rejected sample counts, elapsed seconds, the mean GST sigmas, the mean
 altitude, and the reasons currently blocking acceptance.
+
+#### Waiting capture
+
+`add_asset` and `add_vertex` take an optional `wait_sec` (an integer from 0 to
+120; `0` or absent is a plain capture, unchanged). With `wait_sec` from 1 to 120
+the device itself waits for the gate instead of refusing a tap at once (#128):
+
+- **Wait window.** It starts at admission (after validation, the duplicate
+  guard, the busy check and the target precheck) and lasts `wait_sec` seconds on
+  the monotonic tick clock, so clock steps do not move it. Every 250 ms pass
+  checks, in this order, cancel, deadline, a change of project or line, then the
+  current fix. A stale or missing fix is a waiting reason (`no_position`), not a
+  refusal. A bare fix held for its same-epoch GST is not counted as a rejection;
+  it shows `gst_required` while no other reason is known. Each fix version is
+  judged once.
+- **Method window.** A single point is taken as soon as the gate accepts a fix.
+  N samples (2 to 30) and the quality method then run in their own window from
+  that first accepted sample, which counts as sample 1: `max(15, 4 × N)` s for N
+  samples, 120 s for the quality method. A later rejection sets the phase back
+  to `waiting_fix` but never restarts the countdown; a stale fix in the method
+  window refuses as today. The wait window plus the method window never exceed
+  240 s. A plain quality run stays open-ended.
+- **Progress.** Only the existing progress keys are used. `limit_sec` is
+  `wait_sec` while waiting and the method window after the gate opened;
+  `elapsed_sec` restarts once, at that opening, is floored to tenths and is
+  always below `limit_sec`. `phase == "waiting_fix"` with `collected == 0`
+  means the gate has not opened yet. `active` stays `true` until the storage call
+  ended, so stakeout confirmations, storage maintenance and radio work wait for
+  it as for any running measurement.
+
+| Moment | `phase` | `limit_sec` | `elapsed_sec` | `collected` |
+|---|---|---|---|---|
+| Admission and waiting | `waiting_fix` | `wait_sec` | from admission | 0 |
+| Gate opens, single point | `complete` | `wait_sec` | frozen | 1 |
+| Gate opens, N samples or quality | `collecting` | method window | 0 | 1 |
+| Rejection after the opening | `waiting_fix` | method window | continues | unchanged |
+| Quality window full | `checking_spread` | 120 | continues | unchanged |
+| Released after a save / any other outcome | `complete` / `failed` (`active` false) | unchanged | unchanged | unchanged |
+
+A wait-window timeout always names its reasons. A method-window timeout right
+after an accepted sample may carry `"reasons": []`, as a plain N-sample timeout
+does; `last_rejected_reasons` keeps the last recorded rejection.
 
 An averaged measurement stores, in addition to the mean position: sample count,
 duration, the number of RTK FIXED samples, the number of samples meeting the
@@ -1700,7 +1901,7 @@ number of asset points; for a very large project prefer GeoJSON or the backup.
 | *(omitted)* | `application/geo+json` | GeoJSON `FeatureCollection` of lines and asset points, with the recording mode and the full measurement record per feature; see below |
 | `csv` | `text/csv` | One row per asset point (line vertices are not in the CSV), 38 columns; see below |
 | `backup` | `application/x-ndjson` | Complete NDJSON survey backup with a header record (schema 5, the gate profiles), one record per project, line, vertex, and asset point, a footer, and a SHA-256 integrity record. Coordinates are the stored integer triples; each measurement is fully expanded and carries the derived time fields. Backup, restore, backup is content-identical except `record_order`, which a restore renumbers in backup order (see [Archives and restore](#archives-and-restore)); a further round trip is identical; the bytes, and therefore `content_sha256`, match only where the JSON writer keeps key order, as on a host, because the device writes object keys in hash order |
-| `archive` | `application/x-ndjson` | One previously archived project, identified by `archive_id` |
+| `archive` | `application/x-ndjson` | One previously archived project, identified by `archive_id`; an unknown or deleted ID answers `404 archive_not_found`, also when the file is missing |
 
 Coordinates in GeoJSON and CSV are exact decimal text built from the stored
 integers (`geo.format_e8`, `geo.format_mm`): eight fraction digits for degrees
@@ -1763,11 +1964,14 @@ that the file was handed to the share dialog or the browser and does not claim
 that it was saved. The file stays in the browser memory until **Discard file**,
 closing the sheet or leaving the view. Closing the sheet while a run is active
 (close button, Escape or Back) asks first, through the sheet's close hook
-`guardExportSheetClose`: **Keep exporting** or **Cancel export**. Closing when
-nothing is running, or after the run has ended, does not ask. Leaving the view
-ends a run without asking and reports the cancellation in the status dock. CSV
-and archive stay direct links and the backup is unchanged; none of them detects
-a truncated download (a restore checks a backup).
+`guardExportSheetClose`: **Keep exporting** or **Cancel export**. A finished
+file that was not handed over asks **Keep file** or **Discard file** through the
+same hook. After **Share file** succeeded or **Download file**, and when nothing
+is running, closing does not ask; a cancelled or impossible share does not count
+as handed over. Leaving the view ends a run without asking and reports the
+cancellation in the status dock. CSV and archive stay direct links and the
+backup is unchanged; none of them detects a truncated download (a restore checks
+a backup).
 
 **CSV.** The 39 columns, in order, are `id`, `type`, `name`, `longitude`,
 `latitude`, `altitude_msl_m`, `altitude_ellipsoid_m`, `geoid_separation_m`,
@@ -1794,8 +1998,9 @@ prefixed with an apostrophe so that a spreadsheet does not interpret them as
 formulas; number cells keep their sign.
 
 `POST /api/tracking/import` takes an NDJSON survey backup with
-`Content-Type: application/x-ndjson`, up to 8 MiB. It is staged and verified
-before anything active is touched; see [Storage](#storage).
+`Content-Type: application/x-ndjson`, up to 8 MiB. Each record is limited to
+32 KiB (32768 bytes), independently of the total upload size. It is staged and
+verified before anything active is touched; see [Storage](#storage).
 
 ### Stakeout target sets
 
@@ -2015,8 +2220,14 @@ when its project folder exists as well both stay (`WARN`) and the project is
 blocked again. When the stakeout folder cannot be listed at start-up (an I/O
 error other than a missing folder), it is unknown which projects have a folder
 set aside: every project counts as blocked until the next start, with the
-answers above, and the survey still loads. Nothing else is swept: an archived project keeps its folder and
-its sets are visible again after `reactivate_archive`.
+answers above, and the survey still loads. Nothing else is swept: an archived
+project keeps its folder until the archive is deleted; its sets are visible
+again after `reactivate_archive`. `delete_archive` sets the folder aside and
+removes it only after the archive is deleted, and keeps it while a live project
+or another archive has the same project ID (see [Archives and
+restore](#archives-and-restore)). An interruption between the deletion of the
+archive and the folder step leaves a folder that no project or archive owns; it
+is counted in `unowned_folders` and stays hidden.
 
 **Timing.** The import answer carries `timing_ms` with the phases `parse`,
 `validate`, `reserve`, `write`, `verify`, and `rename` (`size` stays and is
@@ -2087,11 +2298,11 @@ the survey clear the session before and after the action: `create_project`,
 `restore`, and the upload of a survey backup (`POST /api/tracking/import`).
 The actions that stay within the active project keep it: `start_line`,
 `pause`, `resume`, `finish`, `add_vertex`, `add_asset`, `undo`,
-`cancel_measurement`, `rename_project`, `verify_archive` and `compact`. A
-`delete_set` of the target's set, a set found damaged and a project whose
-`created_at` changed also clear the target. Each such change raises a runtime
-revision; a `select_target` or `set_order` that waited for flash while the
-project changed meanwhile answers `409 project_changed`, or `404
+`cancel_measurement`, `rename_project`, `verify_archive`, `delete_archive` and
+`compact`. A `delete_set` of the target's set, a set found damaged and a project
+whose `created_at` changed also clear the target. Each such change raises a
+runtime revision; a `select_target` or `set_order` that waited for flash while
+the project changed meanwhile answers `409 project_changed`, or `404
 project_not_found` when the project's identity changed, and changes nothing.
 
 **States.** `guidance.state` is one of:
@@ -2155,7 +2366,7 @@ survey has a flash sample. Reading does not change the session.
  "position": {"lat_e8": 5100008991, "lon_e8": 1000000012, "alt_mm": 412345,
               "qual": 4, "fix_status_text": "RTK_FIXED", "sats": 21, "hdop": 0.6,
               "correction_age_sec": 1.2, "gst_h_sigma_m": 0.011,
-              "gst_v_sigma_m": 0.018},
+              "gst_v_sigma_m": 0.018, "accuracy_age_ms": 340},
  "corrections": {"ntrip_state": "connected", "rtcm_age_sec": 1.0, "link": "ok"},
  "gate": {"accepted": true, "reasons": []},
  "motion": {"speed_mps": null, "course_deg": null, "valid": false},
@@ -2176,11 +2387,16 @@ correction link is not `ok`); display reasons never reset the window.
 set once the window is full. `target` carries no name (the browser looks it up by
 `tid` in the set file) and `status` is `open`, `confirmed`, `skipped`, or
 `unknown` while the progress of the project is not loaded.
+`position.accuracy_age_ms` is the age of the GST estimate behind the two sigmas
+in milliseconds: `fix_age_ms` for the epoch's own GST, the age of the held
+previous estimate of the same epoch while this epoch's GST is on its way, and
+`null` when the age is unknown (a stale fix, no estimate, a held estimate at
+least 2000 ms old or of another epoch).
 Staleness is the live fix's own (`stale`, from `fix_stale_after_ms`); the packet
 has no second freshness rule, and a stale fix always reads `no_position`.
 
-**Packet size is a contract.** The packet stays within 900 bytes for ordinary
-values (the example above is 893 bytes in the device's JSON encoding) and within
+**Packet size is a contract.** The packet stays within 930 bytes for ordinary
+values (the example above is 917 bytes in the device's JSON encoding) and within
 1400 bytes in the worst case (every gate reason, extreme numbers, the longest
 `tid`). Browser code polling at
 one hertz relies on this budget; a change that grows the packet beyond it is a
@@ -2556,7 +2772,7 @@ the root may equal a firmware module name (see *Store folder* in
 
 | Path | Role |
 |---|---|
-| `tracking.index.json` | Atomically written pointer record: global sequence, checkpoint order, active segment, active project and line, feature count, point-store high-water mark and size |
+| `tracking.index.json` | Atomically written pointer record: global sequence, checkpoint order, active segment, active project and line, feature count, point-store high-water mark and size. A hint for tools, never replay authority: written only by a compaction, by a start-up that finds it missing or stale, by restore staging and, best-effort, at the end of a reactivation; never per event and never while idle (#41) |
 | `tracking.checkpoint.json` | Line-oriented metadata checkpoint: header with order, segment, byte offset, and quality profiles; one record per project, line, and asset point; a footer with the active selection |
 | `tracking.segment-NNNNNN.jsonl` | Append-only event journal, one segment at a time, at most 128 KiB |
 | `tracking.points-v1.jsonl.g<generation>-<n>.pjs` | Point-store segments, at most 128 KiB each |
@@ -2567,10 +2783,53 @@ the root may equal a firmware module name (see *Store folder* in
 | `tracking.archives/index.json` | Archive index (metadata only) |
 | `tracking.archives/<archive_id>.ndjson` | One archived project, SHA-256 verified |
 
-The index, the checkpoint, the point-store manifest, and the archive index are
-written through the same `.tmp` / `.previous` sequence used for the
-configuration, and each is parsed back and checked for its expected `kind` and
-schema version before the rename is completed. The journal segments and the
+The index, checkpoint, point-store manifest and archive index use the shared
+`fsutil.replace_json` protocol: owner callbacks write and validate `.tmp`, the
+old target moves to `.previous`, then the verified temporary file is published.
+Each owner retains its format checks (index kind/schema, manifest generation,
+checkpoint header/footer, archive kind). The helper adds no flush, sync or
+read-back on the normal successful path. Checkpoints remain streamed NDJSON;
+stakeout keeps its asynchronous chunking, pacing and SHA/trailer validation.
+Simple configuration/index recovery uses `recover_json`; manifest and checkpoint
+recovery keep their segment/quarantine, minimum-order, point-count and journal
+completeness checks before calling shared promotion. Real I/O errors stop these
+recovery mutations; only ENOENT means missing. The boot counter keeps its own
+stricter reader. Identity, BLE bonds and recorder state also use this protocol,
+with local readers retaining their legacy field rules. Their previously unchecked
+temporary files now receive one verification read before publication; no extra
+flush, sync or post-publication read is added. Identity recovers `identity.json`,
+`identity.json.tmp`, then `identity.json.previous` before considering new secrets,
+including when NVS is unavailable. A partial legacy identity first checks the
+remaining candidates for missing credentials. Recovery can promote an existing
+compatible candidate containing every known field; it never synthesizes a file
+by overwriting a source that may hold the only copy of a credential. Conflicting
+copies, or fields distributed across copies without one compatible superset,
+stop recovery before mutation. A partial identity with no additional known fields
+still loads and generates only its missing credentials. A complete primary stays
+authoritative over stale sidecars. BLE retains `ble-bonds.json`, `ble-bonds.tmp`
+and `ble-bonds.previous`; recorder state retains `<prefix>.state` and
+`<prefix>.state.tmp` and adds `<prefix>.state.previous`. Both enabled and OFF
+recorder markers recover in the same primary/tmp/previous order. A read I/O error
+or failed recovery promotion propagates before these owners can initialize or
+rewrite state; it is not treated as missing data. The shared helper preserves
+all candidates when a rename outcome is unknown.
+
+Benchmark control retains its local candidate loop and `invalid_config` rules:
+malformed JSON is skipped, parsed invalid controls mark invalid only if no usable
+candidate exists, and a disabled marker stops selection without promotion.
+Enabled recovery uses shared promotion without unlinking the primary first.
+Recorder write verification also requires the exact boolean `enabled` value:
+numeric 1 cannot stand in for true even though dictionary equality permits it.
+Legacy recorder loading keeps its existing strict `is True` rule.
+Writes gain rollback; ordinary successful serialization is unchanged for all
+four owners. `parallel_benchmark` remains lazy at startup. Its result export
+retains its separate direct-rename publication; it is not a boot control or
+recovery source.
+
+Restore/reactivation commit records and the journal completeness
+fence deliberately retain atomic overwrite: a `.previous` gap would remove
+the transaction evidence. Segment installation, quarantine and immutable
+archive publication also remain separate lifecycle operations. The journal segments and the
 point-store segments are append-only and are never rewritten in place.
 
 A stakeout set file is not written through that sequence. The set is checked
@@ -2645,6 +2904,43 @@ that chain finished. `compact_async()` refuses to run while the survey is not
 loaded, so a tracker whose start-up failed never writes a checkpoint or
 rewrites the point store.
 
+After the store rewrite, a compaction that ran without concurrent changes
+measures every file the storage-size counter covers (see *Storage size* below);
+a difference is adopted, counted in `stats.tracking_storage_bytes_resyncs` and
+logged as `WARN`. The point-store rewrite is optional: it only reclaims the
+flash of deleted or archived lines. When its size is unknown (an invalid
+counter that the rate-limited repair could not settle, on a store whose
+segments mix lines) or the flash reserve refuses it, the compaction defers it
+(`stats.tracking_rewrite_deferrals`, one `WARN` per episode, the sample's
+`rewrite_pending`), still retires the reactivation metadata and completes
+normally. A pending rewrite is performed only by a later full compaction:
+the point store may lose a line's records only when a checkpoint without that
+line is already durable and is the one the next load uses, so the rewrite
+always follows the checkpoint this same compaction wrote and verified, and it
+keeps exactly that checkpoint's lines (a mismatch refuses the rewrite). There
+is no rewrite on its own: in rc10 such a rewrite dropped the segments of
+projects that the on-flash checkpoint still listed, and the next start could
+not load the store. A pending rewrite starts no compaction of its own:
+`rewrite_pending` is a diagnostics gauge of the running boot, and the next
+regular compaction (the dirty-event threshold, a legacy conversion, explicit
+maintenance) performs the rewrite; after a restart the space of deleted lines
+likewise waits for the next regular compaction, as before #41. A background
+compaction that fails is retried by the worker after 60 s of uptime, not
+every 50 ms as before #41. That timer belongs to the worker only: an explicit
+compaction (archive, the `compact` action, a tool) never waits for it.
+
+After the rewrite has published its manifest, the removal of the old
+segments re-checks before each unlink that the current manifest does not name
+that segment again (a capture may rotate into a recreated segment of the same
+number while the cleanup yields); such a segment is kept.
+
+A compaction does not start while point durability is unresolved (RAM may
+index points that flash does not hold, the writer segment's end is unknown, or
+a size check was uncertain): it raises before writing anything, logs one
+`ERROR` per episode, and the worker retries after its 60-s back-off; an
+explicit compaction gets the error. A checkpoint written in that state could
+count points flash does not hold and replace the last usable one.
+
 `compact()` runs `compact_async()` to completion without the service windows;
 it is for tools and tests outside the event loop and is never called from a
 running task. The firmware itself only awaits `compact_async()` (background
@@ -2656,7 +2952,11 @@ Start-up first settles an interrupted restore: a published one is completed,
 an unpublished staging is deleted (see [Archives and restore](#archives-and-restore)).
 It then loads the point store and does not replay everything. `_load_steps()`:
 
-1. recovers `tracking.index.json` if its atomic write was interrupted,
+1. recovers `tracking.index.json` if its atomic write was interrupted (the
+   index is rewritten at the end of the load only if it is missing or stale:
+   unparseable, of another `kind` or schema, or differing from the replayed
+   state in global sequence, checkpoint order, active segment, active project
+   or line, feature count or point-store order; its byte size does not count),
 2. loads the checkpoint, which gives the last covered event order, journal
    segment, and byte offset,
 3. scans the point store to rebuild offsets and the maximum record order,
@@ -2667,8 +2967,18 @@ It then loads the point store and does not replay everything. `_load_steps()`:
 A journal segment larger than `SEGMENT_HARD_LIMIT_BYTES` (512 KiB) is renamed
 to `.oversize` and skipped rather than parsed. A segment containing malformed
 lines is renamed to `.corrupt` and rewritten from its valid records, so one bad
-line cannot cost the rest of the segment. A truncated final record in the point
-store is cut back to the last complete record.
+line cannot cost the rest of the segment. A well-formed event that cannot be
+applied (for example a point-store write that fails) is different: it fails
+the load, so the survey is not published as ready after a partial replay;
+the journal is neither quarantined nor rewritten, no index or checkpoint is
+written, `/status` reports `tracking_startup` as `survey_recovery_failed`, and
+the next start-up tries again. When the point-store scan could not determine
+the end of its writer segment, the load measures the files once before the
+replay, so a replayed undo can write its tombstone. A truncated final record in the point
+store is cut back to the last complete record where the file system can
+truncate; MicroPython files on the device have no `truncate()`, so there the
+torn tail stays on flash and in the storage-size counter, and a point appended
+after it is not found by the next scan (issue #132, not fixed yet).
 
 Because points are durable in the store before they are acknowledged, a restart
 recovers from the store's high-water mark without losing a confirmed point.
@@ -2689,6 +2999,38 @@ records `Removed <n> unreferenced point-store files (<bytes> bytes).`, and
 `/status` reports the result as `stats.storage_recovery`. Only the boot does
 this: a writer creates a new segment before the manifest names it, so no other
 reader of the same store may delete unnamed files.
+
+**Point data without a usable point-file list.** After the restore and
+reactivation recovery and the point-store load, and before the journal is read,
+the start-up checks whether a candidate of the point-file list (main, `.tmp` or
+`.previous`) was accepted completely: generation, segments and the table of
+repeated texts all read and checked before any of them is stored. Without one,
+and with a point file of the store's own prefix that holds at least one byte,
+the load fails with the cause `point_manifest_unusable`: no writer is opened and
+the sweep does not run, so every file stays as it is and the raw download is
+offered. A store whose point files are all absent or empty is a valid empty
+store (a fresh device, or a first segment created just before a reset: a point
+file gets its first byte only after the list names it) and loads as before. A
+list that still parses is believed as it reads; it carries no checksum. See
+[known-limitations.md](known-limitations.md), *The survey stays unavailable when
+its list of point files is unusable*.
+
+**A recovery that needs free flash space.** Five recovery writes run only while
+the survey loads: the quarantine marker of a fallback list (below), a replayed
+event's point-store write that is not one of the seven fenced calls (a new
+segment, a list relabel, a new text), the journal-history record of virgin or
+journal-only storage, and the start-up completion of a published restore or a
+committed reactivation. When one of them fails with ENOSPC (errno 28), the load
+fails with the cause `recovery_needs_space` and the message *Survey recovery
+needs free flash space. Free space, then restart.*; the restore completion keeps
+its code `restore_install_failed` and gains that cause and message. At a replayed
+write the point writer is first flushed and closed through its fenced calls (a
+failure there restarts the device), so no writer stays open and the raw download
+is offered; the errno test before it allocates nothing, and only building the
+named error needs memory. Every other errno keeps its earlier cause, and a
+capture or change while the survey runs keeps its `OSError(28)` and its `507`.
+See [known-limitations.md](known-limitations.md), *A survey recovery that needs
+free flash space*.
 
 **Quarantine after a manifest recovery.** A recovery from `.tmp` or `.previous`
 renames the fallback into the main manifest, so from the next start-up on the
@@ -2711,6 +3053,129 @@ quarantine exists, a stale `.tmp` is kept as evidence. `/status` reports
 (`null` without a quarantine), and each start-up logs a `WARN` naming the
 marker. See [known-limitations.md](known-limitations.md), *Point-store files are
 kept after a manifest recovery*.
+
+### Write fence and storage restart
+
+Seven calls write the two long-lived survey file handles, and only these are
+fenced: in the point store `write` in `append` and in `remove_last`, `flush`
+in `sync` and `close` in `close`; in the journal `write` in
+`_write_journal_event`, and `flush` and `close` in `_sync_journal`. LittleFS
+commits nothing of a handle that failed on its next sync or close, but a later
+successful write clears that state, so writing on after a failure stored rows
+behind a partial row or lost an acknowledged event at the next start-up
+(#138, #147).
+
+After any exception at one of the seven calls, the call's handler first calls
+the built-in `gc.disable()`, so no garbage collection (and no finaliser of
+another open file) can run after the handler's first statement, then
+`pointstore.fence_leaf()`. It takes the trip,
+stores the operation code (1 point write, 2 point flush, 3 point close,
+4 journal write, 5 journal flush, 6 journal close) with errno 0 in the
+preallocated latches of the store, its tracker and the tracker's point store,
+then a 16-bit errno if it can be read (a failed read stores none), and calls the trip
+from its `finally`. From then on the handle is never written, flushed, closed
+or released: appends, removals, flushes and journal events of a latched store
+raise `OSError("Survey writes are stopped after a storage error; restart the
+device.")` (HTTP answers it as a storage error), closes return at once keeping
+the handle, and a compaction is refused before it writes anything.
+
+The production tracker's trip is `cfg.storage_trip` (wired by `main()`). It
+writes the slot in place into the flight recorder's mirror - `FSTRIP`, flag 1,
+the streak plus one, the operation and the errno, 16 ASCII bytes - copies the
+mirror into RTC memory and calls `machine.reset()` from a `finally`. The path
+from the failed call to the reset requires no successful heap allocation: a
+Python frame that finds no heap runs on the C stack, the errno read is guarded,
+RTC memory is not read, and the published mirror is kept within 2048 bytes at
+every moment, also when a log append fails half-way (the oldest history bytes
+go first), so the write cannot be refused. The trip
+also runs while the survey loads (a replayed tombstone). Restore staging,
+reactivation stages, compaction probes and the parallel-benchmark tracker get
+no trip: their fenced calls latch only themselves and raise the original
+exception, as before.
+
+Every boot that imports `cfg` writes the slot with flag 0 at once, so a boot
+that ends any other way starts the streak again at zero. The next boot after a
+trip reports it: `/status` `stats.storage_reset` (`op`, `errno`, `streak`), one
+`ERROR FS` line and a Diagnostics notice. Five such boots in a row start safe
+mode ([Safe mode](#safe-mode)). The bound holds only while RTC memory keeps
+its content and accepts the write; release candidates are checked on the
+device for both (drills D2a.0 and D2a.1, `tools/device_fence_drill.py`, which
+installs a temporary drill `main.py` and restores the original with a verified
+hash). A power cut clears RTC memory and with it the streak.
+
+What the fence does not cover: an error of any other call (opening a segment,
+the manifest switch, the indexes and checkpoints) behaves as before, apart from
+the publication boundaries below, and a garbage collection that runs while the
+driver builds its exception, before the handler's first statement, can still
+run a finaliser of an unrelated handle. See [known-limitations.md](known-limitations.md),
+*The device restarts by itself after a survey write error*.
+
+### Publication boundaries: rewrite, restore and reactivation
+
+Three transactions publish a new state with a rename and then adopt it in RAM:
+a point-store rewrite (the compaction's `rewrite_async` and the tools'
+`rewrite()`) publishes a new point manifest, a survey restore its commit
+record, a reactivation its commit record. A failure between that publication
+and the completed adoption left a device that could not load its survey at the
+next start-up (the rewrite's cleanup removed the replacement segment files the
+new manifest names) or that went on working on its old RAM state while the
+next start-up installed the transaction over that work (#146). The same
+allocation-free latch and trip as the write fence now close these windows.
+
+**Rewrite (operation 7).** `_activate_manifest` prepares everything that can
+raise before it publishes: the copied segment list, the encoded manifest and
+its length, and whether the verified prefix still holds for the new generation
+and segments. After `replace_json` returns it only stores prepared values.
+`replace_json(..., on_publish=...)` calls the hook once, after the temporary
+manifest was written and verified and immediately before its first rename
+(main to `.previous` when a main manifest exists, else `.tmp` to main);
+every other caller passes no hook and is unchanged. The rewrite marks the
+attempt in a preallocated flag. An error before the attempt behaves as before:
+nothing is published, the replacement files are removed. An error at or after
+it - the renames themselves, an unknown publication outcome, the RAM adoption
+(`_adopt_index`; in `rewrite()` the rescan and the cache reset) - never removes
+a segment file of either generation: the handler calls the built-in
+`gc.disable()`, then `fence_leaf(store, 7, error)`, which latches and trips. The
+helper may still restore its own manifest backup or discard its own `.tmp`;
+those are manifest candidates, never segment files. The next start-up loads
+whichever manifest is main (both generations are on flash). After a load from
+the main manifest its sweep removes the files of the unnamed generation that
+the quarantine marker and the `.previous` manifest do not protect; after a load
+from a fallback manifest they stay protected until the operator releases them.
+
+**Restore (operation 11) and reactivation (operation 12).** The commit record
+writer sets a preallocated flag immediately before the rename of the record
+(for a reactivation only for the commit, never for its later `installed`
+update). One boundary runs from the call that publishes through the completed
+RAM adoption; inside it any exception, and a cancellation, calls the built-in
+`gc.disable()` and then `_refuse_after_commit(op)`: it fetches the trip, stores
+the operation in the tracker's and the point store's latches, sets
+`_loaded = False` and `_install_pending = True`, clears the pending fixes in
+place and calls the trip from its `finally`. Nothing in that path allocates.
+There is no commitment probe after an error and no second installation pass
+in the same boot: the next start-up completes a published transaction (the
+record exists) or drops the unpublished staging (the rename never happened),
+which is its existing power-cut path. While a restore is latched with
+operation 11 its staging is kept for that start-up. Only without a trip (tools,
+tests) does the restore then report `restore_install_pending`, as before.
+Before the attempt nothing is published and the staging is dropped as before;
+after the adoption (the reactivation's archive cleanup, the asynchronous
+runner's last turns) a failure or a cancellation is handled as before.
+
+Handlers inside these boundaries that settle or tolerate an error keep doing
+so: the removal of old point segments and of staging files (leftovers a later
+sweep or start-up removes, within the same protections), the reactivation's index refresh (a hint), the
+storage-size measurement (repaired later), a removal whose file is confirmed
+absent, a publication settled by presence, and the helper's housekeeping of
+its own `.tmp` and `.previous`. The next boot reports the restart as
+`stats.storage_reset` with `op` `rewrite_publication` (errno of the failed call
+when it has one, else 0), `restore_commit` or `reactivation_commit` (errno 0); an
+operation number without a name is reported as `op_<n>`; see [known-limitations.md](known-limitations.md),
+*A failed restore or reactivation restarts the device*.
+
+Not covered: the manifest publication when the point store starts a new
+segment and the string and schema relabels inside an append keep their
+previous handling; they remove no segment file.
 
 ### Flash reserve
 
@@ -2737,8 +3202,59 @@ threshold: a line start, a journal or point-store rotation, a checkpoint, an
 archive operation, and a store rewrite all force a fresh synchronous
 measurement.
 
+Every successful measurement restarts the count of 128 writes, and the
+start-up takes one measurement before the survey is published as ready (it
+waits while storage maintenance runs). A failed `statvfs` is not a sample: it
+leaves no cached value and no write allowance, so the next check measures
+again; at start-up the failure is logged as `WARN` and readiness is still
+published. If that retry fails as well, further attempts wait
+`STATVFS_RETRY_MS` (10 s of uptime). While the free space is unknown, every
+reserve check refuses: a capture answers the reserve refusal with the message
+`Flash reserve unknown: free space could not be measured.`, and an automatic
+recording pauses with the reason `storage_reserve`. The first successful
+sample restores normal operation at once. The first capture after a restart therefore no longer pays for a
+`statvfs` walk of about a second.
+
 When an automatic recording hits the reserve, the line is paused with the
 reason `storage_reserve` instead of failing silently.
+
+### Storage size
+
+`/status` `tracking.storage_bytes` (journal segments, index, point-store
+segments and manifest) is a running counter of physical file sizes, not a
+directory walk: the journal keeps its segment sizes, the index write its size,
+and the point store its segment and manifest bytes. It is set by a complete
+measurement after the load, a restore and a reactivation. A measurement is
+complete only when the directory lists and every journal segment, every
+named point-store segment and the manifest stat (a missing index counts as
+0); an incomplete one is never adopted. The counter becomes invalid after any
+exception in an append, an index or manifest write, a compaction or an
+adoption, after a failed segment removal or a failed size check other than
+"missing file". An invalid counter is repaired by a measurement at most once
+per minute of uptime (the first at once), from `status()` and from the
+storage worker's idle passes alike, so recovery does not depend on anyone
+polling `/status`; meanwhile `status()` serves the last value. A complete measurement also sets the journal writer's length and
+moves the point-store writer's length forward when flash holds more; when
+flash holds less than the store has indexed, the point component is not
+adopted, the writer length stays (no locator is reused), the counter stays
+invalid until the next scan-based load, and one `ERROR` is logged
+(`stats.tracking_point_writer_uncertain`). When the size check of the writer
+segment fails at the end of a scan, its end of file is unknown: the store
+refuses every point write and removal (`OSError`, the capture fails) instead
+of guessing 0, which would reuse locators, until a complete measurement
+adopts the size on flash or a later scan finds it; reads, status and exports
+keep working, and the same `stats` key reports the state. A verification
+scan fails in that case. The worker copies
+`tracking_storage_bytes_valid`, `tracking_storage_bytes_resyncs`,
+`tracking_rewrite_deferrals` and `tracking_point_writer_uncertain` into
+`stats` on every idle pass.
+
+`persistence.pending_index_events` in the live tracking state keeps its
+meaning from before #41: it returns to 0 when an event that used to write the
+index (a project or line event outside a restore) is appended, and grows with
+points, assets and deferred events. Unlike before, it no longer returns to 0
+after 15 s of idle time; a reactivation sets it to 0, and a failed
+best-effort index write at the end of a reactivation increments it by one. The true lag is the field sample's `index_lag_events`.
 
 ### Archives and restore
 
@@ -2748,6 +3264,67 @@ comparing its SHA-256 digest, and only then removes the active source. The
 archive index holds metadata only, so start-up loads zero archived points.
 Reactivating an archive re-checks the point limit, the integrity digest, and
 the flash reserve before it touches the active store.
+
+The archive actions are `archive_project`, `verify_archive`,
+`reactivate_archive` and `delete_archive`, all maintenance actions: they answer
+`409 storage_busy` during storage maintenance or a stakeout change and `409
+recording_active` while a line or measurement is open, and they wait for
+running readers, so a download of the same archive finishes first.
+`delete_archive` takes `archive_id` and answers `archive_id`, `freed_bytes`
+(the size of the file; `0` when it was already missing) and `stakeout_cleanup`.
+The order is fixed: the archive file is removed before its index entry, and the
+stakeout folder of the project goes only after the archive is deleted. Before
+anything changes, a pending stakeout recovery or cleanup of the project refuses
+the deletion (`409 stakeout_recovery_pending`, `storage_busy`,
+`stakeout_cleanup_pending`). Once the index entry is gone the archive counts as
+deleted and the answer is a success whatever the folder step does:
+
+| `stakeout_cleanup` | Meaning |
+|---|---|
+| `"done"` | The folder was removed, or there was none to remove |
+| `"pending"` | The folder step failed; a `WARN` is logged and the folder stays set aside as an unowned folder (`unowned_folders`) |
+| `"kept"` | A live project or another archive has the same project ID; the stakeout data stay |
+
+`delete_archive` does not clear the stakeout session: the deleted archive is not
+the active project. A crash between the file and the index entry leaves an index
+entry without a file; repeating `delete_archive` removes it (`freed_bytes: 0`).
+
+| State | `verify_archive` | `reactivate_archive` | `delete_archive` | Download (`format=archive`) |
+|---|---|---|---|---|
+| Unknown ID | `404 archive_not_found` | `404 archive_not_found` | `404 archive_not_found` | `404 archive_not_found` |
+| Index entry without file | `200`, `valid: false`, `archive_missing` | `400 invalid_tracking_request` | `200`, entry removed | `404 archive_not_found` |
+| File unreadable | `200`, `valid: false`, `archive_invalid` | `400 invalid_tracking_request` | `507 tracking_storage_failed` if the file cannot be removed; nothing changed | `500 internal_error` |
+| File and entry present | `200`, `valid: true` | `200` | `200` | `200` |
+
+`verify_archive` returns the failure of the inner check unchanged
+(`archive_missing`, `archive_invalid`, `checksum_mismatch`, …); the comparison
+with the digest of the index runs only for a valid archive.
+
+The archive index `index.json` is verified through `index.json.tmp` and retains
+`index.json.previous` until publication succeeds. When the target is missing,
+recovery promotes a valid temporary file, or the previous index if the temporary
+file is incomplete. An I/O error never permits choosing an older candidate.
+An existing index remains authoritative, and temporary/previous files beside
+it are ignored. A definite publication failure rolls back the old list; a
+reactivation whose archive cleanup cannot finish retains its installed commit
+record until a later retry. When the index cannot be read again
+after a failed write, `archive_project` and `delete_archive` answer `503
+tracking_storage_failed` and write nothing until a re-read succeeds. A start
+that cannot read the archive index (a read, stat or parse error, or an index
+of another kind) lists no archives and marks the index unverified in the same
+way, so a partial list never replaces
+it, while a start without `index.json` or `.previous` whose temporary file is
+missing or holds no index counts as having no archives. An `index.json` that cannot be parsed, or
+holds another kind, is such an unreadable index, and a restart does not clear
+the mark: `archive_project` and `delete_archive` keep answering `503
+tracking_storage_failed`, and no archives are listed until the file is read
+again (by the next `archive_project` or `delete_archive`, or the next start).
+The remedy is to restore the file over USB, or to remove it: without
+`index.json`, `.previous` and a valid temporary file the device counts no archives
+and writes a new index with the next archive; the old archive files stay on the
+flash, unlisted. Deleting a project or an archive does not free flash until the
+next *Optimize storage* (`compact`) for the project's points; an archive file is
+freed at once.
 
 A restore — from the API or from an uploaded NDJSON backup — never writes into
 the live store. It builds a separate staging tracker under `tracking.restore`,
@@ -2792,15 +3369,14 @@ record itself that cannot be removed, stops it with an error instead of
 being taken for an already completed step.
 `stats.storage_recovery.restore` reports `completed` or `discarded` when a
 start-up had to do either. Backups are written under schema 5. A
-JSON restore also reads schemas 1 to 4; NDJSON backups, archives and the
-journal also read schemas 2 to 4 (`POST /api/tracking/import` takes schemas 4
-and 5, and the field app sends older NDJSON files as a JSON restore). Legacy
+JSON restore, NDJSON backups, archives and journals also read public schema 4
+(`POST /api/tracking/import` takes schemas 4 and 5). Private schema-1, -2 and -3
+backups are rejected without replacing the current survey. Legacy
 values are converted per value during staging, and a legacy restore that would
 keep no point at all is refused. Schema 4 and schema 5 backups must also match
-their SHA-256 integrity record and their declared record count; an integrity
-record in an older backup is checked as well.
+their SHA-256 integrity record and their declared record count.
 
-**Points recorded before V15.9.0.** Schemas 2 to 4 stored float degrees and
+**Points recorded before V15.9.0.** Public schema 4 stored float degrees and
 metres. On load, import, or restore the coordinates become integer triples and
 every measurement is tagged `precision: "legacy_float32"`; a stored integer is
 never converted twice. Such a point has no geoid separation, ellipsoid height,
@@ -2814,8 +3390,8 @@ spherical distance model. A value that cannot be converted (for example an
 extrapolated projected height out of range) is dropped or nulled on its own,
 counted in `legacy_conversion_errors`, and logged; one bad value never costs
 the rest of the file. The first load keeps a copy of the former checkpoint as
-`tracking.checkpoint.json.v4` when flash allows, and a factory reset does not
-remove it.
+`tracking.checkpoint.json.v4` when flash allows. A factory reset removes
+this copy along with the rest of the survey data.
 
 **No downgrade.** Files written under schema 5 cannot be read correctly by
 older firmware (see the upgrade notes of V16.0.0 in the changelog). Export a backup before
@@ -2827,6 +3403,13 @@ object points are affected as soon as a V15.9.0 checkpoint exists.
 ## HTTP API
 
 ### Server behaviour
+
+Map and line-detail responses read point segments sequentially with a 4-KiB
+read buffer. Map geometry skips measurement-metadata expansion. The HTTP writer
+batches small iterator chunks up to a 1024-byte threshold; a single chunk at
+least that large is sent directly, so this is not a maximum response-write
+size. These streams yield to the event loop after every four iterator steps.
+The map endpoint also bounds geometry independently of this streaming policy.
 
 The portal listens on `http_port` (80) on both interfaces, over plain HTTP.
 There is no HTTPS: a device with no trusted name and no certificate authority
@@ -2870,15 +3453,15 @@ Every refusal and failure has one documented status:
 | Status | When | Codes and format |
 |---|---|---|
 | 400 | Invalid request: a broken request line, an incomplete header or body, or a value the domain rejects | `text/plain` "Invalid HTTP request." for a broken request line or header; JSON codes such as `invalid_tracking_request` for domain validation |
-| 401 | No valid session, or an expired one, also for writes | `admin_session_required`; portal pages answer with the sign-in page, `/rtcm` and `/errors` with plain text, `/save` with a text message, `GET /api/session` with `{"authenticated": false}` |
+| 401 | No valid session, or an expired one, also for writes | `admin_session_required`; portal pages answer with the sign-in page, `/rtcm` and `/errors` with plain text, `GET /api/session` with `{"authenticated": false}` |
 | 403 | A valid session, but the CSRF token or the `Origin` was refused | `csrf_rejected`, `origin_rejected`; the sign-in itself answers `403` "Origin rejected" (plain text, no session involved) |
-| 404 | Unknown path or object | `text/plain` for unknown paths; JSON codes such as `project_not_found` |
+| 404 | Unknown path or object | `text/plain` for unknown paths; JSON codes such as `project_not_found` and `archive_not_found` |
 | 405 | Method not allowed for the path | `text/plain`, message from `web_routing.py` |
-| 409 | A state the user has to resolve first | `storage_busy` (changes during storage maintenance), `recording_active`, `benchmark_active`, `restore_install_pending`, `open_change_pending`, … |
+| 409 | A state the user has to resolve first | `storage_busy` (changes during storage maintenance), `recording_active`, `benchmark_active`, `restore_install_pending`, `open_change_pending`, `measurement_active` and `capture_target_changed` (a waiting capture, see [Waiting capture answers](#waiting-capture-answers)), … |
 | 413, 431 | Body or header too large | `text/plain`, no envelope |
 | 429 | Sign-in blocked after repeated failures | `text/plain` |
 | 500 | An unexpected error in a request handler | `internal_error`, only while no answer has begun; after that the connection is closed and nothing is appended |
-| 503 | Transient; try again | `survey_loading`, `storage_busy` (readers during storage maintenance), `device_busy` (not enough memory), and too many connections (empty body, `Retry-After: 2`) |
+| 503 | Transient; try again | `survey_loading`, `storage_busy` (readers during storage maintenance), `device_busy` (not enough memory), `tracking_storage_failed` (archive index unverified), and too many connections (empty body, `Retry-After: 2`) |
 | 507 | Flash reserve or flash write/read failure | `storage_reserve`, and the endpoint-specific write and read failure codes |
 
 `HEAD` answers carry the same status line and headers as `GET`, including
@@ -2900,8 +3483,7 @@ A session is a random token in an `HttpOnly; SameSite=Strict` cookie named
 8 hours in total, whichever comes first. Sessions do not survive a restart.
 
 Each session also carries a **CSRF token**, returned by `GET /api/session`.
-Every state-changing request must present it in the `X-CSRF-Token` header; the
-one HTML form endpoint, `/save`, also accepts it as the `csrf_token` field.
+Every state-changing request must present it in the `X-CSRF-Token` header.
 State-changing requests additionally require the `Origin` header, when present,
 to match the request host. `Origin: null` is accepted only on the setup access
 point, only while the access state is `SETUP`, `RECOVERY`, or `APPLYING`, and
@@ -2919,10 +3501,8 @@ token gets `403 csrf_rejected`, and one whose `Origin` is refused gets
 returns to the sign-in page only on `401`; on `403` it reports the refused
 action and fetches a fresh CSRF token for the next attempt.
 
-The `config_token` key is obsolete. It is still read from an old
-`config.json` and persists across a firmware update - only a factory reset
-clears it - but no endpoint authorizes on it. `status_token` no longer exists:
-an old value is ignored on load and disappears with the next configuration save.
+The obsolete `config_token` and `status_token` keys are ignored on load and
+disappear with the next configuration save. No endpoint authorizes on them.
 
 In the table below, **session** means a valid `rtk_session` cookie, and
 **session + CSRF** additionally means a matching CSRF token and an acceptable
@@ -2953,24 +3533,12 @@ Each segment is decoded on its own (`projects/a%2Fb` is the project `a/b`).
 | Receiver console | `device/diagnostics/console` | Device |
 | Maintenance | `device/maintenance` | Device |
 
-Aliases (exact path comparison; a target is never an alias itself):
-
-| Old hash | Opens |
-|---|---|
-| `status` | `measure` |
-| `device/settings` | `device/display` |
-| `device/configuration` | `device/connections/internet` |
-| `device/access`, `device/label` | `device/connections/access` |
-| `device/rtcm` | `device/diagnostics/rtcm` |
-| `device/log` | `device/diagnostics/log` |
-| `device/module` | `device/diagnostics/console` |
-
 Fallbacks: an unknown path under an area opens the area root (`device/x` opens
 `device`, `measure/x` opens `measure`); any other unknown hash opens `measure`.
 The stakeout path opens the stakeout pages of the project (see *Stakeout in the
 field app*); an unknown part below it opens the stakeout overview. The captive-portal
-entry `/#device/configuration` and printed or bookmarked links keep working
-through the aliases. After an expired session the sign-in page returns to the
+entry `/#device/connections/edit` opens the connection editor. Printed portal
+QR codes keep their fragment across the redirect. After session expiry, the sign-in page returns to the
 page the user was on (from `?return=` or the hash); a target that does not match
 the sign-in target pattern, for example a project ID with capital letters or
 `%`, lands on **Measure**.
@@ -3014,11 +3582,26 @@ network fetch.
 
 Own changes forget cached data in two levels. `forgetTrackingCache(projectId)`
 drops the library, the archive and that project's entry (rename, delete,
-archive, reactivate, frame assignment and revoke, a confirmed "Project not
-found"). `forgetTrackingCache()` without an argument drops the library, the
-archive and every `projects/<id>` entry (restore, compaction, create, activate,
-capacity choice and every full map replacement). Recording points and lines
-forgets nothing; the map fetches them as a delta.
+archive, reactivate, archive deletion, frame assignment and revoke, a
+confirmed "Project not found"). `forgetTrackingCache()` without an argument
+drops the library, the archive and every `projects/<id>` entry (restore,
+compaction, create, activate, capacity choice and every full map replacement).
+Recording points and lines forgets nothing; the map fetches them as a delta.
+
+**Project actions.** Every card in the project list has an actions button
+("⋯") that opens a sheet titled with the project name: Rename, Archive, Export
+and, set apart, Delete project. The sheet needs only `/api/tracking`, not the
+map, so a large project can be managed while its map loads slowly. While a line
+records in the project, Archive and Delete are disabled and the sheet says why.
+The sheet closes on a route change, and the action runs only if the page is
+still the one that opened the sheet. The former "Delete empty project" button is
+gone; every deletion asks for the project name. When the map of a project cannot
+be loaded (timeout, `503`, no connection), the project view shows a notice with
+the error and "Try again" instead of the map, and keeps the activation block and
+the same action sections. The archive list offers Delete on each archive; it
+asks for the project name and says that the archive should be downloaded first
+if it is still needed. It sends `delete_archive` and then forgets the cache of
+the project.
 
 The project map revalidates through the revision delta. `mapRefreshKind(map,
 live, bootId)` answers `"none"`, `"delta"` or `"full"`: a revision that went
@@ -3055,10 +3638,7 @@ on "Cancel loading"); there is no separate dispose hook.
 | Method | Path | Authentication | Purpose |
 |---|---|---|---|
 | GET | `/` | session | Field application (measure, projects, device); returns the sign-in page with `401` otherwise |
-| GET | `/ui` | none | Redirect to `/` |
-| GET | `/ui-v2` | session | Same application as `/`, kept as a stable alias |
-| GET | `/setup` | session | Basic fallback configuration page (the field app is the default) |
-| GET | `/label` | session | Device label page with the Wi-Fi and portal QR codes |
+| GET | `/ui`, `/ui-v2`, `/setup`, `/label`, `/diagnostics` | none | Redirect to `/` with `no-store` |
 | GET | `/api/label` | session | Label data as JSON: names, device code, stream token, BLE passkey, QR payloads |
 | GET | `/api/access` | none | Connection contract: hostname, ports, NMEA TCP authentication mode, BLE service and characteristic UUIDs |
 | GET | `/api/captive` | none | RFC 8908 captive-portal status and portal URL of the field app |
@@ -3069,10 +3649,9 @@ on "Cancel loading"); there is no separate dispose hook.
 | GET | `/rtcm` | session | RTCM message statistics and MSM families, with `service_crs`, `rtcm_crs` and `crs_frames` at the top level |
 | GET | `/errors` | session | Plain-text RTC flight recorder plus the persistent error log |
 | GET | `/api/log` | session | Incremental error-log entries; `cursor`, `limit` (max 200), `level` |
-| GET | `/diagnostics` | session | Diagnostics page |
 | GET | `/api/diagnostics` | session | Diagnostics snapshot; `download=1` sends it as an attachment |
 | GET | `/api/wifi-scan` | session | Visible networks; refuses with `409` while a line is recording (not paused) or a measurement runs |
-| GET, POST | `/api/field-diagnostics` | session (+ CSRF on POST) | Field recorder status; `start`, `stop`, and `mark` actions |
+| GET, POST | `/api/field-diagnostics` | session (+ CSRF on POST) | Field recorder status; `start`, `stop`, `mark`, and `delete` actions |
 | GET | `/api/field-diagnostics/export` | session | Streams the recorded NDJSON; refuses while the recorder runs |
 | GET | `/api/config` | session | Current configuration with passwords replaced by `*_set` booleans and `staging` (`revision`, `keys`, `restart_required`, no values) |
 | PUT | `/api/config` | session + CSRF | Validate; apply live and caster keys now, stage Wi-Fi keys until apply; returns `pending`, `restart_required`, `applied`, `staged`, `staging_revision`; optional query `staging_revision` returns `409 staging_changed` when the staging changed |
@@ -3080,7 +3659,6 @@ on "Cancel loading"); there is no separate dispose hook.
 | POST | `/api/config/restore` | session + CSRF | Validate a schema 1, 2 or 3 configuration backup (body up to `CONFIG_RESTORE_BODY_LIMIT`, 16384 B), then apply it as one change and restart; optional query `apply_id`; answers `schema_version`, `sections`, `kept`, `apply_id` |
 | GET | `/api/config/backup` | session | Download the schema 3 configuration backup (settings, measurement rules and method, field setup, stakeout settings), credentials included |
 | GET | `/api/config-result` | session | Outcome of the last configuration attempt, with `boot_id` and `apply_id` |
-| POST | `/save` | session + CSRF | Legacy HTML form path: validates like `PUT /api/config`, then applies and restarts |
 | GET | `/api/session` | none | Reports whether the caller is signed in and returns the CSRF token |
 | POST | `/api/session` | device code | Sign in and set the session cookie |
 | DELETE | `/api/session` | session + CSRF | Sign out and clear the cookie |
@@ -3092,7 +3670,7 @@ on "Cancel loading"); there is no separate dispose hook.
 | GET | `/api/tcp-auth` | session | Whether NMEA TCP clients must authenticate |
 | PUT | `/api/tcp-auth` | session + CSRF | Enable or disable that requirement |
 | POST | `/api/stream-token/rotate` | session + CSRF | Issue a new stream token and close all NMEA TCP client connections |
-| POST | `/api/ble-maintenance` | session + CSRF | Allow BLE writes to reach the receiver for 600 s |
+| POST | `/api/ble-maintenance` | session + CSRF | Allow BLE writes to reach the receiver for 600 s (curl/support endpoint, no UI control) |
 | POST | `/api/reboot` | session + CSRF | Deferred soft restart; optional body `apply_id`, answered with `apply_id` |
 | GET | `/gnss` | session | Buffered replies to receiver commands |
 | POST | `/gnss` | session + CSRF | Send one validated `$PQTM` or `$PAIR` command as text; answers 503 when the receiver input stays busy with a correction frame for 5 s or the command queue is full |
@@ -3103,6 +3681,7 @@ on "Cancel loading"); there is no separate dispose hook.
 | GET | `/api/tracking/line` | session | Paged line vertices with their quality details; `line_id`, `offset`, `limit` |
 | GET, POST | `/api/tracking/export` | session (+ CSRF on POST) | GeoJSON, CSV, backup, or archive export |
 | POST | `/api/tracking/import` | session + CSRF | Upload an NDJSON survey backup |
+| GET | `/api/tracking/raw` | session | GET only. Only after a final failed survey load (the start-up task beats in its error, or safe mode) with no survey writer open: the raw survey store files as a ustar download (`survey-raw-export.tar`, private survey data) with `RAW-EXPORT.json` first (listing, skipped names) and `RAW-EXPORT-END.json` last (complete, short and unreadable files); `archives=1` adds `tracking.archives/`. Only printable ASCII names within 100 bytes, at most 256 files. `503 survey_loading` while loading or retrying, `409 survey_ready` once loaded, `409 survey_writer_open`, `409 restore_install_pending`, `409 export_busy`, `500 raw_export_failed` when the folder cannot be listed; a download that loses eligibility or stalls for 10 s ends without the END member |
 | GET | `/api/stakeout` | session | Target set overview of a project; `set_id` answers one set file |
 | POST | `/api/stakeout` | session + CSRF | Stakeout actions: `delete_set`, `select_target`, `set_order`, `confirm`, `skip`, `reopen`; see [Stakeout progress and confirmation](#stakeout-progress-and-confirmation) |
 | GET | `/api/stakeout/progress` | session | Target states, counts, floors, orders and the active target of a project |
@@ -3112,8 +3691,8 @@ on "Cancel loading"); there is no separate dispose hook.
 | POST | `/api/stakeout/import` | session + CSRF | Upload a normalized stakeout target package (JSON, up to 128 KiB); see [Stakeout target sets](#stakeout-target-sets) |
 | GET, POST, DELETE | `/api/parallel-benchmark` | session (+ CSRF on POST and DELETE) | Arm, stop, and inspect the isolated load test |
 | GET | `/api/parallel-benchmark/export` | session | Export the benchmark result |
-| GET | `/base.css`, `/pages.css`, `/pages.js`, `/i18n.js`, `/app.css`, `/app.js`, `/qr.js` | none | Immutable versioned browser assets; `app.css`, `app.js` and `i18n.js` are also served pre-compressed |
-| GET | `/generate_204`, `/gen_204`, `/hotspot-detect.html`, `/library/test/success.html`, `/ncsi.txt`, `/connecttest.txt`, `/redirect` | none | Captive-portal probes, redirected to `http://<ap_ip>/#device/configuration` |
+| GET | `/i18n.js`, `/app.css`, `/app.js`, `/qr.js` | none | Immutable versioned browser assets; `app.css`, `app.js` and `i18n.js` are also served pre-compressed |
+| GET | `/generate_204`, `/gen_204`, `/hotspot-detect.html`, `/library/test/success.html`, `/ncsi.txt`, `/connecttest.txt`, `/redirect` | none | Captive-portal probes, redirected to `http://<ap_ip>/#device/connections/edit` |
 
 `HEAD` is accepted on every path whose table row starts with `GET` alone, and
 additionally on `/api/tracking`, `/api/tracking/export`, `/api/tracking/line`,
@@ -3206,16 +3785,17 @@ The other fields added by the data-basis work:
 | `link.uart_silence_ms` | same | milliseconds on the tick clock since the last UART read that delivered bytes (reads that return nothing do not count), or since the GNSS handler started while no byte has arrived yet; `null` while the handler is not running. It stays at or above 2^29 once silence was reported, until a byte arrives, even across a tick-counter wrap |
 | `link.corrections` | same | `off` when `network.ntrip_state` is `disabled`; `ok` or `stale` while it is `streaming`, `stale` exactly when `rtcm.stale` of the same snapshot is `true` (a single rule, see [Correction ages](#correction-ages)); `down` in every other state (`waiting_wifi`, `connecting`, `backoff`, `auth_error`, `mount_error`) |
 | `link.rtcm_silence_ms` | same | milliseconds since the last recognised RTCM message number, the same reference point as `rtcm.arrival_age_sec`, but measured on the uptime counter, so it keeps growing instead of wrapping with the tick clock; `null` before the first message |
-| `network.last_ntrip_error_code` | `/api/ui/live` | the last NTRIP connection error code (one of the codes in *Status line handling*), `null` when there is none |
-| `network.ntrip_config` | `/api/ui/live` | `switched_off` (`ntrip_enabled` is false), `incomplete` (enabled, but no caster with host and mountpoint) or `ready` (at least one caster), `null` before the NTRIP client has started (for example in safe mode). It is the state seen by the running client, which reads it again after every reload of the caster settings, so a saved change shows here without a restart. `ntrip_state` `disabled` alone does not say which of the first two applies |
+| `network.last_ntrip_error_code` | `/api/ui/live`, `/api/diagnostics` (`network`) | the last NTRIP connection error code (one of the codes in *Status line handling*), `null` when there is none |
+| `network.ntrip_config` | `/api/ui/live`, `/api/diagnostics` (`network`) | `switched_off` (`ntrip_enabled` is false), `incomplete` (enabled, but no caster with host and mountpoint) or `ready` (at least one caster), `null` before the NTRIP client has started (for example in safe mode). It is the state seen by the running client, which reads it again after every reload of the caster settings, so a saved change shows here without a restart. `ntrip_state` `disabled` alone does not say which of the first two applies |
 | `gnss_accuracy.error` | `/api/ui/live` | the error text of the last failed GST output request, reduced to printable ASCII without `"` and `\` (other characters become `?`) and cut to 80 characters; `null` without an error |
 | `gate_deviations` | `/api/ui/live`, `/status`, `/api/tracking` | limits looser than the factory values; see [Acceptance gate](#acceptance-gate) |
 | `measurement_defaults` | `/api/ui/live` | device-wide defaults for new measurements: `antenna_height_m`, `reference_frame`, `reference_frame_epoch` and `samples` (the method, see [Acceptance gate](#acceptance-gate)) |
 | `config_warnings` | `/api/ui/live`, `/status`, `/api/tracking` | `{key, message}` for each field-setup, NTRIP port, `measurement_samples` or `wdt_timeout` value in `config.json` that the loader rejected and replaced by its default; see [Field setup](#field-setup). `key` `config_file` while an unreadable `config.json` is protected from writes; see [Storage and recovery](#storage-and-recovery) |
-| `stats.http_rejected_requests` | `/status` | HTTP requests answered with 400 or 431 because they could not be read (malformed or header too large), counted from 0 at each start, including those whose log line was throttled; see [Persistent error log](#persistent-error-log) |
+| `stats.http_rejected_requests` | `/status` | HTTP requests answered with 400 or 431 because they could not be read (malformed or header too large), counted from 0 at each start, including those whose log line was throttled; see [Persistent error log](#persistent-error-log). A header field or percent-encoded parameter that is not UTF-8 is such a request (#143); its rejection is an INFO line (console and RTC memory) and, like any INFO line, can appear in the crash history saved after a crashed boot |
 | `system.boot_count` | `/api/ui/live`, `/status` | consecutive starts that look like a crash; it clears after a power-on, a planned reset or any other non-crash reset, or once an uptime of `SAFE_MODE_UPTIME_SEC` is reached, and `SAFE_MODE_BOOTS` such starts in a row start safe mode (see [Safe mode](#safe-mode)) |
 | `stats.storage_recovery` | `/status` | what the last start-up repaired: `restore` (`completed`, `discarded` or `null`), `unreferenced_point_files` and `unreferenced_point_bytes`, and `quarantined_point_files` and `quarantined_point_bytes` still kept after a manifest recovery (`null` without one); see [Recovery after a power failure](#recovery-after-a-power-failure) |
-| `stats.tracking_startup` | `/status`, `/api/ui/live` (`tracking_startup`) | `state` (`loading`, `ready`, `error`); with `error` also `code` and `message`: `restore_commit_unreadable`, `restore_install_failed`, `restore_install_pending` or `survey_recovery_failed`; see [known-limitations.md](known-limitations.md), *A survey restore stops every start-up* |
+| `stats.storage_reset` | `/status` | only after a storage restart: `op` (`point_write`, `point_flush`, `point_close`, `journal_write`, `journal_flush`, `journal_close`; `rewrite_publication`, `restore_commit`, `reactivation_commit`, any other number as `op_<n>`, see [Publication boundaries](#publication-boundaries-rewrite-restore-and-reactivation)), `errno` and `streak` (restarts in a row); see [Write fence and storage restart](#write-fence-and-storage-restart) |
+| `stats.tracking_startup` | `/status`, `/api/ui/live` (`tracking_startup`) | `state` (`loading`, `ready`, `error`); with `error` also `code` and `message`: `restore_commit_unreadable`, `restore_install_failed`, `restore_install_pending` or `survey_recovery_failed`, and for `survey_recovery_failed` (and `restore_install_failed` on a full flash) a `cause`, among them `point_manifest_unusable` and `recovery_needs_space`; see [known-limitations.md](known-limitations.md), *A survey restore stops every start-up*, *The survey stays unavailable when its list of point files is unusable* and *A survey recovery that needs free flash space* |
 | `control_checks[].vertical_reference` | `/api/tracking` | `ground` or `phase_centre`; see [Asset points and control points](#asset-points-and-control-points) |
 
 `/status`, `/health` and `/api/diagnostics` carry the `link` block as well, and
@@ -3239,9 +3819,34 @@ three events:
 
 | Event | Data | When |
 |---|---|---|
-| `live` | exactly the JSON of `GET /api/ui/live`, no extra fields | see the cadence below |
+| `live` | bounded `schema_version: 2` transport view of the live state | see the cadence below |
 | `heartbeat` | `{"t": <uptime seconds>}` | the stream has written nothing for 10 s |
-| `bye` | `{"reason": "session"}`, `"evicted"` or `"disabled"` | last event before the device closes the stream |
+| `bye` | `{"reason": "session"}`, `"evicted"`, `"disabled"` or `"budget"` | last event before the device closes the stream |
+
+The complete encoded `live` frame, including event lines and final newlines,
+is limited to 4,608 UTF-8 bytes. New M3 fields together contribute at most
+480 bytes. A frame exceeding either limit clears pending live slots and ends
+the streams with `bye: budget`; the full authenticated HTTP view remains
+available. The limit does not shorten IDs, undo expectations, tokens,
+coordinates or stored data.
+
+Wire version 2 uses ordered quality-limit values, rejection codes and compact
+frame-assignment fields. Display names are explicit byte-bounded previews.
+Frame previews carry at most two rows and the true total; the client retains
+`active_project.frames_preview` with `display_only` and `partial` metadata.
+Its display-name map must not be treated as a complete frame tally or used as
+mutation input. Omitted diagnostic/board details remain absent; the adapter
+does not fill them from an older HTTP answer. `undo_candidate.quality` keeps
+its compact keys in both transports; full named details are available through
+the tracking progress view. Unknown reason code 255 remains an unknown
+rejection, never a successful quality judgment.
+
+The browser decodes this transport synchronously before state intake. It
+also accepts the previous version-1 view. `GET /api/ui/live` retains version 1
+and complete HTTP text and identity fields. Unsupported or malformed live
+transport falls back to HTTP without refreshing the age of the last fix.
+Compact NTRIP trial keys `s/r/p/e` become named client fields at the intake
+of either transport, so a switch to HTTP does not change the UI model.
 
 There is no progress event: an open measurement dialog still reads
 `GET /api/tracking?view=progress` every 650 ms. The snapshot carries no
@@ -3258,7 +3863,7 @@ connection watch alive. The app falls back to polling when the request fails
 with a final status (`401`, `404`, `503`, a wrong content type), after two
 errors within 10 s, after 22 s without any event, and after `bye` with
 `evicted` or `disabled`. It tries the stream again after 30 s, after 300 s
-following `evicted` or `disabled`, so that four open tabs do not take the
+following `evicted`, `disabled` or `budget`, so that four open tabs do not take the
 stream from each other in turn. After `bye` with `session` it falls back to
 polling in the same way and tries the stream again after 30 s; the next poll
 answered `401` leads to the sign-in, also when a poll was already running at the
@@ -3269,6 +3874,13 @@ connection is back or the hold ends. A tab that loads hidden in the background
 or offline opens no stream until it becomes visible or the connection is back
 (a hidden tab does not poll either), so it holds none of the three active
 streams.
+
+A budget fallback immediately attempts a full HTTP poll, then uses the normal
+poll cadence. It permits this poll during an active measurement while retaining
+the single-request, abort, route, boot and write-generation fences. Other
+fallback modes retain the existing measurement-dialog ownership. Hidden or
+offline tabs and restart holds do not make these requests; a `bye` or heartbeat
+alone never refreshes data age.
 
 One ordering rule decides between poll, stream and the app's own changes. Every
 poll takes a serial number from `requestSerial` when it starts and is dropped
@@ -3329,7 +3941,14 @@ connection, also those answered `503`), `sse_streams` (active), `sse_open`
 (open, evicted included), `sse_evictions`, `sse_refusals` (`events_busy`),
 `sse_write_timeouts`, `sse_stream_errors`, `sse_frames` (frames written),
 `sse_frame_bytes_max`, `sse_tick_max_ms` (longest hub tick with work) and
-`sse_snapshot_errors`.
+`sse_snapshot_errors`. `http_busy_503` counts the connections answered `503`
+at the connection limit. Since #41 also: `loop_lag_step` (the last stall over
+1 s as `[name, max_ms, sum_ms, count, lag_ms]`), `loop_lag_steps_dropped`
+(stall records beyond four per field sample), `tracking_storage_bytes_valid`,
+`tracking_storage_bytes_resyncs`, `tracking_rewrite_deferrals` and
+`tracking_point_writer_uncertain` (see *Storage size*). The key
+`tracking_background_index_ms` is no longer set: the idle index rewrite is
+gone.
 
 **Emergency switch.** To close all streams and refuse new ones without a
 restart, set `events.MAX_STREAMS = 0` from the REPL. The clients fall back to
@@ -3341,15 +3960,15 @@ polling.
 
 | Action | Effect |
 |---|---|
-| `create_project`, `rename_project`, `delete_project`, `select_project` | Project lifecycle; `delete_project` also removes the project's stakeout sets and answers `stakeout_cleanup` (see [Stakeout target sets](#stakeout-target-sets), *Project deletion*) |
-| `start_line` | Start a line with `name`, `auto_distance_m`, `properties`, `samples`, and `recording_mode` |
-| `add_vertex` | Measure and append one line vertex, averaging over `samples` |
-| `add_asset` | Measure and store one asset point with `object_type`, `name`, `note`, and `link_to_active_line` |
+| `create_project`, `rename_project`, `delete_project`, `select_project` | Project lifecycle. `create_project` normally activates the new project; send `"activate": false` to create it without changing the active project or line. `delete_project` also removes the project's stakeout sets and answers `stakeout_cleanup` (see [Stakeout target sets](#stakeout-target-sets), *Project deletion*) |
+| `start_line` | Start a line with `name`, `auto_distance_m`, `properties`, `samples`, and `recording_mode`; `wait_sec` is refused here |
+| `add_vertex` | Measure and append one line vertex, averaging over `samples`; optional `wait_sec` 0 to 120 (see [Waiting capture](#waiting-capture)) |
+| `add_asset` | Measure and store one asset point with `object_type`, `name`, `note`, and `link_to_active_line`; optional `wait_sec` 0 to 120 |
 | `pause`, `resume`, `finish` | Line state; `finish` also records a diagnostics snapshot |
 | `undo` | Remove the last recorded feature; the optional `expect` object (`inventory_epoch`, `kind`, `feature_id`, `index`, `record_order`) names the candidate the caller saw. Without `expect` the old behaviour applies; with `expect` as `null` or a mismatch (including an `inventory_epoch` from before a restart or restore) the answer is `409 undo_candidate_changed` and nothing is removed |
-| `cancel_measurement` | Stop a running averaging loop |
+| `cancel_measurement` | Stop a running averaging loop or waiting capture. The answer `{"cancelled": true}` decides nothing: once a capture passed its commit boundary (the storage call), a cancel no longer changes its outcome, and the capture's own answer is authoritative |
 | `compact` | Checkpoint, verify, retire covered journal segments, rewrite the point store |
-| `archive_project`, `verify_archive`, `reactivate_archive` | Archive lifecycle |
+| `archive_project`, `verify_archive`, `reactivate_archive`, `delete_archive` | Archive lifecycle; `delete_archive` removes the archive file, then its index entry, then the project's stakeout folder unless a live project or another archive owns the project ID, and answers `freed_bytes` and `stakeout_cleanup` (`done`, `pending` or `kept`, see [Archives and restore](#archives-and-restore)) |
 | `restore` | Replace the survey from a validated backup object |
 | `frame_assignment_preview`, `assign_reference_frame`, `revoke_reference_frame` | Frame assignment for a project's RTK points without a frame, see [Frame assignment](#frame-assignment) |
 
@@ -3373,9 +3992,79 @@ one is set, and `/api/ui/live` carries the same object (or `null`) as
 `active_project.frame_assignment`, so other open devices update their frame
 warning at once. The result of `undo` includes it as well when it changed.
 
+The live `undo_candidate` also carries `coordinate`, the exact stored
+`[lon_e8, lat_e8, alt_mm]` triple of that candidate. It is a fresh list, not the
+current receiver fix. It is not part of the `undo.expect` identity. Reading a
+vertex coordinate reuses the immutable point record already read to select the
+candidate. No project-map request or additional scan is needed.
+
+The collapsible session overview on Measure keeps at most 128 received
+candidates in the current tab. It uses the existing live source and freshness
+timer, draws only consecutive received indices as connected line segments,
+and resets on project, inventory or boot identity changes. It does not persist
+coordinates in browser storage and does not request project geometry. Its
+partial history is not a replacement for a project map or an export. The last
+eight superseded boot/inventory contexts are rejected within a connection, so
+late pre-restore or previous-boot packets cannot restore their points. An online
+reconnection clears both history and these context markers, allowing a return
+to a previously used receiver without reusing its old store snapshot.
+
 A measurement refused by the acceptance gate carries `reasons`, the gate reason codes, in the error envelope next to the unchanged message. `start_line`, `add_vertex` and `add_asset` take an optional `request_id` (1 to 32 characters of `[A-Za-z0-9_-]`, otherwise 400). The answer mirrors it, and `undo_candidate.request_id` carries it until the next restart (RAM only). `undo_candidate.inventory_epoch` is 8 hex characters, held in RAM only; it is new after every restart and after every successful restore or archive reactivation, and all `request_id` marks are empty afterwards. A 500 or 503 after a recording action does not prove a rejection: the point may have been stored, so a caller checks `undo_candidate.request_id` before it retries. `GET /api/tracking?view=progress` carries `network`.
 
 Exports, map reads, and line reads count as readers regardless of HTTP method. Maintenance waits for them, and while maintenance runs they answer `503 storage_busy`.
+
+#### Waiting capture answers
+
+A capture with `wait_sec` from 1 to 120 requires a request_id (otherwise `400`
+"wait_sec requires a request_id."). `wait_sec` on any other action, or a value
+that is not an integer from 0 to 120 (`true`, `1.5`, `"5"`, `null`, a list or an
+object), answers `400 invalid_tracking_request`. The request id format is
+checked first, then `wait_sec`.
+
+- **Busy.** While any measurement runs or is in flight (a plain `add_vertex`
+  preparing its line included), a waiting capture answers
+  `409 measurement_active` "A measurement is already running.", also for its own
+  request_id still in flight. A plain capture keeps today's `400`; while a
+  waiting capture holds the session it is refused with that `400`.
+- **Precheck.** Before waiting, a known refusal answers at once with the
+  message the storage call would give (`Select a project first.`,
+  `No line is currently recording.`, `Tracking point limit reached.`,
+  `Unknown object type.`).
+- **Target change.** A project event, or for a vertex a line event, while
+  waiting answers `409 capture_target_changed` with "The active project
+  changed while waiting.", "The active line changed while waiting.", "The line
+  stopped recording while waiting." or "The line was interrupted while
+  waiting.", each followed by "Nothing was stored."
+- **Timeout.** The refusal is today's `400` with `reasons`; its
+  `measurement_refusal` adds `"phase": "waiting_fix"` (the wait window expired)
+  or `"phase": "collecting"` (the method window expired). `total` is 1, N or
+  the quality window, `collected` the samples taken (the quality window's fill).
+  A plain N-sample timeout keeps its six keys without `phase`.
+- **By storage stage.** A storage call that raised before it began an append is
+  answered definitely, as today. One that raised after it began
+  (`tracking.event_sequence` grew) answers `507 tracking_storage_failed`: the
+  point may or may not be stored. Once the storage call returned the answer is
+  `200`, whatever follows: if marking the request id failed the body adds
+  `"request_tagged": false`, and if today's body cannot be built the answer is
+  `{"request_id", "saved": true, "degraded": true, "feature"}`, `feature` being
+  the undo identity (`inventory_epoch`, `kind`, `feature_id`, `index`,
+  `record_order`) or `null`.
+- **Duplicate guard.** A waiting capture whose request_id is the mark of the
+  current undo candidate of the same kind is not run again. It answers `200`
+  with `{"already_saved": true, "request_id", "feature", "tracking_live",
+  "tracking_performance"}` and writes nothing. After an undo, after another
+  capture or an automatic vertex replaced the candidate, after a restart or
+  after a failed marking the same id is a new capture: waiting captures have
+  no idempotency beyond the duplicate guard, and a client never re-posts a
+  capture. The guard trusts that one request id names one capture.
+- **Answer drain.** A `POST /api/tracking` answer that the client does not take
+  within 10 s closes the connection (`capture_drain_timeouts`). A stored point
+  stays stored.
+
+A waiting capture holds one HTTP connection for its wait window and method
+window (at most 240 s), plus its line preparation and storage call and the
+answer drain. Everything is lost on a restart while waiting: nothing is stored
+before the storage call.
 
 A mutating action is refused with `409` while storage maintenance is running,
 with `507 storage_reserve` when the flash reserve would be violated, and with
@@ -3488,10 +4177,19 @@ copies, then transfers only the files on the `push.py` allowlist, verifies
 each one by SHA-256, and restarts the board:
 
 ```sh
-python3 push.py . /dev/ttyACM0 --skip-unchanged
+python3 push.py . /dev/ttyACM0
 python3 push.py . --build-only           # build only, never opens a port
 python3 push.py . --build-only --check   # write nothing; exit 1 if the committed build is stale
 ```
+
+Serial operations require an explicit port (`auto` explicitly enables discovery).
+Non-build folder transfers also require `--yes`. For a long transfer use
+`python3 push.py . /dev/ttyACM0 --wdt-timeout 1800`; the timeout is specified directly in seconds. Identical files are
+always skipped; `--skip-unchanged` is deprecated and warns for one release.
+`pull.py PORT` defaults to `backup/` beside its script, streams fresh copies,
+and checks file sizes before replacing local files. See
+[host tool device safety](../CONTRIBUTING.md#host-tool-device-safety) for
+confirmation flags, guarded host tests, and backup limits.
 
 `--build-only` builds only a build project (a folder with `src/`, `assets.py`,
 and `push.py`); any other folder, such as a backup with a stray `src/`, is
@@ -3523,7 +4221,7 @@ of a build project, every file listed in `RETIRED_BOARD_FILES` (today `/state.py
 replaced by `/state/__init__.py`) is removed from the board when its successor
 was part of the push and matches the local checksum; a failed removal makes the
 push exit with code 2. A single package file pushed on its own (for example
-`push.py state/link.py`) keeps its folder on the board. The same rules apply
+`push.py state/link.py /dev/ttyACM0`) keeps its folder on the board. The same rules apply
 to the `tracking/` package (14 files, `tracking/__init__.py` last), which
 replaces `/tracking.py`.
 
@@ -3558,3 +4256,75 @@ Contribution rules, commit conventions, the review checklist, and the release
 procedure are in [../CONTRIBUTING.md](../CONTRIBUTING.md). Known gaps and
 things that are deliberately not solved are in
 [known-limitations.md](known-limitations.md).
+
+### Device diagnostic counters (#57)
+
+Authenticated `/status` and `/api/diagnostics` add these owner-produced objects:
+
+| Object | Meaning |
+|---|---|
+| `wifi` | `{profile, role, unseen, scan_age_sec}`. The active configured `network-N` profile and `primary`/`fallback` role, or `null` when association is unknown. `unseen` lists only higher-priority profiles absent from the last connection-round scan. A successful empty scan is evidence; a skipped/unavailable scan gives `null`, including recording and single-network cases. Driver reconnection discards old scan evidence and resolves the actual associated profile when the driver can report it. No additional scan runs while a fallback remains connected. |
+| `portal` | `{auth_failures, blocked, since:"boot"}`. Actually checked invalid device codes since boot, and peers currently blocked by the existing lockout. Requests refused without checking a code do not increment the total. `/api/access` includes this object only for a valid, non-expired session; checking that session does not refresh its idle lifetime. Anonymous access retains the public discovery response. |
+| `log_counts` | `{error, warn, total}` over retained physical records in `errors.log.1` followed by `errors.log`, classified exactly like `/api/log`. ERROR/WARN rate-limit summaries count at their own severity; history/boot/repetition separators contribute only to total. Pending suppressed/repeated messages count only after they are written. `/status.log_entries` remains the total alias. Rotation and failed writes invalidate the cache; a streaming rescan does not log or flush messages. |
+
+The live `network` object and diagnostic package's `network` add
+`ntrip_error_age_sec` and `ntrip_attempt`. Age is whole monotonic uptime seconds
+since the current error code was set, including another failure with the same
+code; it is `null` without an error or known provenance. Timestamp zero is valid.
+Calendar synchronization cannot alter either error age or Wi-Fi scan age.
+`ntrip_attempt` is the current or last failed attempt since the retry policy's
+last success, not cumulative `ntrip_retries`. Streaming shows `null`; stable
+streams and stale-backlog reconnects reset the attempt sequence, as do the
+existing load/release resets. An unchanged endpoint reload keeps its sequence.
+The net owner declares `stats.ntrip_error_uptime_sec` and `stats.ntrip_attempt`.
+
+Portal totals, published attempts and ages saturate at 536870911; at that value
+they mean "at least", while underlying retry policy is unchanged. The two new
+live fields contribute at most **58 bytes**, including their field separators,
+to compact JSON. Shared tests drive actual trial states and diagnostic producers
+against the **480-byte M3 additions** and **4608-byte complete SSE frame** caps.
+These additions contain profile identifiers and bounded counts, not credentials,
+peer addresses or network names. They introduce no persistent files or new boot
+modules; existing public 15.8 configuration values remain valid.
+
+
+### Typed statistics view (#102)
+
+`app.stats` remains the ordinary shared dictionary, with the existing writer
+owners. `app.transport_stats` lazily imports and caches `TransportStats`; its
+`link` and `system` properties compose `LinkStats` and `SystemStats`. All reads
+follow the owner, even if a test or caller replaces `app.stats`. The normal
+boot, status serializer and SSE path do not acquire this view. An explicitly
+running parallel benchmark uses it for service evidence; querying an idle
+benchmark does not acquire it.
+
+The properties document types without coercing or validating values. Counters
+retain their established zero-on-missing reads; nullable evidence stays `None`.
+A present `None`, zero, false or empty string is never replaced by a default.
+`TransportStats.to_dict()` makes a shallow copy of every current key/value,
+including unknown extensions. `LinkStats.to_dict()` and `SystemStats.to_dict()`
+retain only their declared keys that are actually present. Nested containers
+remain shared. All three preserve backing iteration order using `dict.copy()`;
+MicroPython dictionaries use hash-table order, unlike CPython insertion order.
+`__slots__` does not enforce the same attribute restrictions on MicroPython
+1.28 as CPython, and is not evidence of a device heap saving.
+
+Firmware and browser readers use only `gga_parsed` and `wifi_ssid_active`.
+The public host qualifier `parallel_tracking_test.py` alone accepts the older
+`gnss_msgs` counter when `gga_parsed` is absent, supporting older public firmware.
+A present canonical zero wins over an alias; a present invalid canonical value
+fails qualification instead of falling back. Existing boot/error/progress
+validation remains unchanged.
+
+The implementation has two deliberate transitions. Adding only the typed view
+preserves the original raw dictionary bytes, including dynamic inserts, on
+CPython and native MicroPython. Removing the two aliases then preserves every
+surviving key, value and type, but intentionally changes MicroPython's hash-table
+iteration order; old raw status bytes are not an invariant of this schema change.
+CPython keeps the surviving insertion order. Retaining temporary constructor
+slots would not solve the native ordering issue: deleting them also changes
+later growth/collision behavior. No serializer or digest contract is rewritten.
+
+Device heap qualification remains open: three boots, ready startup, 120 seconds
+and collected-GC values, with the established reference sources. Host and native
+Unix checks do not substitute for that measurement.

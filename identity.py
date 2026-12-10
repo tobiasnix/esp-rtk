@@ -2,7 +2,7 @@
 """Stable device identity and access code. The visible identity comes from the factory MAC and therefore does not change during a factory reset or when updating the file system. The secret device code is preferably in the NVS. The JSON fallback also holds the logic on firmware without ``esp32.NVS`` and in the CPython tests usable.
 """
 import os
-import ubinascii
+from fsutil import _ENOENT, hex_upper as _hex, random_token, recover_json, replace_json
 import ujson
 
 
@@ -17,12 +17,8 @@ _STREAM_BYTES = 16
 _cached = None
 
 
-def _hex(data):
-    return ubinascii.hexlify(data).decode().upper()
-
-
 def device_id_from_mac(mac):
-    """Factory-MAC als stabile, transportfreundliche 12-Hex-ID."""
+    """Return the factory MAC as a stable, transport-friendly 12-digit hex ID."""
     if not isinstance(mac, (bytes, bytearray)) or len(mac) != 6:
         raise ValueError("Factory MAC must contain exactly 6 bytes.")
     return _hex(bytes(mac))
@@ -41,12 +37,12 @@ def names_for(device_id):
 
 def generate_device_code():
     """Twelve gut ablesbare Hexzeichen (48 Bit Hardware-Zufall)."""
-    return _hex(os.urandom(_CODE_BYTES))
+    return random_token(_CODE_BYTES, uppercase=True)
 
 
 def generate_stream_token():
     """Separate 128-bit secret for authenticated TCP position data."""
-    return _hex(os.urandom(_STREAM_BYTES))
+    return random_token(_STREAM_BYTES, uppercase=True)
 
 
 def generate_ble_pin():
@@ -79,9 +75,9 @@ def _write_nvs(key, value):
         return False
 
 
-def _read_file():
+def _file_values(path):
     try:
-        with open(IDENTITY_FILE, "r") as fh:
+        with open(path, "r") as fh:
             data = ujson.load(fh)
         result = {}
         for key in ("device_code", "stream_token"):
@@ -92,32 +88,67 @@ def _read_file():
         if isinstance(pin, str) and len(pin) == 6 and pin.isdigit():
             result["ble_pin"] = pin
         return result
-    except Exception:
+    except OSError as error:
+        if not error.args or error.args[0] != _ENOENT:
+            raise
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return {}
+
+
+def _read_file():
+    # A partial legacy file cannot authorize deleting the only surviving copy
+    # of another credential. Select an existing compatible superset instead
+    # of rewriting/merging sources through a possibly unique .tmp copy.
+    candidates = (IDENTITY_FILE, IDENTITY_FILE + ".tmp", IDENTITY_FILE + ".previous")
+    known, selected_values = {}, {}
+    selected = None
+    for path in candidates:
+        values = _file_values(path)
+        if not values:
+            continue
+        for key in values:
+            if key in known and known[key] != values[key]:
+                raise OSError("Conflicting identity recovery copies.")
+        known.update(values)
+        if selected_values != known:
+            selected = path if values == known else None
+            selected_values = values if selected is not None else {}
+        # A complete first candidate retains authority over stale sidecars.
+        if len(values) == 3:
+            break
+    if not known:
         return {}
+    if selected is None:
+        raise OSError("Identity credentials are split across recovery copies.")
+
+    def validate(path):
+        # The selected source was just read above. Only a reported rename
+        # error needs a target read-back; ordinary recovery adds no read.
+        return path == selected or _file_values(path) == known
+
+    ordered = (selected,) + tuple(path for path in candidates if path != selected)
+    recover_json(IDENTITY_FILE, validate, ordered, fs=os)
+    return known
 
 
 def _write_file(device_code, stream_token, ble_pin):
-    tmp = IDENTITY_FILE + ".tmp"
-    try:
-        with open(tmp, "w") as fh:
+    values = {"device_code": device_code, "stream_token": stream_token,
+              "ble_pin": ble_pin}
+
+    def write(path):
+        with open(path, "w") as fh:
             ujson.dump({"schema_version": IDENTITY_SCHEMA_VERSION,
                         "device_code": device_code,
                         "stream_token": stream_token,
                         "ble_pin": ble_pin}, fh)
-        try:
-            os.rename(tmp, IDENTITY_FILE)
-        except OSError:
-            try:
-                os.remove(IDENTITY_FILE)
-            except OSError:
-                pass
-            os.rename(tmp, IDENTITY_FILE)
+
+    try:
+        replace_json(IDENTITY_FILE, write,
+                     lambda path: _file_values(path) == values, fs=os)
         return True
     except Exception:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        # The helper retains all copies if publication is uncertain.
         return False
 
 
@@ -126,9 +157,8 @@ def _mac_from_network():
     return network.WLAN(network.STA_IF).config("mac")
 
 
-def load_identity(mac=None, legacy_ap_password=None, force_reload=False):
-    """Load identity and generate it once if necessary. An existing individual AP password is transferred as a device code. A firmware update does not lock out an already used device. The public factory password is never transferred.
-    """
+def load_identity(mac=None, force_reload=False):
+    """Load the persistent identity, generating missing codes independently."""
     global _cached
     if _cached is not None and not force_reload:
         return dict(_cached)
@@ -139,8 +169,6 @@ def load_identity(mac=None, legacy_ap_password=None, force_reload=False):
     file_values = _read_file()
     nvs_code = _read_nvs(_NVS_DEVICE_KEY)
     code = nvs_code or file_values.get("device_code")
-    if not code and legacy_ap_password and legacy_ap_password != "12345678":
-        code = legacy_ap_password
     if not code:
         code = generate_device_code()
     stream_token = (_read_nvs(_NVS_STREAM_KEY) or
@@ -166,8 +194,9 @@ def load_identity(mac=None, legacy_ap_password=None, force_reload=False):
     return dict(result)
 
 
+# test helper
 def reset_cache():
-    """Only for tests and a controlled firmware restart."""
+    """Clear the cached identity between tests."""
     global _cached
     _cached = None
 

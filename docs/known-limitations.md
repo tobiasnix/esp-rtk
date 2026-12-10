@@ -15,35 +15,11 @@ Everything below was checked against the source. Where an item is a gap in
 
 ## Survey data and handing a device on
 
-### A factory reset does not remove measured positions
-
-**You observe:** after a factory reset, the projects, the measured points and
-any field-diagnostic recordings are still on the device.
-
-**Why:** the reset routine deletes the survey event journal and its checkpoint
-by name, but the names it uses for the point store do not match the ones the
-tracker actually writes, and the archive directory and the field-diagnostics
-files are not in its list at all (`cfg_factory.py`; the tracker's own paths are
-in `tracking/common.py` and `pointstore.py`).
-
-**What to do:** treat a factory reset as a credential reset, not a data wipe.
-Delete the projects in the portal before handing a device on. Field-diagnostic
-recordings cannot be deleted from the portal at all — the recorder's endpoints
-only start, stop, mark and export it — so they leave only through the
-recorder's own oldest-first rotation. To be certain a device carries no
-positions, erase the filesystem or reflash it. The one-time copy of the former
-checkpoint that the upgrade to schema 5 keeps, `tracking.checkpoint.json.v4`,
-also holds positions and is never removed by the firmware: delete it by hand
-over USB once the upgrade is confirmed. See
-[onboarding.md](onboarding.md), *Reset*, and [technical.md](technical.md),
-*Factory reset*.
-
 ### Stakeout target sets are kept apart from the survey
 
 **You observe:** a survey backup does not contain the stakeout target sets
 that were imported into a project, and a restore brings none back. A factory
-reset leaves them on the device. Deleting a project in the portal removes its
-sets.
+reset removes the sets, as does deleting their project in the portal.
 
 **Why:** stakeout sets live in their own folders, `stakeout.sets/<project_id>/`,
 outside the survey journal, the checkpoint, and the survey backup format. A set
@@ -140,8 +116,7 @@ Further limits of the store:
 
 **What to do:** delete a project in the portal to remove its sets; keep the
 original GeoJSON file, because the survey backup does not protect the sets, and
-before handing the device on delete the projects and erase or reflash the
-device, since a factory reset does not clear the sets. An import is refused with
+use a completed factory reset before handing the device on. An import is refused with
 `409 recording_active` while a line is recording or a measurement runs; pause
 the line or finish the measurement first. After an interrupted import, import
 the package again.
@@ -202,6 +177,22 @@ Limits of confirming and of the progress:
   are counted (`unowned_folders` in `GET /api/stakeout`); there is no cleanup
   tool, and sets with another `created_at` and `progress.jsonl.foreign` are not
   deleted either.
+* **An interrupted archive deletion leaves an unowned stakeout folder.** The
+  portal deletes an archive in this order: the archive file, the archive index
+  entry, then the stakeout folder of its project (kept when a live project or
+  another archive has the same project ID). A power cut or a failed step after
+  the archive is gone leaves the folder behind, hidden and counted in
+  `unowned_folders`; there is no cleanup tool. The archive index is rewritten
+  in one step on deletion, as on archiving, so with very many archives the
+  device is briefly busy.
+* **An unreadable archive index blocks the archive actions.** When
+  `tracking.archives/index.json` cannot be parsed or holds another kind,
+  archiving and deleting archives answer `503 tracking_storage_failed`, also
+  after a restart, and no archived projects are listed until the file can be
+  read again. Restore the file over USB (the next archiving or archive deletion,
+  or the next start, reads it), or remove it: the device then counts no archives
+  and writes a new index with the next archive, while the old archive files stay
+  on the flash without being listed.
 * **The export shows the state at the start of the export.** Changes made
   while the download runs are not part of it. Reimporting the export reads lines
   as single points.
@@ -299,7 +290,7 @@ code stays, connect over USB and open the MicroPython REPL (for example
 device (`mpremote fs cp :<name> .`), so that nothing is lost. Then, in the REPL:
 
 - `import os; print(os.statvfs("/"))` — `restore_install_failed` on a full
-  file system: free space and restart.
+  file system (the cause `recovery_needs_space`): free space and restart.
 - `import os; os.remove("tracking.restore.commit.json")` and restart, for
   `restore_commit_unreadable` or an installation that cannot finish: the next
   start-up then drops the staged `tracking.restore.*` files and opens the live
@@ -308,7 +299,28 @@ device (`mpremote fs cp :<name> .`), so that nothing is lost. Then, in the REPL:
   portal and, if needed, run the restore again from its backup.
 
 `restore_install_pending` (*a survey restore is published but not installed*)
-needs only a restart: that start-up completes the installation.
+needs only a restart: that start-up completes the installation. The device
+itself no longer stays in that state: it restarts at once (see *A failed
+restore or reactivation restarts the device*); only tools without the
+production restart report it.
+
+### The raw survey download is refused for an old-format store that failed late
+
+**You observe:** after a failed survey start-up (`/status` reports
+`stats.tracking_startup` as `error`, code `survey_recovery_failed`), the raw
+download `GET /api/tracking/raw` answers `409 survey_writer_open`.
+
+**Why:** the store still holds journal history in the old schema-4 format, and
+the start-up failed (for example `journal_unreadable` or
+`journal_segment_oversize`) after it had already converted part of that history
+into point-store records. The point-store file is then still open for writing,
+and the raw download is offered only while no survey file is open for writing:
+it never flushes or closes that file to become possible, because doing so
+would write to the store it is meant to preserve.
+
+**What to do:** USB remains the way. Connect over USB and copy every
+`tracking*` file off the device (`mpremote fs cp :<name> .`) before anything
+else, as for a restore that stops every start-up above.
 
 ### Point-store files are kept after a manifest recovery
 
@@ -326,11 +338,200 @@ recovery*.
 
 **What to do:** check the survey in the portal. Over USB, copy the marker and the
 files it lists (`tracking.points-v1.jsonl.g<generation>-<number>.pjs`) off the
-device if anything is missing, for a manual recovery. To give the flash back,
-remove the marker in the REPL, `import os;
-os.remove("tracking.points-v1.jsonl.recovered.json")`, and restart: that
-start-up deletes the unnamed files. Removing the listed files yourself also
-ends the quarantine.
+device if anything is missing, for a manual recovery. Giving the flash back is
+an operator procedure, because the start-up also keeps every file that the
+fallback manifest `.previous` names, marker or not:
+
+1. Back the device up with `pull.py` (it requires a confirmed soft reboot).
+2. On the host, load the copy twice (the second load on what the first left)
+   and run `journal_audit` on it; note the generation the main manifest
+   `tracking.points-v1.jsonl.segments.json` names.
+3. Remove the marker in the REPL, `import os;
+   os.remove("tracking.points-v1.jsonl.recovered.json")`, and remove
+   `tracking.points-v1.jsonl.segments.json.previous` and `.tmp` only if the main
+   manifest is valid and names that generation.
+4. Restart and back up again: the unnamed files of the other generations must be
+   gone, and two host loads of the new copy must equal the first.
+
+The same applies to the files both generations of a point-store rewrite leave
+when the rewrite failed after its manifest publication was attempted (the
+device restarted, see below): after a load from the main manifest the start-up
+removes the files of the unnamed generation that neither the marker nor
+`.previous` protects; after a load from a fallback manifest they stay until
+this procedure.
+
+### The survey stays unavailable when its list of point files is unusable
+
+**You observe:** after every restart the portal shows *Survey storage
+unavailable*, and `/status` reports `stats.tracking_startup` as `error` with the
+code `survey_recovery_failed`, the cause `point_manifest_unusable` and the
+message *Point-store file list is missing or unreadable while point files
+exist; survey storage remains unavailable; files retained.* The field app shows
+only *Survey storage unavailable*; it does not show the cause.
+
+**Why:** the list of point files (`tracking.points-v1.jsonl.segments.json`, with
+its `.tmp` and `.previous` copies) is missing, empty, cut, not readable as JSON,
+of an unknown kind or schema, or names a point file that is not there, while
+point files of the survey still hold data. Without that list the start-up cannot
+tell which files and which texts belong to the survey, so it does not open it:
+before, such a survey could start with empty lines and lose its old points at
+the next capture or start-up. The firmware's own writes and a power cut do not
+leave this state; it comes from flash corruption or from files copied or
+deleted by hand.
+
+**What to do:** nothing on the device changes while it is in this state: no
+point file is written, removed or truncated, captures are refused, and every
+start-up ends the same way. Download the raw survey files (`GET
+/api/tracking/raw`, offered in this state) or back the device up over USB with
+`pull.py`. A repair is a manual job on a copy: the list also holds the table of
+repeated texts (stations, profiles, frames) that the point rows refer to by
+number, so it cannot simply be rebuilt from the file names. Never edit, truncate
+or remove survey files over the REPL to get past this state, least of all the
+list itself.
+
+**Limits:**
+- A list that still reads as valid is believed. If it names fewer point files
+  than exist (for example after bits of one byte were lost on flash), the
+  survey loads without the points of the files it no longer names, the
+  start-up removes those files, and the raw download is refused because the
+  survey is ready. The list carries no checksum that would reveal such a change.
+- When the list is unusable and every point file is gone or empty, nothing is
+  left to protect: the survey loads with empty lines, as before.
+- A survey that had storage maintenance reported the same damage as
+  `point_store_behind_checkpoint` before; it now reports `point_manifest_unusable`.
+  Both keep every file.
+
+### A survey recovery that needs free flash space
+
+**You observe:** the portal shows *Survey storage unavailable*, and `/status`
+reports `stats.tracking_startup` as `error` with the cause
+`recovery_needs_space` and the message *Survey recovery needs free flash space.
+Free space, then restart.* The code is `survey_recovery_failed`, or
+`restore_install_failed` when the start-up was completing a published survey
+restore. The raw survey download is offered.
+
+**Why:** the stored survey is healthy, but a write the start-up needs to recover
+it found the flash full: the quarantine marker of a fallback point-file list,
+a replayed survey change that needs a new point file or a new entry in the list,
+the first journal-history record of an empty store, or the installation of a
+published restore or of a committed reactivation. A replayed change that had
+already opened a point file closes it first, so the download stays possible.
+
+**What to do:** free space and restart: Diagnostics, stop field diagnostics,
+delete the recordings, restart. Both routes work while the survey is not loaded.
+If the stop or the deletion is refused (`diagnostics_busy`, Delete disabled) or
+the raw download is refused, use USB: back the device up with `pull.py`, remove
+files that do not belong to the survey, and restart.
+
+**Limits:**
+- When memory is also exhausted at the moment the write fails, that start-up can
+  name another cause (`journal_replay_failed`, `checkpoint_unusable` or
+  `unexpected`). In one case, memory already gone while the failing write of the
+  point-file list is being cleaned up, the replay's point file also stays open
+  and the raw download is refused for that start-up, as before. A later
+  start-up with memory names `recovery_needs_space` and offers the download.
+- A capture or another change while the survey runs that finds the flash full
+  keeps its answer `507`; only the start-up's recovery writes are named this
+  way. A write of the replay into an open point file that finds no space
+  restarts the device instead (see *The device restarts by itself after a
+  survey write error*).
+
+### The device restarts by itself after a survey write error
+
+**You observe:** the field app loses its connection during a capture, an undo
+or a project action and reconnects after the restart and the survey load.
+Diagnostics shows *The device restarted because the flash was full* (or *after
+a storage error*), "Start: HARD" and one failed boot; `/status` reports
+`stats.storage_reset` with the failed call and its errno.
+
+**Why:** one of the seven calls that write the point store or the journal
+failed. The device then stops writing through that file at once and restarts
+itself, because writing on would store data the next start-up loses or
+cannot read. The survey loads with every acknowledged change; the request that
+was running gets no answer, so its point may be stored or not.
+
+**What to do:** check the last point once the survey is ready, and capture it
+again if it is missing (a retry of a point that was stored creates a
+duplicate). On a full flash, free space first (Diagnostics, delete recordings).
+After five such restarts in a row the device starts in safe mode and stays up
+for repair; a restart from Diagnostics then starts normally again.
+
+**Limits:**
+- Only those seven calls are fenced, together with the publication boundaries
+  of a point-store rewrite, a restore and a reactivation (next section). A
+  storage error in any other step (opening a segment, switching the manifest
+  for a new segment, indexes and checkpoints) behaves as before: that request
+  fails and nothing restarts.
+- The driver builds its exception before the firmware sees the error; a
+  garbage collection in that moment can still run a finaliser of another open
+  file.
+- The restart counter for safe mode lives in RTC memory: a power cut clears it,
+  and the count advances only while RTC memory keeps its content and accepts
+  the write. Every release candidate is checked for that on a device.
+
+### A failed restore or reactivation restarts the device
+
+**You observe:** a survey restore (upload or backup file) or the reactivation
+of an archived project gets no answer; the field app loses its connection and
+reconnects after the restart and the survey load. Diagnostics shows *The device
+restarted after a storage error (restore_commit)* for a restore,
+*(reactivation_commit)* for a reactivation and *(rewrite_publication)* for a
+compaction whose point-store rewrite failed; `/status` reports
+`stats.storage_reset` with that `op`. After the restart:
+
+- a restore whose commit record was published is complete: the survey is the
+  restored one, and a project or line from before the restore is gone, as after
+  a successful restore;
+- a restore whose commit record was not yet renamed into place is not applied:
+  the survey is the one from before; the start-up removes the staged files
+  (one it cannot remove stays and is tried again at the next start-up);
+- a reactivation is likewise installed (the project is back; removing the
+  archive it came from may remain pending and is retried at later start-ups) or
+  not applied (the project stays archived);
+- after a compaction the survey is unchanged; the old and the new point-store
+  files both stay. A start-up that loads the main manifest removes the
+  generation it does not name, except files the quarantine marker or the
+  `.previous` manifest still protects; after a load from a fallback manifest
+  those files stay until the procedure under *Point-store files are kept after
+  a manifest recovery*.
+
+**Why:** these operations switch the survey with one rename and then take it
+over in memory. A failure, or a cancellation, between that rename and the end
+of the takeover would otherwise leave the device working on its old state while
+the next start-up installs the new one over that work, or (for a rewrite) leave
+a manifest that names removed files. The device therefore stops at once and the
+start-up decides, as after a power cut at the same moment. It does not retry
+the installation itself before the restart.
+
+**What to do:** check the survey once it is ready. If a restore or a
+reactivation is not applied, run it again. A capture or project action that was
+sent while the device restarted gets no answer either; check the last point.
+If the start-up itself keeps failing, see *A survey restore stops every
+start-up*.
+
+**Limits:**
+- No ordinary user action cancels an operation in that window; a
+  cancellation there would restart the device too. A cancellation before the
+  rename or after the takeover (for example during the reactivation's archive
+  cleanup) does not restart it.
+
+### Identifiers at the format limit follow the clock
+
+**You observe:** `/status` (recent errors) shows one `ERROR Identifier
+high-water mark at the format limit: …` after a start-up or after many new
+points, projects or archives.
+
+**Why:** an identifier is `<kind>-<second>-<counter>` with an eight-digit hex
+second, and new identifiers are issued above the largest one on the device; an
+identifier in the last three seconds of that range (`fffffffd` and above) can
+only come from damaged data, so it is ignored, and when the counter would carry
+into that range the device switches once to the clock and stays monotonic for
+the rest of that start-up. A new identifier can then repeat one that is still
+on the device among the ignored ones or among those adopted later in that
+start-up (a restore, a reactivation), which only damaged data can contain.
+
+**What to do:** download a backup and contact support with it; the damaged
+identifier is in the survey or archive data that backup holds.
 
 ## Firmware updates
 
@@ -362,32 +563,42 @@ limits that peak, but the heap during the import itself is not verified.
 
 ## Credentials in logs and support data
 
-### The generated access-point password is written to the log
+### An earlier access-point password can remain in old log lines
 
-**You observe:** the setup access-point password appears in clear text in the
-serial console, in `/errors` and inside a support package.
+**You observe:** `/errors`, `/api/log` or a support package shows
+`[REDACTED]` in an old `AP password ...` line, or — rarely — an access-point
+password in clear text that the device no longer uses.
 
-**Why:** when the firmware replaces a missing, weak or legacy access-point
-password it logs the new value at `INFO` level (`net.py`), and every log line
-at that level also reaches the RTC flight recorder that those two outputs serve
-(`cfg_logging.py`, `web.py`).
+**Why:** when the firmware replaces a missing or legacy access-point password,
+the log line says only why and whether the new value was saved (`net.py`); the
+value itself is printed once on the serial console and never passes through
+the log, so it does not reach the RTC flight recorder or `errors.log`. Firmware
+before this change logged the value, and those lines survive an update in the
+RTC memory and in `errors.log`. On the way out, `/errors`, `/api/log` and the
+support package mask the **current** access-point password (`web.py`). An
+earlier password that the device has since replaced is no longer known to it
+and cannot be masked.
 
-**What to do:** treat the log as a credential. Never attach `/errors` output or
-a support package to a public issue or send it to a third party unreviewed.
+**What to do:** read `/errors` output and support packages before you share
+them, as below. The serial console shows the new password once at generation
+time; the label page shows it at any time.
 
 ### Support packages and configuration backups are not safe to share
 
-**You observe:** a support package looks redacted, but the access-point
-password is still in it; a configuration backup contains the access-point
-password, the device code and the stored Wi-Fi and NTRIP credentials in clear
-text.
+**You observe:** a support package masks the stored credentials, but still
+carries network names and log text you may not want to share; a
+configuration backup contains the access-point password, the device code and
+the stored Wi-Fi and NTRIP credentials in clear text.
 
 **Why:** the support package redacts a fixed list of values — the Wi-Fi and
-NTRIP credentials, the device code and the stream token — and the
-access-point password is not on that list; the configuration backup is
-deliberately a complete operational copy (`web.py`). The BLE passkey is in
-neither one: it is disclosed only by the `/label` page and `/api/label`,
-behind the same administrator session as the rest of the portal, by design.
+NTRIP credentials, the access-point password, the device code and the stream
+token — wherever they appear in it, and nothing else; the configuration backup
+is deliberately a complete operational copy and says so with the top-level
+flag `"contains_plaintext_credentials": true` (`web.py`). A restore ignores that
+flag, and it never restores the access-point password or the device code from
+the file. The BLE passkey is in neither one: it is disclosed only by the
+`/label` page and `/api/label`, behind the same administrator session as the
+rest of the portal, by design.
 
 **What to do:** handle the support package and the configuration backup
 exactly like the credentials themselves. If you need to share a support
@@ -453,7 +664,7 @@ that took effect at once.
 
 ### Apply is refused while the device connects to Wi-Fi or a change is open
 
-**You observe:** `POST /api/config/apply`, `POST /save`, and the restore answer
+**You observe:** `POST /api/config/apply` and restore answer
 `409 config_verification_running` or `409 open_change_pending`. The field app
 names the answer and offers to try again later.
 
@@ -466,23 +677,46 @@ verification has ended, including a rollback that is not complete yet.
 **What to do:** try again after a minute or after the restart, and check
 `/api/config-result`.
 
-### A failed `/save` or restore can still keep the new caster settings
+### NTRIP recovery waits without Wi-Fi and does not cover first setup
 
-**You observe:** `/save` shows "Save failed!" or the restore answers `500
+**You observe:** a caster trial remains running longer than 60 seconds, or a first
+caster setup has no automatic return to earlier settings.
+
+**Why:** the trial counts Wi-Fi-connected time only. It starts when the candidate
+is first used, includes retry backoff/parking, and resumes a checkpoint after a
+restart. A normal power loss may repeat up to ten uncheckpointed seconds; storage
+failures delay durable decisions. Synchronous DNS still blocks the event loop.
+Rollback is armed only for a previously working caster proven by a complete,
+CRC-valid MSM epoch in the current boot while corrections were still streaming.
+First setup and an intentional disable have no rollback. A fallback-only change
+may be confirmed by the unchanged working primary endpoint.
+
+**What to do:** restore Wi-Fi and observe `network.ntrip_trial`. While it is
+running, another different caster change returns `409 ntrip_trial_pending`;
+identical retries preserve the deadline. An unreadable journal returns
+`ntrip_trial_storage` until storage recovery/restart. Intentional disable cancels
+the trial only after its configuration save succeeds. See
+[technical.md](technical.md#ntrip-trial-and-automatic-caster-recovery).
+
+### A failed configuration restore can still keep the new caster settings
+
+**You observe:** the restore answers `500
 stage_failed`, but `GET /api/config` and `config.json` already hold the new
 caster host, mountpoint, or credentials from that request, and the response
 of a later change may report `restart_required`.
 
-**Why:** `/save` and the restore save the caster keys first (policy
+**Why:** the restore saves the caster keys first (policy
 `task_restart`, through `apply_live`) and only then arm the Wi-Fi part for the
 verified restart; when arming fails, the caster values are not taken back.
 The field app names `500 stage_failed` and says that parts of the change may
-already be in effect; the legacy `/save` path is unchanged. They are already in effect, because the NTRIP client reloads them when
+already be in effect because the NTRIP client reloads them when
 they are saved; `restart_required` stays only while that handover has failed
 (no client, or the reload raised an error).
 
-**What to do:** check `GET /api/config` after a failed save; send the previous
-caster values again, or retry the save once the cause in `errors.log` is gone.
+**What to do:** check `GET /api/config` and `network.ntrip_trial` after a failed
+save. An eligible caster change still runs its independent trial and can revert
+automatically; wait for its result before sending another caster. Otherwise send
+the previous caster values again, or retry once the cause in `errors.log` is gone.
 
 ### A failed verification reports restored settings that a caster change kept
 
@@ -504,7 +738,7 @@ you want them.
 ### A rollback that cannot be written keeps the device off Wi-Fi
 
 **You observe:** after a failed Wi-Fi change the setup access point stays on,
-the device makes no station attempt, and apply, `/save`, and restore are
+the device makes no station attempt, and apply and restore are
 refused with `409 open_change_pending`; `PUT /api/config` and the live PUTs
 still save (Wi-Fi keys are only staged in RAM). `errors.log` shows the cause of the failed
 write.
@@ -519,7 +753,7 @@ retries do not succeed, run a factory reset, which deletes the staging files.
 
 ### No restart lock during a measurement
 
-**You observe:** the API, `/save` and `/setup` restart the device even while a
+**You observe:** the API restarts the device even while a
 measurement or a storage maintenance is running; that work is lost or resumes
 after the restart. The field app warns before apply, restore and restart while
 a measurement or line recording runs and asks for "Restart anyway".
@@ -527,6 +761,55 @@ a measurement or line recording runs and asks for "Restart anyway".
 **Why:** no endpoint checks for running work before it restarts the device.
 
 **What to do:** finish or stop the measurement before you apply a change.
+
+### A waiting capture is lost on a restart
+
+**You observe:** a tap that was waiting for the gate (`wait_sec`) is gone after
+a restart; the field app reports the capture as "unclear".
+
+**Why:** nothing is stored before the gate opens and the storage call runs,
+and the request marks that let the app recognise its own point live in RAM
+only. After a restart, or once another capture replaced the last point, a
+lost answer can no longer be confirmed: the result is "unclear", never a false
+"refused" or a false "saved".
+
+**What to do:** look at the last point in the list before you capture again.
+
+### Waiting captures are not idempotent
+
+**You observe:** a waiting capture sent twice stores two points, unless the
+second request is an immediate double submit of a capture that is still the
+last point (answered "already saved").
+
+**Why:** the device keeps no ledger of answered requests; a second request with
+the same body is a new capture. The field app never re-sends a capture.
+
+**What to do:** after a lost answer, wait until the field app has checked the
+last point.
+
+### A plain capture can answer 400 for a stored point
+
+**You observe:** a capture without `wait_sec` answers `400` although the point
+appears in the list.
+
+**Why:** a plain capture keeps the answer mapping it always had: a
+`ValueError` raised after the storage call began an append, or after the
+storage call returned (for example while marking the request id), answers
+`400`. The field app then shows "refused" for a point that may be stored.
+Waiting captures answer such cases by storage stage (`507` or `200`).
+
+**What to do:** check the last point before you capture again.
+
+### A client that does not take an answer for 10 s loses the connection
+
+**You observe:** a tracking request ends with a transport error although the
+device finished it.
+
+**Why:** a `POST /api/tracking` answer that the client does not take within
+10 s closes the connection, so a stalled client cannot hold a request slot. A
+stored point stays stored.
+
+**What to do:** the field app checks the last point after a transport error.
 
 ### You sign in again after every restart
 
@@ -622,16 +905,11 @@ letters or `%` (possible for projects restored from a backup) does not match.
 
 **What to do:** open the project from **Projects**.
 
-### The support pages stay light
+### A phone may need its browser to open the setup portal
 
-**You observe:** `/setup`, `/label` and `/diagnostics` do not turn dark, although
-the appearance is Dark or Automatic with a dark phone or computer.
-
-**Why:** until these pages are removed they know only Light and High contrast.
-"Automatic" follows the system setting in the Field App only.
-
-**What to do:** nothing; use the Field App for a dark view, or High contrast if
-the support page is hard to read in the sun.
+The sign-in requires JavaScript. If the Android or iOS captive window cannot
+load the field app, open `http://192.168.4.1/` in the phone browser while
+connected to the receiver's setup network.
 
 ### A chosen appearance can switch briefly while a page loads
 
@@ -666,10 +944,12 @@ cancelled and ends at the read time limit.
 ### The GeoJSON export lives in the export sheet
 
 **You observe:** closing the export sheet while a GeoJSON export runs asks
-"Cancel export?". When nothing is running, or after the export has ended, the
-sheet closes without a question. Leaving the view ends a running export without
-a question. A finished file is gone once you discard it, close the sheet or
-leave the view.
+"Cancel export?". Closing it with a finished file that was not shared or
+downloaded yet asks "Discard the file?" (Keep file or Discard file). When
+nothing is running, or the file was shared or downloaded, the sheet closes
+without a question. Leaving the view ends a running export and drops a finished
+file without a question. A finished file is gone once you discard it, close the
+sheet or leave the view.
 
 **Why:** the export belongs to the sheet; the file is kept in the memory of the
 browser until then, and a closed sheet cannot show a running export. The portal
@@ -678,8 +958,10 @@ it was saved. The direct CSV and archive links and the full backup do not detect
 a truncated download; a restore checks a backup.
 
 **What to do:** keep the sheet open until the export is ready, then share or
-download the file. For CSV and archives compare the size or export again if the
-connection broke; test a backup by restoring it.
+download the file before you close the sheet. "Downloaded" only means handed to
+the browser; a cancelled or impossible share does not count as handed over. For
+CSV and archives compare the size or export again if the connection broke; test
+a backup by restoring it.
 
 ## Corrections
 
@@ -778,9 +1060,10 @@ says "No epoch decoded yet" because the clock is invalid.
 **Why:** the epoch age is the difference between the epoch inside an MSM
 message and the device clock, which has a resolution of one second. The clock
 is set from the receiver's RMC sentence while it is still invalid, re-stepped
-from RMC when it deviates by more than 1 s and checked against RMC once an hour
+from RMC when three fresh sentences within 30 s show a deviation of more than
+1 s and checked against RMC once an hour
 (`gnss.py` `_sync_rmc_clock`), and set by NTP when the Wi-Fi station connects
-or reconnects (`net.py` `_zeit_holen`, if `ntp_sync` is on; the sync is
+or reconnects (`net.py` `_sync_ntp_time`, if `ntp_sync` is on; the sync is
 deferred while a recording runs). Between steps the
 oscillator's drift (estimated at 0.5 to 1 s per day for this kind of board; an
 estimate, not a measurement of this project) adds to the epoch age, but it stays
@@ -827,27 +1110,35 @@ distance rule.
 **What to do:** with a physical base station, know its distance and add 1 mm
 per km to your error budget; with a network mountpoint, check that the service
 generates a virtual station near the rover from the position the device sends
-(`ntrip_gga_interval_sec`, `net.py` `_sende_gga`).
+(`ntrip_gga_interval_sec`, `net.py` `_send_gga`).
 
 ## Position, heights and frames
 
-### The device clock can step back and forward by a few seconds
+### The device clock can be a few seconds off after start or under load
 
-**You observe:** the log shows pairs such as `Clock stepped by -7 s from GNSS
-UTC (drift)` followed about a second later by `Clock stepped by +2 s`, mostly
-in the first two minutes after a start and now and then in operation. Times
-recorded around such a pair (`recorded_at`, event times) can be off by a few
-seconds, and the correction age can be missing for a moment after each step.
+**You observe:** right after a start, a single `Clock stepped by +N s from GNSS
+UTC (drift)` a few seconds after `Clock synchronized from GNSS UTC`; or, during
+long phases of heavy load, `clock_backlog_skips` in `/status` `stats` rising
+while no step happens. Firmware before #100 showed pairs such as `-7 s`
+followed by `+7 s` within seconds instead.
 
-**Why:** the clock is set from the receiver's RMC sentence whenever it differs
-from the device clock by more than one second; an RMC sentence that is read
-late, for example while the receiver input backs up during start-up or storage
-work, carries an old second and moves the clock back until the next fresh
-sentence moves it forward again (`gnss.py`). Durations use the tick counter
-and are not affected.
+**Why:** an RMC sentence that waited in the receive buffer carries an old
+second. Since #100 a valid clock is stepped only after three RMC sentences with
+the same deviation within 30 s, each read at most 450 ms after it arrived
+(`gnss.py` `_sync_rmc_clock`, `CLOCK_FRESH_MAX_AGE_MS`). That age is bounded by
+acquisition time under stated driver assumptions: from when the UART driver
+was last seen empty before the read that delivered the sentence, not from the
+bytes behind it; after a full receive buffer the bound stays unknown for at
+least half a second. In host tests through the read loop, steady backlogs,
+parse stalls and the old tail of an overflowed buffer no longer move the clock;
+this still needs confirmation on the device under load. Two cases remain: an
+unset clock is set from the first valid RMC sentence even when that one is
+late, and is corrected forward once three fresh sentences confirm it; and while
+the event loop never reads a sentence within 450 ms for 30 s, a genuine
+deviation waits. Durations use the tick counter and are not affected.
 
-**What to do:** treat recorded times as accurate to a few seconds, not to the
-second. The measurement position, its quality values and the order of points
+**What to do:** treat recorded times as accurate to a few seconds right after a
+start. The measurement position, its quality values and the order of points
 are not affected.
 
 ### Points recorded before V15.9.0 are on a coarse grid
@@ -1021,6 +1312,57 @@ that order of magnitude from newly computed ones.
 
 ## Capacity and performance
 
+### Large project map timing still needs device acceptance
+
+**You observe:** opening a project with about 3500 vertices can take several
+seconds. The project name, counts and actions appear while its map loads; a
+failed map keeps those actions and offers a retry.
+
+**Why:** the map now reads sampled vertices in bounded sequential blocks and
+uses existing length summaries, without scanning the full line for a missing
+summary. Synthetic host tests verify the read bounds, but restart and four-hour
+recorder-on measurements on the device remain pending (#92). A missing summary
+temporarily leaves the preview's line length unknown; line detail still gives
+the complete quality information.
+
+**What to do:** use the project actions while the map loads, or cancel loading
+and try again. Report delays with device uptime and recorder state. The target
+of a median below three seconds, maximum below five seconds and loop lag below
+500 ms has not yet been established on hardware.
+
+### A large GeoJSON export can break off on a phone
+
+**You observe:** the GeoJSON export of a project with about 3500 objects runs
+for many minutes. In the device test on an Android phone it broke off after
+about nine minutes and 2 MB, and earlier when the phone screen switched off.
+A complete export of a project of this size on a phone has not been observed
+with this version. A small project exports in a few seconds.
+
+**Why:** not established. The device sends the export slowly while it keeps
+measuring, and a phone that switches its screen off interrupts the transfer;
+the later break with the screen on is unexplained.
+
+**What to do:** keep the screen on and the browser in the foreground, or
+export from a computer in the same network. The survey backup download gives
+a complete copy of the data independent of the GeoJSON export. After a break
+the export can be started again; nothing on the device changes.
+
+### A survey restore needs free flash for the whole backup
+
+**You observe:** restoring a survey backup is refused before any data is
+received (`507 storage_reserve`) when the free flash is smaller than the
+restore needs. In the device test a survey with about 3500 objects needed
+about 10 MB with 4.9 MB free, and removing the field recordings alone would
+not have been enough.
+
+**Why:** the device keeps the existing survey until the restored one is
+written completely, so both need room at the same time, plus a reserve.
+
+**What to do:** the refusal changes nothing; keep the backup file. Free
+flash first: download and delete field recordings, and remove archives you
+no longer need. Whether a full restore then fits on a device this full has
+not been verified; a device with little stored data takes the same backup.
+
 ### The active point limit is 5000, not the 10000 the schema targets
 
 **You observe:** the capacity display warns and finally stops at 5000 active
@@ -1035,6 +1377,79 @@ completed at the higher level (`tracking/common.py`).
 start-up and do not count against the active limit, so a device can hold far
 more total survey data than the active limit suggests. The reasoning is in
 [performance-and-limits.md](performance-and-limits.md), *Point capacity*.
+
+### Field-recorder storage can pause processing for seconds
+
+**You observe:** live updates and requests can pause while field diagnostics
+are recording, even with no survey line open.
+
+**Why:** the recorder uses synchronous filesystem calls. One instrumented
+20-minute ESP32-S3 run captured 240 flushes: six took 2.35–2.82 s, mostly inside
+one file close (2.13–2.62 s). Separate write and free-space checks reached about
+1.60 s. Those inclusive measurements locate the slow API calls; they do not
+identify the internal filesystem/flash path. A separate ten-minute control
+kept automatic GC off while explicit periodic collections continued: two
+flushes still contained one close of 2.80 and 2.88 s, and a third spent 2.72 s
+across two closes. Automatic GC does not explain these control events. The
+profiler and changed filesystem state affect comparisons; a bound below one
+second has not been established, and observed maxima are not upper guarantees.
+
+**What to do:** leave field recording off when it is not needed. When collecting
+diagnostics, preserve the completed export and report the recorder state and
+uptime with a delay. Small write batches cannot bound the duration of an
+individual synchronous filesystem call. Do not infer point loss from a delayed
+screen update; check the stored result and its quality before repeating a
+measurement. Since #41 every sample reports the longest recorder open, write,
+close and free-space check separately (`storage.open_max_ms` and siblings),
+and `lag_steps` names the storage step behind each stall over one second.
+
+### Storage calls still block the event loop
+
+**You observe:** a stall of one second or more in the field log's
+`loop_lag_max_ms`, while live updates and requests pause.
+
+**Why:** every LittleFS call is synchronous; a single call (a rename, a close,
+a free-space check, a directory compaction inside the file system) cannot be
+interrupted by the scheduler. #41 removed the survey index rewrite from every
+project and line action and the directory walk from `/status`, but the
+remaining calls still block, and some storage is not tagged at all (stakeout
+writes, configuration saves, recorder state, archive streaming, export and
+backup reads, scans during load and verification).
+
+**What to do:** read `lag_steps` in the field sample: a stall whose `sum_ms`
+is at least 0.8 × `lag_ms` is storage, a smaller nonzero sum is partly storage,
+and a stall without a tagged step is unknown, not "not storage". Report the
+records with the uptime.
+
+### Survey writes stop while the free space cannot be measured
+
+**You observe:** captures are refused with "Flash reserve unknown", or a
+recording line pauses with `storage_reserve`, although flash is not full.
+
+**Why:** the flash reserve check depends on a free-space query of the file
+system. When that query fails, the device does not guess: it refuses survey
+writes until a query succeeds again, and retries at most every 10 s.
+
+**What to do:** wait a few seconds and try again. If it persists, restart the
+device and report the error log; the survey data on flash is not affected.
+
+### Space of deleted lines can be reclaimed later
+
+**You observe:** after deleting or archiving lines, free flash does not grow
+at once; `/status` shows `stats.tracking_rewrite_deferrals` above 0 and the
+field sample `rewrite_pending: true`.
+
+**Why:** the point-store rewrite that releases the old segments is optional.
+When the flash reserve would not allow it, or the survey's storage size is not
+known at that moment, a compaction defers it instead of failing and repeating
+itself. The space is reclaimed by the next regular compaction (after enough
+new survey events, or an archive operation), which first writes a new
+checkpoint; nothing starts a compaction just for the rewrite. Deleted lines
+are only ever dropped from the point store after a checkpoint without them is
+on flash.
+
+**What to do:** nothing in normal use. If it stays pending, free flash (archive
+or delete projects, delete field recordings) so the rewrite fits the reserve.
 
 ### Connection setup can stall for seconds
 
@@ -1188,6 +1603,28 @@ while you scroll.
 The entries in this section are gaps in evidence. The code paths exist and
 behave as described in controlled tests; what is missing is confirmation under
 real field conditions.
+
+### Route recording under load and at the capacity limit
+
+**Status: not verified in the field for this version.**
+
+The changes for late corrections during line recording, for point captures
+that wait during a route, and for the notice and pause at the capacity limit
+passed the host tests and the checks at the desk. The field day for this
+version covered point measurement, stakeout to acceptance and the fine
+guidance near the target; it did not include a route under load or a
+recording up to the capacity limit. Check the correction age and the recorded
+line after a longer route before relying on it.
+
+### BLE pairing and delivery to an external client
+
+**Status: not yet verified with an external client.**
+
+The controlled checks do not establish a successful external BLE scan,
+passkey pairing, reconnection, or sustained NMEA notification delivery. Test
+those steps with the intended phone or receiver application before relying
+on BLE in the field; host tests and a running BLE service do not establish
+client compatibility.
 
 ### Return to a phone hotspot after an outage
 

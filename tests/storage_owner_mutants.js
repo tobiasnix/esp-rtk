@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Storage owner (plan #116 unit E0, Task 0.5) and project choice (unit E3a, Task 3a.1): every rule broken once on purpose -
+// the fifteen E0, the four E3a and the eight E3 entries of the plan's mutants (reports/plan-116/r5/probes/mutants.js). Each mutant is a
+// textual edit of the loaded source (the real declarations of the repository tree); tests/storage_owner_probe.js
+// --mutant <name> must then fail at least one named scenario.
+'use strict';
+exports.MUTANTS={
+  page:{breaks:'rule “an asking run ends with its page”: storageOperationBegin does not listen to its page',edits:[['if(page){if(page.aborted)stop();else page.addEventListener("abort",stop,{signal});}','']]},
+  pagehide:{breaks:'rule “an asking run ends with its document”: storageOperationBegin does not listen to pagehide',edits:[['addEventListener("pagehide",stop,{signal});','']]},
+  sent:{breaks:'rule “nothing is sent for a run that is not the current asking run”: storageOperationSent accepts any token',edits:[['if(storageRun.token!==token||storageRun.phase!=="asking"||token.signal.aborted)return false;','']]},
+  second:{breaks:'rule “one storage operation at a time”: storageOperationBegin does not ask storageOperationBlocked',edits:[['const refused=restartHoldActive()?tr("projects.restart_pending","A restart attempt is pending."):storageOperationBlocked();if(refused)return{refused};','']]},
+  catalogue:{breaks:'rule “succeeded only on the own answer”: the monitor returns a result when the catalogue lists the project (r3)',edits:[['if(restarted||(own?++still>=800:++quiet>=24))throw','if(restarted||(own?++still>=800:++quiet>=24)){const catalog=await api.json("/api/tracking",{timeout:5000}).catch(()=>({}));if((catalog.projects||[]).some(project=>project.id===item.project_id))return{id:item.project_id,already_active:true};}if(restarted||(own?still>=800:quiet>=24))throw']]},
+  unknownok:{breaks:'rule “succeeded only on the own answer”: an uncertain answer ends the run as succeeded',edits:[['e.reactivationUnknown||!e.reactivationFailed&&trackingWriteUncertain(action,e)?"unknown":"refused"','e.reactivationUnknown||!e.reactivationFailed&&trackingWriteUncertain(action,e)?"succeeded":"refused"']]},
+  busyfree:{breaks:'rule “409 storage_busy keeps the lock”: storageOutcome treats it as a plain refusal',edits:[['e.status===409&&e.code==="storage_busy"?"busy":','']]},
+  loading:{breaks:'rule “nothing is concluded while the survey loads”: 503 survey_loading releases the lock',edits:[['error.code==="survey_loading"&&((store.state.live||{}).tracking_startup||{}).state==="error"','error.code==="survey_loading"']]},
+  spacing:{breaks:'rule “observations start at least 5 s apart”: no spacing',edits:[['const wait=storageProbeAt+5000-Date.now();','const wait=0;']]},
+  inflight:{breaks:'rule “one observation in flight”: the in-flight guard is ignored',edits:[['if(storageRun.state!=="unknown"||storageProbe||storageTimer)return storageProbe||Promise.resolve();','if(storageRun.state!=="unknown"||storageTimer)return storageProbe||Promise.resolve();'],['const wait=storageProbeAt+5000-Date.now();','const wait=0;']]},
+  line:{breaks:'rule “the observation names a line that cannot exist”: r3’s read without a line',edits:[['"/api/tracking/line?project_id=0&line_id=0&limit=1"','"/api/tracking/line"']]},
+  late:{breaks:'rule “a retired run’s late answer changes nothing”: the monitor applies the POST’s answer when it arrives (as today)',edits:[['.then(value=>{result=value;settled=true;},error=>{failure=error;settled=true;});','.then(value=>{result=applyTrackingMutation(value);settled=true;},error=>{failure=error;settled=true;});']]},
+  stall:{breaks:'rule “never running for ever”: unchanged own progress never ends the monitor',edits:[['(own?++still>=800:++quiet>=24)','(!own&&++quiet>=24)']]},
+  older:{breaks:'rule “an older list read never writes over a newer run”: storageOperationSettled shows it regardless',edits:[['if(current())showFeedback(Object.assign({key:"maintenance"},run.check(fresh)));','showFeedback(Object.assign({key:"maintenance"},run.check(fresh)));']]},
+  restartguard:{breaks:'rule “no storage run begins during the restart hold”: storageOperationBegin does not ask restartHoldActive() (r4)',edits:[['const refused=restartHoldActive()?tr("projects.restart_pending","A restart attempt is pending."):storageOperationBlocked();','const refused=storageOperationBlocked();']]},
+  // plan #116 unit E3a (Task 3a.1): the one owner of the project choice and the one send of select_project (R-181)
+  activateowner:{breaks:'rule “every select goes out on the choice owner”: the project page activates on a signal nobody ends (before E3a)',edits:[['selectProject(project.id,projectChoice(signal))','selectProject(project.id,new AbortController().signal)']]},
+  selectdelta:{breaks:'rule “the answer of an ended choice is not adopted”: its tracking_live is applied (r5 as reviewed)',edits:[['if(choice.aborted){delete result.tracking_live;result.retired=true;}','']]},
+  retiredshown:{breaks:'rule “the answer of an ended choice is not presented”: the project page reports it (before R-181: “reported only”)',edits:[['forgetTrackingCache();if(answer.retired)return;showSuccess("Project activated for measurement");','forgetTrackingCache();showSuccess("Project activated for measurement");']]},
+  // plan #116 unit E3 (Task 3.3): "New project" - the run, its epoch, its signals and the choice it claims
+  epoch:{breaks:'rule “either source invalidates the select”: the epoch merges live data and catalogue (r3)',edits:[['return JSON.stringify([live?(live.active_project||{}).id??null:0,tracking?tracking.active_project_id??null:0,live?(live.system||{}).boot_id??null:0]);','return JSON.stringify([((live||{}).active_project||{}).id??(tracking||{}).active_project_id??null,((live||{}).system||{}).boot_id??null]);']]},
+  selectpage:{breaks:'rule “the select carries the run’s signal”: it carries the page signal only',edits:[['choice=activate&&projectChoice(run.signal);','choice=activate&&projectChoice(signal);']]},
+  createpage:{breaks:'rule “the create carries its page signal”: it carries none',edits:[['made=await api.post("/api/tracking",{action:"create_project",name,activate:false},bound);','made=await api.post("/api/tracking",{action:"create_project",name,activate:false});']]},
+  localrefusal:{breaks:'rule “a local refusal is a refusal”: a plain Error without a status counts as uncertain (r3)',edits:[['if(e.notEmitted===true||status===undefined&&e.name==="Error")return false;','if(e.notEmitted===true)return false;']]},
+  createpagehide:{breaks:'rule “the new-project run ends with its document”: no pagehide listener (r4)',edits:[['addEventListener("pagehide",end,bound);','']]},
+  // The plan's anchor addEventListener("pagehide",stop,options); also stands in pageLife (unit E2): the choice's own run is named.
+  choicepagehide:{breaks:'rule “a choice ends with its document”: projectChoice does not listen to pagehide',edits:[['options={signal:run.signal};signal.addEventListener("abort",stop,options);addEventListener("pagehide",stop,options);','options={signal:run.signal};signal.addEventListener("abort",stop,options);']]},
+  stalecreate:{breaks:'rule “a retired create answer is dropped before adoption”: its tracking_live is applied (r4)',edits:[['if(run.signal.aborted)delete made.tracking_live;','']]},
+  supersede:{breaks:'rule “a newer choice supersedes an older one not yet emitted”: projectChoice keeps the older run',edits:[['projectChoiceRun?.abort();','']]},
+  // #116 E4 fix round 4 (R-244): Current's note and its one Reload.
+  curcounts:{breaks:'rule “other counts show the note”: only the active project is compared',edits:[['||a.point_count!=null&&a.point_count+" "+a.line_count!=p.point_count+" "+p.line_count','']]},
+  curfailmark:{breaks:'rule “a failed route read shows the note”: only a contradiction shows it',edits:[['view.mark(libraryFailed||','view.mark(']]},
+  curfresh:{breaks:'rule “an accepted fresh read clears the failure”: the failure stays',edits:[['function libraryFresh(tracking){libraryFailed=0;','function libraryFresh(tracking){']]},
+  curreload:{breaks:'rule “Reload never beside a running read”: Reload ignores the running route read',edits:[['if(!life.aborted&&!libraryReading)renderRoute();','if(!life.aborted)renderRoute();']]},
+  curended:{breaks:'rule “nothing after Current or the document ended”: Reload ignores the end',edits:[['if(!life.aborted&&!libraryReading)renderRoute();','if(!libraryReading)renderRoute();']]},
+  restartowner:{breaks:'rule “no own restart during an own storage run” (R-181 b): requestRestart does not ask the owner before its hold',edits:[['const busy=storageOperationBlocked();if(busy)return{state:"not_sent",failure:null,payload:null,marker:null,reason:busy};','']]},
+};

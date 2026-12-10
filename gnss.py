@@ -7,7 +7,17 @@ import ubinascii
 import uasyncio as asyncio
 from machine import Pin, UART, RTC
 
+try:
+    import micropython
+except ImportError:
+    class micropython:
+        """The native emitter is optional on CPython hosts."""
+        @staticmethod
+        def native(function):
+            return function
+
 import geo
+from fsutil import _ticks_us as _clock_ticks_us, decode_lossy, elapsed_us, xor_checksum
 from cfg import CONFIG, FIX_STATUS, NMEA_WHITELIST, log
 from cfg_logging import HOT_PATH_LOG_INTERVAL_MS, LogThrottle, throttle_note
 from field_diagnostics import recorder as field_recorder
@@ -15,19 +25,12 @@ from state import app, clock_is_valid, shutdown_event
 
 
 def _ticks_us():
-    """Microsecond tick counter. CPython has no time.ticks_us, so use the wall clock there."""
-    try:
-        return time.ticks_us()
-    except AttributeError:
-        return int(time.time() * 1000000)
+    # Keep the owner's replaceable time module and public test patch target.
+    return _clock_ticks_us(time)
 
 
 def _elapsed_us(started):
-    """Microseconds since started (a _ticks_us value), never negative."""
-    try:
-        return max(0, time.ticks_diff(_ticks_us(), started))
-    except (AttributeError, TypeError):
-        return max(0, _ticks_us() - started)
+    return elapsed_us(started, _ticks_us, clock_module=time)
 
 
 # One GGA parse should stay well below this; stats["gga_parse_over_budget"]
@@ -58,6 +61,7 @@ COMMAND_POLL_MS = 20
 COMMAND_QUEUE_MAX = 4
 COMMAND_BUSY = "Receiver input busy with a correction frame; try again."
 COMMAND_QUEUE_FULL = "Command queue full; try again."
+COMMAND_PROHIBITED = "Command contains prohibited characters."
 COMMAND_INCOMPLETE = "UART write incomplete."
 
 MAX_NMEA_BUFFER_BYTES = 32768
@@ -89,7 +93,7 @@ def check_command(sentence):
     # arbitrary second one could be pushed.
     for character in sentence:
         if ord(character) < 0x20 or ord(character) > 0x7E:
-            return None, "Command contains prohibited characters."
+            return None, COMMAND_PROHIBITED
 
     if not any(sentence.startswith(p) for p in COMMAND_PREFIXES):
         return None, ("Only %s commands are allowed." % " and ".join(COMMAND_PREFIXES))
@@ -493,6 +497,7 @@ class StatusLED:
 # the first moving solution of a receiver cold start.
 ROUTE_SETTLE_MS = 10000
 ROUTE_SAMPLE_GAP_MS = 3000
+ROUTE_STALL_TOLERANCE_MS = 15000
 ROUTE_STARTUP_MAX_SPEED_MPS = 60
 GST_ENABLE_COMMAND = "$PQTMCFGMSGRATE,W,GST,1*0B"
 GST_RETRY_MS = (2000, 5000, 15000, 60000)
@@ -500,9 +505,35 @@ GST_RETRY_MS = (2000, 5000, 15000, 60000)
 GST_FRESH_MS = 5000
 
 
-# An RTC step is applied above this deviation from RMC, and at least this often.
+# A valid RTC is stepped only after sustained RMC drift above this deviation.
 CLOCK_RESYNC_DEVIATION_S = 1
 CLOCK_RESYNC_INTERVAL_MS = 3600000
+# Three fresh RMC lines with the same drift within this window confirm a step;
+# they need not be consecutive seconds, so stalls cannot starve it (#100).
+CLOCK_RESYNC_CONFIRM_SAMPLES = 3
+CLOCK_CONFIRM_WINDOW_MS = 30000
+# Drift evidence comes only from RMC lines read promptly (#100). With a
+# constant backlog late lines stay 1 Hz paced and advancing, so pacing cannot
+# tell them from fresh ones, and the bytes behind a line say nothing about its
+# age (sentence order and burst size are the receiver's). The bound used
+# instead: uart.read() takes every byte the driver's ring buffer holds, so a
+# line whose last byte came with a read arrived after the last empty any()
+# poll before that read, and its age is at most now minus that poll. This
+# assumes bytes the ring buffer does not count yet (hardware FIFO) are recent,
+# which fails after the ring buffer was full; see UART_RECOVERY_MS. Loop sleeps
+# are 1, 5 or 100 ms; 450 ms leaves room for ordinary turns while staying
+# under the 1 s that whole-second comparison tolerates.
+CLOCK_FRESH_MAX_AGE_MS = 450
+# A read this close to the configured ring-buffer size (or a parse-buffer
+# overflow) may have left old bytes in the FIFO or driver stash that any()
+# does not count. The arrival bound stays unknown until an empty poll at least
+# this long after the last such read.
+UART_FULL_MARGIN_BYTES = 256
+UART_RECOVERY_MS = 500
+# nmea_backlog_max_bytes keeps the peak of the current and the previous window
+# of this length: the field-diagnostics sample interval, so every 5-s sample
+# sees each peak at least once without resetting it. Diagnostic only.
+NMEA_BACKLOG_WINDOW_MS = 5000
 
 
 def _utc_seconds(tm):
@@ -561,14 +592,34 @@ class RouteStartupGuard:
         self._previous = None
         self._previous_at = None
         self._epoch = None
+        self._silences = None   # receiver silence count at the previous check
+        self._lost = None       # the last loss of readiness, for take_reset()
 
     def reset(self, reason):
         self.ready, self.reason, self.stable_ms = False, reason, 0
         self._since = self._previous = self._previous_at = self._epoch = None
 
-    def check(self, fix, now, clock_ready):
+    def _lose(self, reason, cause, now):
+        """reset(reason); a ready guard keeps the cause and the time since its last fix.
+
+        The reset comes first and unconditionally: a failing report never
+        leaves the guard ready."""
+        was_ready, previous_at = self.ready, self._previous_at
+        self.reset(reason)
+        if was_ready:
+            try:
+                self._lost = {"reason": cause, "gap_ms": time.ticks_diff(now, previous_at)}
+            except MemoryError:
+                self._lost = None
+
+    def take_reset(self):
+        """{reason, gap_ms} of the last reset of a ready guard since the previous call, or None (#129)."""
+        lost, self._lost = self._lost, None
+        return lost
+
+    def check(self, fix, now, clock_ready, receiver_silences=0):
         if not clock_ready:
-            self.reset("waiting_clock")
+            self._lose("waiting_clock", "clock_invalid", now)
             return False
         try:
             coordinate = (fix["lon_e8"], fix["lat_e8"], fix["alt_mm"])
@@ -580,14 +631,22 @@ class RouteStartupGuard:
         except (KeyError, ValueError, TypeError):
             valid = False
         if not valid:
-            self.reset("waiting_position")
+            self._lose("waiting_position", "position_invalid", now)
             return False
+        silenced = self._silences is not None and receiver_silences != self._silences
+        self._silences = receiver_silences
         gap = (time.ticks_diff(now, self._previous_at)
                if self._previous_at is not None else 0)
-        if gap > ROUTE_SAMPLE_GAP_MS:
-            self.reset("settling")
+        if gap > ROUTE_SAMPLE_GAP_MS or silenced:
+            # A running route survives an event-loop stall (#129): the receiver kept
+            # sending, and the first GGA after the stall continues the walk. A
+            # receiver silence, a long gap or an implausible jump starts over.
+            if not (self.ready and not silenced and gap <= ROUTE_STALL_TOLERANCE_MS
+                    and self._stall_plausible(coordinate, gap)):
+                self._lose("settling", "receiver_silence" if silenced else
+                           "gap" if gap > ROUTE_STALL_TOLERANCE_MS else "implausible_jump", now)
         if self.ready:
-            self._previous_at = now
+            self._previous, self._previous_at = coordinate, now
             return True
         try:
             usable = (fix.get("sats", 0) >= 6 and
@@ -612,6 +671,12 @@ class RouteStartupGuard:
         self.reason = "ready" if self.ready else "settling"
         return self.ready
 
+    def _stall_plausible(self, coordinate, gap):
+        if self._previous is None:
+            return False
+        from tracking import _distance_m
+        return _distance_m(self._previous, coordinate) <= ROUTE_STARTUP_MAX_SPEED_MPS * gap / 1000
+
     def status(self):
         return {"ready": self.ready, "reason": self.reason,
                 "stable_sec": self.stable_ms // 1000,
@@ -619,6 +684,13 @@ class RouteStartupGuard:
 
 
 _QUEUE_OVERFLOW_LOG = LogThrottle(HOT_PATH_LOG_INTERVAL_MS)
+
+
+def _older_ticks(first, second):
+    """The earlier of two tick stamps; None (unknown) wins."""
+    if first is None or second is None:
+        return None
+    return first if time.ticks_diff(second, first) >= 0 else second
 
 
 def _note_queue_overflow():
@@ -643,6 +715,17 @@ class GNSSHandler:
         self.last_gst = None
         self.last_gst_time = None
         self._clock_checked_ms = None
+        self._clock_candidate = None
+        self._backlog_window_ms = None
+        self._backlog_window_max = 0
+        self._backlog_previous_max = 0
+        # Last tick the UART driver was seen empty (None: not yet), and the
+        # arrival bound of the bytes the latest read returned.
+        self._uart_empty_ms = None
+        self._chunk_after_ms = None
+        self._uart_suspect_ms = None
+        self._uart_full_bytes = (CONFIG.get("uart_rxbuf_bytes", 16384)
+                                 - UART_FULL_MARGIN_BYTES)
         self._uart_read_at = None
         self._uart_rate_started = time.ticks_ms()
         self._uart_rate_bytes = 0
@@ -691,35 +774,104 @@ class GNSSHandler:
             app.stats["gst_output_state"] = "uart_error"
         app.stats["gst_output_error"] = error
 
-    def _sync_rmc_clock(self, line):
-        """Set an unset RTC from RMC and keep a set one within CLOCK_RESYNC_DEVIATION_S.
+    def _note_nmea_backlog(self, backlog, now_ms):
+        """Publish the backlog behind the latest RMC line and its windowed peak.
 
-        The ESP32 RTC drifts, and recorded_at plus the RTCM epoch age read it. The
-        RMC second is compared with the RTC second; a step is applied when they
-        differ by more than one second. A whole-second difference of one is just
-        the sub-second phase (the RTC is set to the RMC second when the line
-        arrives, so it trails real time by the line latency), at the hourly check
-        too: stepping on it would be a spurious step at random. Durations keep using ticks, so a step never changes an interval.
+        nmea_backlog_max_bytes is the peak of the current and the previous
+        NMEA_BACKLOG_WINDOW_MS window: it covers at least the last 5 s and at
+        most the last 10 s, so readers poll it with stats.get and never reset it.
         """
+        started = self._backlog_window_ms
+        if started is None:
+            self._backlog_window_ms = now_ms
+        else:
+            elapsed = time.ticks_diff(now_ms, started)
+            if elapsed >= NMEA_BACKLOG_WINDOW_MS:
+                # Whole windows only, so the retention never exceeds two.
+                adjacent = elapsed < 2 * NMEA_BACKLOG_WINDOW_MS
+                self._backlog_previous_max = self._backlog_window_max if adjacent else 0
+                self._backlog_window_max = 0
+                # started + whole windows; ticks_diff masks a wrapped value.
+                self._backlog_window_ms = now_ms - elapsed % NMEA_BACKLOG_WINDOW_MS
+        if backlog > self._backlog_window_max:
+            self._backlog_window_max = backlog
+        stats = app.stats
+        stats["nmea_backlog_bytes"] = backlog
+        stats["nmea_backlog_max_bytes"] = max(self._backlog_previous_max,
+                                              self._backlog_window_max)
+
+    def _sync_rmc_clock(self, line, backlog=0, age_ms=0):
+        """Bootstrap UTC immediately; confirm drift against fresh RMC lines.
+
+        ``backlog`` is the bytes received after this line and not yet parsed
+        (diagnostic only). ``age_ms`` is an upper bound of how long the line
+        waited since it arrived, -1 when unknown; fresh means 0..450 ms.
+        A delayed UART line must not step a valid RTC (#100). Three fresh
+        lines of increasing receiver seconds must show the same signed drift,
+        within one second of phase, inside CLOCK_CONFIRM_WINDOW_MS; each drift
+        is measured against the RTC at that line's own arrival. A line that is
+        not fresh is ignored: it neither adds evidence nor resets it. A fresh
+        line in sync or with another drift, an invalid solution, a reversed
+        receiver second, an expired window or another clock step starts
+        confirmation again; repeats of the same second add nothing. Keep one
+        bounded candidate, using full dates for midnight and ticks_diff for
+        tick wrap. Durations still use ticks, independently of RTC corrections.
+        """
+        now_ms = time.ticks_ms()
+        self._note_nmea_backlog(backlog, now_ms)
         stamp = rmc_datetime(line)
         if stamp is None:
+            self._clock_candidate = None
             return
-        now_ms = time.ticks_ms()
         was_valid = clock_is_valid()
         old = time.gmtime()
         # RTC().datetime() orders (y, m, d, weekday, h, m, s, sub); gmtime() has no weekday there.
         new = stamp[:3] + stamp[4:7]
-        delta = _utc_seconds(new) - _utc_seconds(old[:6])
+        epoch = _utc_seconds(new)
+        delta = epoch - _utc_seconds(old[:6])
+        backlog_peak, age_peak = backlog, age_ms
         if was_valid:
             due = (self._clock_checked_ms is None or
                    time.ticks_diff(now_ms, self._clock_checked_ms) >= CLOCK_RESYNC_INTERVAL_MS)
+            fresh = 0 <= age_ms <= CLOCK_FRESH_MAX_AGE_MS
             if abs(delta) <= CLOCK_RESYNC_DEVIATION_S:
+                if fresh:
+                    self._clock_candidate = None   # fresh agreement refutes it
                 if due:
                     self._clock_checked_ms = now_ms
+                return
+            if not fresh:
+                # A late (or unbounded) line reads an old second: it looks
+                # like an RTC ahead. It is no evidence either way.
+                app.stats["clock_backlog_skips"] = app.stats.get("clock_backlog_skips", 0) + 1
+                return
+            candidate = self._clock_candidate
+            count = 1
+            started_ms = now_ms
+            baseline_delta = delta
+            if candidate is not None:
+                previous, baseline, samples, started, steps, peak, oldest = candidate
+                same_drift = (steps == app.clock_steps and (delta > 0) == (baseline > 0)
+                              and abs(delta - baseline) <= CLOCK_RESYNC_DEVIATION_S
+                              and 0 <= time.ticks_diff(now_ms, started) <= CLOCK_CONFIRM_WINDOW_MS)
+                if same_drift and epoch == previous:
+                    return   # repeated talker or fractional RMC in the same second
+                if same_drift and epoch > previous:
+                    count = samples + 1
+                    started_ms = started
+                    baseline_delta = baseline
+                    if peak > backlog_peak:
+                        backlog_peak = peak
+                    if oldest > age_peak:
+                        age_peak = oldest
+            self._clock_candidate = (epoch, baseline_delta, count, started_ms,
+                                     app.clock_steps, backlog_peak, age_peak)
+            if count < CLOCK_RESYNC_CONFIRM_SAMPLES:
                 return
             reason = "drift"
         else:
             reason = "initial"
+        self._clock_candidate = None
         try:
             RTC().datetime(stamp)
         except Exception as error:
@@ -736,10 +888,14 @@ class GNSSHandler:
         app.stats["clock_resyncs"] = app.stats.get("clock_resyncs", 0) + 1
         app.stats["clock_last_delta_s"] = delta
         log("WARN", "GNSS", "Clock stepped by %+d s from GNSS UTC (%s)." % (delta, reason))
+        # How fresh the three confirming samples were, and the bytes behind them.
         field_recorder.event("clock_resync", {
             "reason": reason, "delta_s": delta,
             "old": "%04d-%02d-%02dT%02d:%02d:%02dZ" % old[:6],
-            "new": "%04d-%02d-%02dT%02d:%02d:%02dZ" % new})
+            "new": "%04d-%02d-%02dT%02d:%02d:%02dZ" % new,
+            "evidence_age_ms": age_peak,
+            "evidence_span_ms": time.ticks_diff(now_ms, started_ms),
+            "backlog_bytes": backlog, "backlog_max_bytes": backlog_peak})
 
     def _record_uart_read(self, available, chunk, started_ms, completed_ms):
         """Observe delivered bytes, not unreported FIFO/driver losses."""
@@ -781,15 +937,33 @@ class GNSSHandler:
             self._uart_rate_started, self._uart_rate_bytes = now_ms, 0
 
     def _read_uart(self):
+        """Read every available byte; track when the driver was seen empty.
+
+        The bytes a read returns arrived after the last empty any() poll:
+        _chunk_after_ms, None when no such poll is known or the driver may
+        still release old bytes after a full ring buffer (#100)."""
         available = self.uart.any()
         if not available:
+            now = time.ticks_ms()
+            suspect = self._uart_suspect_ms
+            if suspect is None or time.ticks_diff(now, suspect) >= UART_RECOVERY_MS:
+                self._uart_suspect_ms = None
+                self._uart_empty_ms = now
             return None
         started = time.ticks_ms()
+        self._chunk_after_ms = self._uart_empty_ms
         # Nonblocking RX returns the bytes already available. Partial sentences
         # stay in the parser buffer; waiting here slows every four-line refill.
         chunk = self.uart.read()
         self._record_uart_read(available, chunk, started, time.ticks_ms())
+        if chunk and len(chunk) >= self._uart_full_bytes:
+            self._uart_full(started)
         return chunk
+
+    def _uart_full(self, now_ms):
+        """The driver or parse buffer was full: bounds stay unknown for a while."""
+        self._chunk_after_ms = self._uart_empty_ms = None
+        self._uart_suspect_ms = now_ms
 
     def _append_uart_chunk(self, pending, chunk):
         """Bound complete-line backlog as well as unterminated garbage.
@@ -810,6 +984,7 @@ class GNSSHandler:
         marker = suffix.rfind(b"$")
         retained = suffix[marker:] if marker >= 0 else b""
         app.stats["uart_buffer_overflows"] = app.stats.get("uart_buffer_overflows", 0) + 1
+        self._uart_full(time.ticks_ms())
         app.stats["uart_last_buffer_overflow"] = {
             "ticks_ms": time.ticks_ms(), "pending_bytes": len(pending),
             "incoming_bytes": len(chunk), "retained_bytes": len(retained),
@@ -824,11 +999,10 @@ class GNSSHandler:
         star = stripped.find(b"*")
         provided, calculated = None, None
         if star >= 0:
-            provided = stripped[star + 1:star + 9].decode("ascii", "ignore")
+            # Bytes 1 to 8 may cut a UTF-8 sequence (#143): never raise here.
+            provided = decode_lossy(stripped[star + 1:star + 9])
             if stripped.startswith(b"$"):
-                calculated = 0
-                for byte in stripped[1:star]:
-                    calculated ^= byte
+                calculated = xor_checksum(stripped[1:star])
         try: available = self.uart.any()
         except Exception: available = None
         try: queue_depth = self.queue.qsize()
@@ -866,6 +1040,7 @@ class GNSSHandler:
         }
 
     @staticmethod
+    @micropython.native
     def check_nmea_checksum(line):
         try:
             line = line.strip()
@@ -877,6 +1052,8 @@ class GNSSHandler:
             if star < 0 or line.find("*", star + 1) >= 0:
                 return False
 
+            # Retain the local per-sentence loop after the host comparison;
+            # the shared helper serves telemetry and CRC-error diagnostics.
             calculated = 0
             for char in line[1:star]:
                 calculated ^= ord(char)
@@ -885,6 +1062,7 @@ class GNSSHandler:
         except Exception:
             return False
 
+    @micropython.native
     def parse_gga(self, line):
         started = _ticks_us()
         try:
@@ -962,8 +1140,7 @@ class GNSSHandler:
                 stats["gga_parse_over_budget"] = stats.get("gga_parse_over_budget", 0) + 1
             return fix
         except Exception as e:
-            # Until V9.3, every parser error disappeared without a trace: no numerator,
-            # no log - the fix simply failed.
+            # Count and log parse failures so a missing fix can be diagnosed.
             app.stats["gga_parse_errors"] += 1
             log("DEBUG", "GNSS", "Could not parse GGA (%s): %s" % (e, line))
             return None
@@ -1002,6 +1179,11 @@ class GNSSHandler:
         log("INFO", "GNSS", "GNSS handler started.")
         buf = b""
         pos = 0   # start of the unscanned rest of buf
+        # Arrival bounds (#100): buf[:seg] arrived after old_after, buf[seg:]
+        # after new_after (ticks; None = unknown). Two segments suffice: a
+        # rest that spans both keeps the older bound.
+        seg = 0
+        old_after = new_after = None
         last_read_time = time.ticks_ms()
         app.beat("gnss")
         app.start_receiver_watch(last_read_time)
@@ -1028,7 +1210,15 @@ class GNSSHandler:
                 if chunk:
                     # Lines are sliced off at a read position. Splitting off the
                     # rest per line copied the whole backlog for every sentence.
+                    rest = len(buf)   # pos is 0: the tail of the last scan
+                    rest_after = old_after if seg else new_after
                     buf = self._append_uart_chunk(buf, chunk)
+                    if len(buf) == rest + len(chunk):
+                        seg, old_after, new_after = rest, rest_after, self._chunk_after_ms
+                    else:   # overflow kept a suffix: the older bound for all of it
+                        seg = len(buf)
+                        old_after = (_older_ticks(rest_after, self._chunk_after_ms)
+                                     if rest else self._chunk_after_ms)
                     pos = 0
                     processed = 0
                     while True:
@@ -1036,6 +1226,8 @@ class GNSSHandler:
                         if nl < 0:
                             break
                         raw = buf[pos:nl + 1]   # one slice per line, "\n" included
+                        # The line arrived with its last byte.
+                        after = old_after if nl < seg else new_after
                         pos = nl + 1
                         processed += 1
                         # Yield even when this line is later filtered or invalid.
@@ -1048,10 +1240,19 @@ class GNSSHandler:
                             # exhaust the driver's finite receive buffer.
                             more = self._read_uart()
                             if more:
+                                rest = len(buf) - pos
+                                rest_after = old_after if pos < seg else new_after
                                 # Same arguments as before: the unscanned rest
                                 # and the new bytes, so the overflow and peak
                                 # figures stay the same.
                                 buf = self._append_uart_chunk(buf[pos:], more)
+                                if len(buf) == rest + len(more):
+                                    seg, old_after = rest, rest_after
+                                    new_after = self._chunk_after_ms
+                                else:
+                                    seg = len(buf)
+                                    old_after = (_older_ticks(rest_after, self._chunk_after_ms)
+                                                 if rest else self._chunk_after_ms)
                                 pos = 0
                                 last_read_time = time.ticks_ms()
                             current_time = time.ticks_ms()
@@ -1075,7 +1276,8 @@ class GNSSHandler:
                         if ascii_error and nmea_type not in NMEA_WHITELIST:
                             # Replacing a talker byte can shift the decoded type;
                             # retain a recognizable type in the original framing.
-                            raw_type = raw.strip()[3:6].decode("ascii", "ignore")
+                            # Bytes 3-5 may cut a UTF-8 sequence (#143).
+                            raw_type = decode_lossy(raw.strip()[3:6])
                             if raw_type in NMEA_WHITELIST:
                                 nmea_type = raw_type
                         if nmea_type not in NMEA_WHITELIST:
@@ -1085,8 +1287,7 @@ class GNSSHandler:
                                 remember_reply(line_str)
                             continue
 
-                        # In V9.0 sentences were queued unchecked to BLE and only GGA
-                        # validated.
+                        # Validate every sentence before forwarding it to BLE or TCP clients.
                         if ascii_error or not GNSSHandler.check_nmea_checksum(line_str):
                             self._record_crc_error(raw[:-1], nmea_type, ascii_error,
                                                    len(buf) - pos)
@@ -1119,16 +1320,27 @@ class GNSSHandler:
                             fix = self.parse_gga(line_str)
                             if fix:
                                 fix["route_ready"] = self.route_startup.check(
-                                    fix, time.ticks_ms(), clock_is_valid())
+                                    fix, time.ticks_ms(), clock_is_valid(),
+                                    app.receiver_silences)
                                 app.stats["route_startup"] = self.route_startup.status()
+                                lost = self.route_startup.take_reset()
+                                if lost:
+                                    # Diagnostics only: a failing recorder never holds back the fix.
+                                    try:
+                                        field_recorder.event("route_guard_reset", lost)
+                                    except Exception:
+                                        pass
                                 if (self.last_gst and self.last_gst.get("utc") == fix.get("utc")
                                         and time.ticks_diff(current_time, self.last_gst_time) <= 2000):
                                     fix["receiver_accuracy"] = dict(self.last_gst)
                                 app.update_fix(fix)
                                 app.stats["gga_parsed"] += 1
-                                app.stats["gnss_msgs"] += 1  # alias of gga_parsed until the alias removal after the state package (#20)
                         elif nmea_type == "RMC":
-                            self._sync_rmc_clock(line_str)
+                            # The age bound decides; the bytes behind the line
+                            # in the parse buffer and the driver are diagnostic.
+                            self._sync_rmc_clock(
+                                line_str, len(buf) - pos + self.uart.any(),
+                                -1 if after is None else time.ticks_diff(time.ticks_ms(), after))
                         elif nmea_type == "GST":
                             gst = self.parse_gst(line_str)
                             if gst:
@@ -1141,7 +1353,10 @@ class GNSSHandler:
 
                     # One copy of the unterminated rest per scan, not per line.
                     if pos:
+                        if pos >= seg:
+                            old_after = new_after
                         buf, pos = buf[pos:], 0
+                        seg = len(buf)
 
                 if chunk:
                     await asyncio.sleep_ms(1)
@@ -1154,7 +1369,10 @@ class GNSSHandler:
                 # Lines before the failing one are done, as with the former
                 # split; the rest waits for the next read.
                 if pos:
+                    if pos >= seg:
+                        old_after = new_after
                     buf, pos = buf[pos:], 0
+                    seg = len(buf)
                 error_msg = str(e)
                 log("ERROR", "GNSS", "GNSS handler error.", print_traceback=True, exception=e)
                 app.log_error("GNSS", error_msg)

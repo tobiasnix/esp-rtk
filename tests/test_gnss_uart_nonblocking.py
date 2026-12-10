@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Model the observed RX read delay separately from flash scheduler pauses."""
+from support import RingUART
 import asyncio
 import unittest
 from unittest import mock
@@ -20,40 +21,11 @@ class TestGnssUartNonblocking(unittest.IsolatedAsyncioTestCase):
         stop, received, now, retained_sizes = asyncio.Event(), [], [0], []
         uarts = []
 
-        class UART:
-            """Finite drop-new ring; only observed elapsed times are modeled."""
+        class UART(RingUART):
             def __init__(self, *args, **options):
-                self.capacity = options["rxbuf"]
-                self.delay = (255 if force_legacy_delay or options.get("timeout", 0)
-                              or options.get("timeout_char", 0) else 0)
-                self.buf = bytearray(wire[:3000])
-                self.source_offset = 3000
-                self.dropped = 0
-                self.highwater = 3000
-                self.read_durations = []
+                delay = 255 if force_legacy_delay or options.get("timeout", 0) or options.get("timeout_char", 0) else 0
+                super().__init__(wire, now, capacity=options["rxbuf"], read_delay=delay)
                 uarts.append(self)
-
-            def advance(self, milliseconds):
-                now[0] += milliseconds
-                end = min(len(wire), 3000 + now[0] * 1820 // 1000)
-                arrived = wire[self.source_offset:end]
-                room = max(0, self.capacity - len(self.buf))
-                self.buf.extend(arrived[:room])
-                self.dropped += max(0, len(arrived) - room)
-                self.source_offset = end
-                self.highwater = max(self.highwater, len(self.buf))
-
-            def any(self):
-                return len(self.buf)
-
-            def read(self):
-                # Time passes and bytes arrive while the read blocks, without
-                # granting the parser or any other asyncio task a turn.
-                self.advance(self.delay)
-                self.read_durations.append(self.delay)
-                value = bytes(self.buf)
-                self.buf.clear()
-                return value
 
         class Queue:
             def put_nowait(self, value):

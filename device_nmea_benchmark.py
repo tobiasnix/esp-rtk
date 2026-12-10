@@ -11,10 +11,15 @@ with gc.mem_alloc() on the device. It never reads field data and never touches
 the UART or the flash: the receiver UART is replaced by an in-memory feed for
 the duration of each scan.
 """
+import sys
 import argparse
 import json
 
 from rawrepl import with_retry
+from hostlib import run_benchmark
+
+WDT_TIMEOUT_MS = 600000  # Bound parser benchmark downtime while its loops feed the watchdog.
+OUTPUT_TIMEOUT_S = 900  # Include setup and final reporting beyond the timed loops.
 
 # Six minute decimals like the device validation rows 1a.14 and 1b.6.
 GGA_BODY = "GNGGA,123519.00,4807.038123,N,01131.000456,E,4,24,0.6,545.412,M,46.903,M,1.0,0001"
@@ -88,7 +93,7 @@ SCANNER_CORPUS = _scanner_corpus()
 PROGRAM = """import gc,sys,time
 import ujson
 from machine import WDT
-wdt=WDT(0,600000)
+wdt=WDT(0,@WDT@)
 GGA_BODY=@GGA@
 CORPUS=@CORPUS@
 EPOCH_BODIES=@EPOCH@
@@ -426,7 +431,8 @@ print(ujson.dumps(out))
 def program(sentences=10000, repeat=500, rtcm_bytes=65536):
     if sentences < 10 or repeat < 1 or rtcm_bytes < 1024:
         raise ValueError("sentences >= 10, repeat >= 1 and rtcm_bytes >= 1024 required")
-    return (PROGRAM.replace("@GGA@", repr(GGA_BODY))
+    return (PROGRAM.replace("@WDT@", str(WDT_TIMEOUT_MS))
+            .replace("@GGA@", repr(GGA_BODY))
             .replace("@CORPUS@", repr(SCANNER_CORPUS))
             .replace("@EPOCH@", repr(EPOCH_BODIES))
             .replace("@SENTENCES@", str(int(sentences)))
@@ -443,7 +449,7 @@ def _at_least(minimum):
     return parse
 
 
-def main(argv=None):
+def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     parser.add_argument("--sentences", type=_at_least(10), default=10000,
@@ -451,12 +457,20 @@ def main(argv=None):
     parser.add_argument("--repeat", type=_at_least(1), default=500,
                         help="calls per parser/gate component")
     args = parser.parse_args(argv)
-    output = with_retry(lambda repl: repl.ex(program(args.sentences, args.repeat), 900),
-                        port=args.port, versuche=1, name="nmea benchmark",
-                        wdt_timeout_ms=600000)
-    result = json.loads(output.decode().strip().splitlines()[-1])
+    result = run_benchmark(program(args.sentences, args.repeat), port=args.port,
+        keep_data=True, timeout=OUTPUT_TIMEOUT_S, wdt_timeout_ms=WDT_TIMEOUT_MS,
+        name="nmea benchmark", runner=with_retry)
     print(json.dumps(result, sort_keys=True))
 
 
+def main(argv=None):
+    try:
+        result = _main(argv)
+        return 0 if result is None else result
+    except (RuntimeError, OSError, ValueError, IndexError) as exc:
+        print("device_nmea_benchmark failed: %s" % exc, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

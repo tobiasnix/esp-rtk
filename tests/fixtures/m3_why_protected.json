@@ -1,0 +1,112 @@
+{
+  "function_owners": {
+    "src/10-core.js": {
+      "source": "ce70d39dfd6282bf922976e350884e7a2cf90474",
+      "reason": "Gate thresholds the pinned gate reads (RTCM epoch warning/stale fallback, arrival window, STORAGE_RESERVE_RATIO of storageBlocked, control tolerances): newly pinned after review R-28, it had no whole-file pin."
+    },
+    "src/15-store-api.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "639b5994111d16d29e3245adb5e151da2ee4a711226ae79240616a654f5b7c4c",
+      "delegate": "tests/fixtures/m3_shell_transport.json",
+      "reason": "Transport stays whole-file pinned by m3_shell_transport.json at this exact digest (redesign plan 11.3: 15-store-api.js whole); the delegate check fails if that pin is ever retired."
+    },
+    "src/25-fix-gate.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "8881e0b47c75aa40210e4547cc44f666ba01855562aea5d6ae6ce172bbc02a9a",
+      "reason": "Gate, freshness latch and accuracy model: measurementApproved/fixIsUsable/previousAccuracy/displayAccuracy (plan-protected) plus the stale latch state, freshness clock, accuracy helpers, storage block, startLineVerdict blocking and the guardStaleSubmit submit lock. Released: staleText, gateDeviation/Limit texts, gateBadge/renderGateBadge, measurementPhaseText, requiredFixName (labels and DOM)."
+    },
+    "src/91-live-stream.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "f4a288107f91c42e219b94b511c0ae57f229b60593e91e9da41b6aea9e45300d",
+      "delegate": "tests/fixtures/m3_shell_transport.json",
+      "reason": "Live stream stays whole-file pinned by m3_shell_transport.json at this exact digest (redesign plan 11.3: 91-live-stream.js whole); the delegate check fails if that pin is ever retired."
+    },
+    "src/95-stakeout.js": {
+      "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+      "reason": "Writer of the gate's stale latch (resetFixLatchAfterRestart, R-19 finding 1): newly pinned, it had no whole-file pin."
+    }
+  },
+  "pins": {
+    "src/25-fix-gate.js|let staleSinceSeq=": "7b82980898fa810dd7d696e34450fbabbe967a20ee3710a1cbb1165535680eee",
+    "src/25-fix-gate.js|function fixIsUsable(": "0795b083cc4e893a19ec5b73695c6326ed90ae2978ccfe971a21bd4ebcfa305d",
+    "src/25-fix-gate.js|function fixIsStale(": "45cf8739026e943d95f30e1e807b3115eefb6732b81011c8fdc3ca35498437c8",
+    "src/25-fix-gate.js|function measurementApproved(": "c73672d0916f36b5c2b3bbb7cdd0a30035df45bccb4995d69740c2f88ebf964e",
+    "src/25-fix-gate.js|function startLineVerdict(": "672547b7a7f876f656719437c262767c288296ad1738a5c51b7f67132507fa4b",
+    "src/25-fix-gate.js|function ingestFreshness(": "967dbdb3265d413a42596cca1a8d7c46b78c02ffacd77ecf3ff1169ab9ce8f0d",
+    "src/25-fix-gate.js|const LIVE_DELAYED_MS=": "0565bd44d57473e8373efd254a2bddc957d22d3091cd3547d20452ef974a0ea1",
+    "src/25-fix-gate.js|function noteLiveAnswer(": "7f83122460598755a110180c5b8d25a6b7ab99565a57f28a36b5c3e1e9df6fd2",
+    "src/25-fix-gate.js|function noteLiveAttempt(": "9cb1ed8f7e22a5c18e4c65ecddfebff6ca88522a28e1938db3c9ebddf737d036",
+    "src/25-fix-gate.js|function liveAgeMs(": "1925dce878821668a6b4b71acb748347e365028bb8d6a84e5d6760018fb51f00",
+    "src/25-fix-gate.js|function liveLinkState(": "27572827fe671483447f05196442b62a2dff70b4d77ff62028dec2c761c73647",
+    "src/25-fix-gate.js|function liveView(": "74e0486817b1bc033253055ade0bd6ea5bad5150d35347f4a250560fba86923d",
+    "src/25-fix-gate.js|function accuracyValue(": "683d9e47ff9bd6dde3c52fe00ea0edfc799ce972e7fe3a9b9fb2ffaaaf9bb47a",
+    "src/25-fix-gate.js|function previousAccuracy(": "fa92d48fad777bb54d32d64358d1fc6fe623fe77d64a8ce09bc5ea99152c533f",
+    "src/25-fix-gate.js|const ACCURACY_PREVIOUS_LATE_MS=": "6edb38a626d7ded73f7076483627e3fdfb87969819e9d4da9ccecc8dc6128445",
+    "src/25-fix-gate.js|function previousAccuracyExplicit(": "f6fb9fe18a533f46b8643d1b2a1c11888c8c2d51b85405d5522d4552748c6216",
+    "src/25-fix-gate.js|function currentAccuracy(": "c50b41ece2a02f78ba97e09e5feebca1881ed7d4675ac95fe2e531846f98d995",
+    "src/25-fix-gate.js|function displayAccuracy(": "5931adf64cf4cd6ae16167633060d6f4e38245ce93ad2c4b0e126387a308cd4b",
+    "src/25-fix-gate.js|function agePreviousAccuracy(": "756983cc7ea5c17332b54bca551c9dcfcc561aff7c82d17125e8995272d4997e",
+    "src/25-fix-gate.js|function storageBlocked(": "96fb3cadc45a9b279f37d061fad95e30af76e6a2fad39cdfeba827f2c8ad32a9",
+    "src/25-fix-gate.js|function guardStaleSubmit(": "a9ff12faca66c7e8945049be68d709d1a3e2624418330acbaaeeaf74b4d8e54a",
+    "src/25-fix-gate.js|const liveDialogChecks=": "45e4606b923213cfdd817a7811235d47189faa706b81c6d41d8267a6c02f17e5",
+    "src/95-stakeout.js|function resetFixLatchAfterRestart(": "953d90c920e02beb46d3e1ddf4b68f80c6c14a7afe4123303de57a076b0920c1",
+    "src/10-core.js|const RTCM_EPOCH_WARN_SEC=": "15b370451228d96b8c34fa945227afcb8ea843e107a418da13e00df7599a670f"
+  },
+  "writers": {
+    "freshnessUptime": [
+      "src/25-fix-gate.js|function ingestFreshness(",
+      "src/95-stakeout.js|function resetFixLatchAfterRestart("
+    ],
+    "liveAt": [
+      "src/25-fix-gate.js|function noteLiveAnswer("
+    ],
+    "liveFixSeen": [
+      "src/25-fix-gate.js|function noteLiveAnswer("
+    ],
+    "liveSince": [
+      "src/25-fix-gate.js|function noteLiveAttempt("
+    ],
+    "staleSinceSeq": [
+      "src/25-fix-gate.js|function ingestFreshness(",
+      "src/95-stakeout.js|function resetFixLatchAfterRestart("
+    ]
+  },
+  "registries": {
+    "liveDialogChecks": {
+      "methods": [
+        "add",
+        "delete"
+      ],
+      "reason": "The one-second freshness ticker: views register and remove their own checks; clearing or any other mutation stays forbidden."
+    }
+  },
+  "runtime_values": {
+    "ACCURACY_PREVIOUS_LATE_MS": "9f69998560dcfd8016442e0a32e959191df095817a164ce844c64ec5a8b0cc1b",
+    "CONTROL_TOLERANCE_H_M": "0602d7c813c1f6e7351a5832730f29daf739674976caba8d9dd955be838d46ea",
+    "CONTROL_TOLERANCE_V_M": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310",
+    "FIX_AGE_SHOWN_MS": "a176eeb31e601c3877c87c2843a2f584968975269e369d5c86788b4c2f92d2a2",
+    "LIVE_DELAYED_MS": "a176eeb31e601c3877c87c2843a2f584968975269e369d5c86788b4c2f92d2a2",
+    "LIVE_LOST_MS": "39e5b4830d4d9c14db7368a95b65d5463ea3d09520373723430c03a5a453b5df",
+    "RTCM_ARRIVAL_LIVE_SEC": "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+    "RTCM_EPOCH_STALE_FALLBACK_SEC": "e629fa6598d732768f7c726b4b621285f9c3b85303900aa912017db7617d8bdb",
+    "RTCM_EPOCH_WARN_SEC": "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+    "STORAGE_RESERVE_RATIO": "44896b09365746b5f7167ee4d64988a38f7f4628803cbf86224e74eeb7c69e9d",
+    "freshnessUptime": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "liveAt": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "liveDialogChecks": "d1a9144c87d60095e37d0f7dcfec27e35f3852a997c543cacb9ce2a3cdca9016",
+    "liveFixSeen": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "liveSince": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58",
+    "staleSinceSeq": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+  },
+  "router": {
+    "acceptLive": "6e3f2d4e4ac75f3d49fade3a6ed0c69e1564959aba2410654fbd7afbc1467d04",
+    "livePollStillCurrent": "7c8ac8cc9bddb7f9a36dc301f6df8b7c2ba4a8167bad1430f96f4c46520b6510",
+    "pollLive": "6ec6577faef6a0e6bb08722fba94d28441524ef6282e023b23d132fb91d4d088",
+    "startPolling": "766a9956609cc3995622366b7eb28137bb32e9e557373a78f9b0a322365da9b5",
+    "renderRoute": "cf5ea36a6edc13953092e3a3aec089a0af9244f4ffa21ca4fc04eceb6d2c18ac"
+  },
+  "accuracy_display_105": {
+    "reason": "Intentional #105 display helpers, unknown values, previous UTC provenance and conservative HTTP-request age; gate hold/approval and commands remain unchanged.",
+    "source_base": "2d937b719d46a7bbb396b25ce926c36f6cf8c67e"
+  }
+}

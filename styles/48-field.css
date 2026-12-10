@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Field frame (#112 L1a): one column on the phone; from 900 px the map spans the right column; from 1180 px three columns. */
+.field-layout{display:grid;gap:var(--space-12);min-width:0;align-items:start}
+.field-modebar,.field-lead,.field-map,.field-side{display:grid;gap:var(--space-12);min-width:0;align-content:start}
+.field-modebar:empty{display:none}
+.field-side{font-size:13px}
+.field-side .kit-list-row b,.field-side .kit-disclosure summary b,.field-side p{font-size:var(--text-size-14)}
+.field-side .kit-disclosure>summary{padding-inline-end:var(--space-4)}
+.field-map .session-map{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:var(--space-4) var(--space-8);margin:0;padding:var(--space-8)}
+.field-map .session-map>:not(h2,.session-map-tools){grid-column:1/-1}
+.field-map .session-map-tools{grid-row:1/3;grid-column:2;margin:0}.field-map .session-map>.session-map-state{grid-column:1;margin:0;line-height:1.2;min-height:2.4em}
+.field-map .session-map h2{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--space-8);min-width:0;margin:0;font-size:var(--text-size-16);line-height:1.2}
+.field-map .session-map-canvas .survey-map{height:180px;min-height:180px}
+.field-setup-link .header-action-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.field-setup-icon{font-size:var(--text-size-24)}
+@media(min-width:900px){.field-setup-link .header-action-label{position:static;width:auto;height:auto;overflow:visible;clip:auto}.field-setup-icon{display:none}.field-layout{grid-template-columns:minmax(300px,340px) minmax(0,1fr)}.field-modebar,.field-lead,.field-side{grid-column:1}.field-map{grid-column:2;grid-row:1/span 3}.field-map .session-map-canvas .survey-map{height:min(60vh,560px)}}
+@media(min-width:1180px){html[data-layout=field] #app-main{padding-inline:var(--space-16)}.field-layout{grid-template-columns:340px minmax(0,1fr) 280px}.field-side{grid-column:3;grid-row:1/span 3}}
+.capacity-banner{display:grid;gap:4px;padding:8px 16px;background:var(--critical-surface);color:var(--critical-text);border-bottom:1px solid var(--line)}.capacity-banner[hidden]{display:none}

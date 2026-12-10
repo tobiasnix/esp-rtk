@@ -13,7 +13,25 @@
 // a hidden background tab or offline polls instead (pollLive rests while hidden), so it holds none of the device's three
 // streams; the visible and online transitions of src/99-boot.js call startPolling and so start() again.
 const LIVE_STREAM_URL="/api/events",LIVE_STREAM_WATCHDOG_MS=22000,LIVE_STREAM_ERROR_WINDOW_MS=10000,LIVE_STREAM_RETRY_MS=30000,LIVE_STREAM_YIELD_MS=300000;
-function createFixSource(options){let source=null,generation=0,state="off",retryAt=0,errors=[],watchdog=0,retryTimer=0;const close=()=>{if(source)source.close();source=null;++generation;clearTimeout(watchdog);},stop=()=>{close();state="off";},fallback=wait=>{close();state="poll";retryAt=performance.now()+wait;clearTimeout(retryTimer);retryTimer=setTimeout(()=>{retryAt=0;if(options.wanted())options.restart();},wait);options.restart();pollLive();},arm=()=>{clearTimeout(watchdog);watchdog=setTimeout(()=>fallback(LIVE_STREAM_RETRY_MS),LIVE_STREAM_WATCHDOG_MS);},connect=()=>{const Source=options.EventSource||globalThis.EventSource;if(!Source)return false;let instance;try{instance=new Source(options.url);}catch(_){return false;}const own=++generation,on=(name,fn)=>instance.addEventListener(name,event=>{if(own!==generation)return;if(restartHoldActive())return stop();fn(event);});source=instance;state="stream";errors=[];arm();on("live",event=>{arm();let live;try{live=JSON.parse(event.data);}catch(_){return;}++requestSerial;options.accept(live);});on("heartbeat",arm);on("bye",event=>{let reason=null;try{reason=JSON.parse(event.data).reason;}catch(_){}fallback(reason==="evicted"||reason==="disabled"?LIVE_STREAM_YIELD_MS:LIVE_STREAM_RETRY_MS);});on("error",()=>{if(instance.readyState===2)return fallback(LIVE_STREAM_RETRY_MS);const now=performance.now();errors=errors.filter(at=>now-at<LIVE_STREAM_ERROR_WINDOW_MS);errors.push(now);if(errors.length>=2)fallback(LIVE_STREAM_RETRY_MS);});return true;};return{start(){if(source)return true;if(options.url===null||!options.wanted()||retryAt&&performance.now()<retryAt||!connect()){state="poll";return false;}return true;},stop,renew(){if(state!=="stream")return;close();if(!connect())fallback(LIVE_STREAM_RETRY_MS);},mode:()=>state};}
+function createFixSource(options){
+  let source=null,generation=0,state="off",retryAt=0,errors=[],watchdog=0,retryTimer=0,fallbackReason=null;
+  const close=()=>{if(source)source.close();source=null;++generation;clearTimeout(watchdog);};
+  const stop=()=>{close();state="off";};
+  const fallback=(wait,reason="error")=>{close();state="poll";fallbackReason=reason;retryAt=performance.now()+wait;clearTimeout(retryTimer);retryTimer=setTimeout(()=>{retryAt=0;if(options.wanted())options.restart();},wait);options.restart();const poll=options.poll||pollLive;if(reason==="budget")poll(true);else poll();};
+  const arm=()=>{clearTimeout(watchdog);watchdog=setTimeout(()=>fallback(LIVE_STREAM_RETRY_MS),LIVE_STREAM_WATCHDOG_MS);};
+  const connect=()=>{
+    const Source=options.EventSource||globalThis.EventSource;if(!Source)return false;
+    let instance;try{instance=new Source(options.url);}catch(_){return false;}
+    const own=++generation,on=(name,fn)=>instance.addEventListener(name,event=>{if(own!==generation)return;if(restartHoldActive())return stop();fn(event);});
+    source=instance;state="stream";errors=[];fallbackReason=null;arm();
+    on("live",event=>{arm();let live;try{live=decodeLiveSnapshot(JSON.parse(event.data));}catch(_){return fallback(LIVE_STREAM_RETRY_MS,"format");}++requestSerial;options.accept(live);});
+    on("heartbeat",arm);
+    on("bye",event=>{let reason=null;try{reason=JSON.parse(event.data).reason;}catch(_){}fallback(reason==="budget"||reason==="evicted"||reason==="disabled"?LIVE_STREAM_YIELD_MS:LIVE_STREAM_RETRY_MS,reason);});
+    on("error",()=>{if(instance.readyState===2)return fallback(LIVE_STREAM_RETRY_MS);const now=performance.now();errors=errors.filter(at=>now-at<LIVE_STREAM_ERROR_WINDOW_MS);errors.push(now);if(errors.length>=2)fallback(LIVE_STREAM_RETRY_MS);});
+    return true;
+  };
+  return{start(){if(source)return true;if(options.url===null||!options.wanted()||retryAt&&performance.now()<retryAt||!connect()){state="poll";return false;}return true;},stop,renew(){if(state!=="stream")return;close();if(!connect())fallback(LIVE_STREAM_RETRY_MS);},mode:()=>state,reason:()=>fallbackReason};
+}
 // While a measurement runs, the poll of its dialog is the only source of the live state (E16): frames keep the stream
 // and its watchdog alive but are not taken.
 const liveSource=createFixSource({url:LIVE_STREAM_URL,restart:()=>startPolling(),accept:live=>{if(!measurementRequestActive)acceptLive(live);},wanted:()=>!document.hidden&&navigator.onLine!==false});

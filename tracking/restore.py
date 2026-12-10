@@ -2,7 +2,8 @@
 """Survey backups and the one restore entry with its staged, power-cut safe activation."""
 import os
 import ujson
-from pointstore import FlashPointStore, FlashSequence
+from pointstore import (FlashPointStore, FlashSequence, RecoveryNeedsSpace, _gc_disable,
+                        _gc_enable)
 try:
     import hashlib
 except ImportError:  # pragma: no cover
@@ -128,7 +129,10 @@ class RestoreMixin:
         if self._restore_published():
             raise ValueError("A published survey restore is not installed yet.")
         self._discard_restore_staging()
-        return type(self)(self.path + ".restore")
+        staging = type(self)(self.path + ".restore", point_store_geometry_cache=False)
+        # Staging flushes count in the live tracker's per-sample maximum (#41 review r2).
+        staging.point_store.flush_hook = self._note_point_flush
+        return staging
 
     def restore_ndjson(self, lines):
         return self._finish_steps(self._restore_ndjson_steps(lines))
@@ -137,12 +141,12 @@ class RestoreMixin:
         return await self._finish_steps_async(self._restore_ndjson_steps(lines))
 
     def _restore_ndjson_steps(self, lines):
-        """An NDJSON backup (schemas 2-5) through the common restore entry."""
+        """An NDJSON backup (schemas 4-5) through the common restore entry."""
         check = {}
         return self._restore_steps(self._ndjson_records(lines, check), check)
 
     def restore(self, payload):
-        """Restore a JSON backup (schema 1-5); returns the same summary as restore_ndjson."""
+        """Restore a JSON backup (schema 4-5); returns the same summary as restore_ndjson."""
         return self._finish_steps(self._restore_payload_steps(payload, True))
 
     async def restore_async(self, payload):
@@ -240,15 +244,12 @@ class RestoreMixin:
 
     @staticmethod
     def _check_integrity(check, schema):
-        # Schema 4 introduced the integrity record; older backups never had one.
-        # One that is present is always checked, so a header relabelled to an
-        # older schema cannot skip it.
+        # Every supported public backup has an integrity record.
         integrity = check.get("integrity")
-        if schema >= 4 or integrity is not None:
-            if (not integrity or integrity.get("algorithm") != "sha256" or
-                    integrity.get("content_sha256") != check.get("content_sha256") or
-                    integrity.get("records") != check.get("records")):
-                raise ValueError("Survey backup integrity check failed.")
+        if (not integrity or integrity.get("algorithm") != "sha256" or
+                integrity.get("content_sha256") != check.get("content_sha256") or
+                integrity.get("records") != check.get("records")):
+            raise ValueError("Survey backup integrity check failed.")
 
     def _events_for_backup(self, source, limit=None, check=None, summary=None):
         """Yield the events that rebuild a backup in this (staging) store.
@@ -432,7 +433,8 @@ class RestoreMixin:
     def _commit_staged_restore_steps(self, staging, expected):
         staging._sync_journal(close=True)
         staging.point_store.close()
-        probe = FlashPointStore(staging.point_path, autoload=False)
+        probe = FlashPointStore(staging.point_path, autoload=False,
+                                geometry_cache=self._point_store_geometry_cache)
         if not probe._load_manifest(recover=False):
             # The point store holds line vertices only; assets live in the journal,
             # so a backup of object points alone legitimately has no manifest.
@@ -454,6 +456,7 @@ class RestoreMixin:
             for _ in activation: yield None
         finally: activation.close()
 
+    # test helper
     def _commit_staged_restore(self, staging, payload, copy_validation=True, verified_store=None):
         return self._finish_steps(self._activate_staged_restore_steps(staging, payload,
             copy_validation, verified_store))
@@ -466,8 +469,9 @@ class RestoreMixin:
         boot completes the installation (_restore_roll_forward_steps), so a
         reset at any write leaves either the complete original or the
         complete restore: journal, index, checkpoint and point manifest
-        switch together. A cancellation or error after the rename finishes
-        the installation at once instead of undoing it.
+        switch together. From the attempt of that rename through the RAM
+        adoption, an error or a cancellation refuses this tracker and restarts
+        the device (#146 P-T); the boot then completes or discards it.
         """
         staging._sync_journal(close=True)
         self._sync_journal(close=True)
@@ -499,19 +503,73 @@ class RestoreMixin:
             finally:
                 close = getattr(steps, "close", None)
                 if close: close()
-        record = self._write_restore_commit(staging)
-        installation = self._restore_roll_forward_steps(record)
+        # The restored identifiers raise the mark before anything is published
+        # (#133 D7, R-68): a failure here refuses the restore like a failed hook.
+        self._ev = [0, 0, 0]
+        evidence = self._evidence_steps(staging.projects, store=(
+            staging.point_store if verified_store is None else verified_store))
+        for item in evidence: yield item
+        self._adopt_evidence()
+        # #146 P-T: one boundary from the commit rename attempt (the flag is set
+        # immediately before the rename, inside _write_restore_commit) through
+        # completed RAM adoption. Any failure or cancellation inside it refuses
+        # this instance without allocating and trips; the next boot completes a
+        # published restore or drops an unpublished staging. No retry here.
+        attempt = [0]
+        done = False
         try:
-            yield None
-            for _ in installation: yield None
-        except GeneratorExit:
-            installation.close()
-            self._finish_published_restore(record)
+            record = self._write_restore_commit(staging, attempt)
+            installation = self._restore_roll_forward_steps(record)
+            try:
+                yield None
+                for _ in installation: yield None
+            finally:
+                installation.close()
             self._adopt_restored_state(staging, record, verified_store)
-            raise
-        except Exception:
-            self._finish_published_restore(record)
-        self._adopt_restored_state(staging, record, verified_store)
+            done = True
+        finally:
+            if attempt[0] and not done:
+                _gc_disable()
+                self._refuse_after_commit(11)
+                self._report_refused_commit()
+
+    def _refuse_after_commit(self, op):
+        """Refuse this tracker for good after a published (or maybe published) commit.
+
+        Allocation-free (#146 P-T): the built-in gc.disable() first, the trip
+        fetched, the latches and flags stored in preallocated places, the
+        pending fixes cleared in place, the trip called from finally. Without a
+        trip (tools, tests) the GC is back on and the caller's error follows."""
+        _gc_disable()
+        trip = self._trip
+        try:
+            latch = self._latch
+            latch[1] = 0; latch[0] = op
+            platch = self.point_store._latch
+            platch[1] = 0; platch[0] = op
+            self._loaded = False
+            self._install_pending = True
+            self._pending_fixes.clear()
+        except BaseException:
+            pass
+        finally:
+            if trip is not None:
+                trip(op, 0)                          # does not return on the device
+            _gc_enable()                             # no-trip path only
+
+    def _report_refused_commit(self):
+        """No-trip path only (tools, tests): rc18's report of a refused installation."""
+        from state import app
+        # The worker would otherwise write the old index, checkpoint and queued
+        # points over files the restore already installed.
+        self._index_dirty_events = self._checkpoint_dirty_events = 0
+        self._pending_point_events = 0
+        app.stats["tracking_startup"] = {"state": "error",
+            "code": "restore_install_pending",
+            "message": "A survey restore is published but not installed. "
+                       "Restart the device to complete it."}
+        log("ERROR", "TRACK", "Survey restore published but not installed; "
+            "the next boot completes it.")
 
     @staticmethod
     def _present(path):
@@ -550,13 +608,17 @@ class RestoreMixin:
 
     def _discard_restore_staging_steps(self, removed):
         """Remove the staging files one per step; counts them in removed[0]."""
-        for path in self._restore_staging_files():
+        paths = self._restore_staging_files()
+        yield None
+        for path in paths:
             try: os.remove(path); removed[0] += 1
             except OSError: pass
             yield None
 
     def _drop_restore_staging(self, staging):
         """Remove an unpublished staging store; a published one is installed instead."""
+        if self._latch[0] == 11:
+            return  # the commit was attempted (#146 P-T): the boot decides
         try: staging._sync_journal(close=True)
         except Exception: pass
         staging.point_store.close()
@@ -565,7 +627,7 @@ class RestoreMixin:
         if not published:
             self._discard_restore_staging()
 
-    def _write_restore_commit(self, staging):
+    def _write_restore_commit(self, staging, attempt=None):
         """Publish the verified staging: write, verify and rename the commit record."""
         for path in (staging.checkpoint_path, staging.index_path):
             os.stat(path)
@@ -574,13 +636,15 @@ class RestoreMixin:
                   "point_segments": list(staging.point_store.segments),
                   "point_strings": list(staging.point_store.strings),
                   "staged_point_generation": staging.point_store.generation,
-                  "journal_segments": [number for number, _path in staging._segment_files()],
+                  "journal_segments": [number for number, _path in staging._segment_files(strict=True)],
                   "old_point_generation": self.point_store.generation,
                   "old_point_segments": list(self.point_store.segments)}
         temporary = self.restore_commit_path + ".tmp"
         with open(temporary, "w") as target: target.write(ujson.dumps(record))
         if self._read_restore_commit(temporary) != record:
             raise ValueError("Restore commit record verification failed.")
+        if attempt is not None:
+            attempt[0] = 1
         os.rename(temporary, self.restore_commit_path)
         return record
 
@@ -617,8 +681,9 @@ class RestoreMixin:
         exists, live files the restore does not name are removed, and the
         record goes last, so boot can run this again from the start.
         """
-        staging = type(self)(self.path + ".restore", autoload=False, point_store_autoload=False)
-        live = FlashPointStore(self.point_path, autoload=False)
+        staging = type(self)(self.path + ".restore", autoload=False,
+                             point_store_autoload=False, point_store_geometry_cache=False)
+        live = FlashPointStore(self.point_path, autoload=False, geometry_cache=False)
         generation = record["point_generation"]
         for number in record["point_segments"]:
             self._install_file(staging.point_store._segment_path(
@@ -631,7 +696,7 @@ class RestoreMixin:
         for number in wanted:
             self._install_file(staging._segment_path(number), self._segment_path(number))
             yield None
-        for number, path in self._segment_files():
+        for number, path in self._segment_files(strict=True):
             if number not in wanted:
                 # A kept old segment would replay into the restored survey.
                 self._remove_present(path)
@@ -643,6 +708,14 @@ class RestoreMixin:
                 self._remove_present(stale)
             self._install_file(source, target)
             yield None
+        # Restore may replace a survey with a lower event order. Publish a
+        # fence for this inventory before removing the commit record. Reading
+        # the installed header also supports commits from older firmware that
+        # staged no journal-history file. Every retry repeats this safely.
+        with open(self.checkpoint_path, "r") as source:
+            restored_order = int(ujson.loads(source.readline())["order"])
+        self._write_journal_history(False, restored_order)
+        yield None
         old = record["old_point_generation"]
         if old and old != generation:
             for number in record["old_point_segments"]:
@@ -662,6 +735,21 @@ class RestoreMixin:
         still staging would delete that staging.
         """
         self.startup_error = None
+        # LittleFS finishes pending metadata moves on its first mutating call.
+        # A self-rename changes no files but makes that recovery precede the
+        # commit lookup: otherwise a hidden commit can reappear while staging
+        # is being discarded. Missing history is normal on an old/empty store.
+        try:
+            os.rename(self.journal_history_path, self.journal_history_path)
+        except OSError as error:
+            if not error.args or error.args[0] != _ENOENT:
+                raise
+        yield None
+        reactivation = self._recover_reactivation_steps()
+        try:
+            for _ in reactivation: yield None
+        finally: reactivation.close()
+        yield None
         try:
             record = self._read_restore_commit()
         except ValueError as error:
@@ -669,19 +757,30 @@ class RestoreMixin:
                 "The record and the staged files are kept; see docs/known-limitations.md, "
                 "A survey restore stops every start-up." % error}
             raise
+        yield None
         if record is None:
             removed = [0]
-            for _ in self._discard_restore_staging_steps(removed):
-                yield None
+            discard = self._discard_restore_staging_steps(removed)
+            try:
+                for _ in discard: yield None
+            finally: discard.close()
             if removed[0]:
                 log("WARN", "TRACK", "An unfinished survey restore was discarded; "
                     "the previous survey is kept.")
                 yield "discarded"
             return
         try:
-            for _ in self._restore_roll_forward_steps(record):
-                yield None
+            installation = self._restore_roll_forward_steps(record)
+            try:
+                for _ in installation: yield None
+            finally: installation.close()
         except Exception as error:
+            if isinstance(error, OSError) and error.args and error.args[0] == 28:
+                # rc21 (R4): the installation needs free flash; nothing else is wrong.
+                self.startup_error = {"code": "restore_install_failed",
+                                      "cause": RecoveryNeedsSpace.cause,
+                                      "message": RecoveryNeedsSpace.message}
+                raise
             self.startup_error = {"code": "restore_install_failed", "message": "A published "
                 "survey restore could not be installed (%s); every start-up retries it. See "
                 "docs/known-limitations.md, A survey restore stops every start-up." % error}
@@ -689,33 +788,14 @@ class RestoreMixin:
         log("WARN", "TRACK", "An interrupted survey restore was completed.")
         yield "completed"
 
-    def _finish_published_restore(self, record):
-        # Published restores are never undone. Finish without yielding; if
-        # flash refuses, stop accepting changes so the next boot completes it.
-        try:
-            self._finish_steps(self._restore_roll_forward_steps(record))
-        except Exception as error:
-            from state import app
-            self._loaded = False
-            # The worker would otherwise write the old index, checkpoint and
-            # queued points over files the restore already installed.
-            self._install_pending = True
-            self._pending_fixes = []
-            self._index_dirty_events = self._checkpoint_dirty_events = 0
-            app.stats["tracking_startup"] = {"state": "error",
-                "code": "restore_install_pending",
-                "message": "A survey restore is published but not installed (%s). "
-                           "Restart the device to complete it." % error}
-            log("ERROR", "TRACK", "Survey restore published but not installed (%s); "
-                "the next boot completes it." % error)
-            raise
-
     def _adopt_restored_state(self, staging, record, verified_store):
         self.projects = staging.projects
+        self._reactivation_receipts = {}
         self.profiles = staging.profiles
         self._reset_profile_cache()
         if verified_store is None:
-            self.point_store = FlashPointStore(self.point_path)
+            self.point_store = FlashPointStore(self.point_path,
+                                              geometry_cache=self._point_store_geometry_cache)
         else:
             self.point_store = verified_store
             self.point_store.path = self.point_path
@@ -723,6 +803,8 @@ class RestoreMixin:
             self.point_store.generation = record["point_generation"]
             self.point_store._verified_prefix = None
         self.point_store.reserve_check = self._pointstore_rotation_allowed
+        self.point_store.flush_hook = self._note_point_flush
+        self.point_store._owner, self.point_store._trip = self, self._trip
         self._pack_projects()
         self._project_activity = staging._project_activity
         self._line_lengths = staging._line_lengths
@@ -736,5 +818,6 @@ class RestoreMixin:
         self._event_sequence = staging._event_sequence
         self._checkpoint_order = staging._checkpoint_order
         self._segment_number = staging._segment_number
-        self._index_dirty_events = 0
+        self._index_dirty_events = self._pending_point_events = 0
         self._renew_inventory()
+        self._measure_storage_bytes(adopt=True)

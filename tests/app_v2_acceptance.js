@@ -4,1074 +4,75 @@ const fs = require("fs"),
   assert = require("assert"),
   root = process.cwd();
 const html = fs.readFileSync(process.env.RTK_APP_HTML || "/tmp/app-v2-local.html", "utf8");
-const status = {
-  system: {
-    display_name: "RTK-TEST",
-    version: "VTEST",
-    uptime_sec: 120,
-    reset_cause: "HARD",
-    ip: "192.0.2.1",
-  },
-  board: {
-    fs_total_bytes: 1000000,
-    fs_free_bytes: 600000,
-    ram_free_bytes: 7000000,
-    wifi_rssi: -55,
-    mcu_temp_c: 42,
-    cpu_hz: 240000000,
-  },
-  stats: {
-    wifi_ssid_aktiv: "Field",
-    ble_auth_failures: 1,
-    tcp_auth_failures: 1,
-    nmea_tcp_auth_failures: 2,
-    ntrip_gga_sent: 3,
-    ntrip_bytes: 4096,
-  },
-  fix: { qual: 1, fix_status_text: "GPS_FIX", sats: 12 },
-  ble: { clients: 1 },
-  nmea_tcp: { clients: 2, port: 10110 },
-  rtcm: { msm: ["MSM5"], mount: "TEST", last_msg_age_sec: 0.2, arrival_age_sec: 0.2, epoch_age_sec: 1.1,
-    epoch_source: "GPS", stale: false },
-  log_entries: 4,
-};
-const tracking = {
-  device_time: 2000000,
-  active_project_id: "p1",
-  capacity: {used:31,limit:5000,remaining:4969,percent:1,level:"ok",writable:true},
-  projects: [
-    {
-      id: "p1",
-      name: "Project",
-      line_count: 1,
-      point_count: 1,
-      created_at: 900,
-      updated_at: 990,
-    },
-    { id: "p2", name: "Archive", line_count: 0, point_count: 0, created_at: 800, updated_at: 850 },
-  ],
-  active_project_lines: [
-    {
-      id: "l1",
-      name: "Line",
-      state: "finished",
-      vertex_count: 30,
-      length_m: 12.3,
-    },
-  ],
-  control_checks: [{ name: "C1", measurements: 2, horizontal_delta_m: 0.01 }],
-  active_line: null,
-  current_quality: {
-    accepted: false,
-    limits: {
-      fix_quality: "RTK_FIXED",
-      max_gst_horizontal_sigma_m: 0.05,
-      max_gst_vertical_sigma_m: 0.1,
-      min_satellites: 10,
-      max_hdop: 1.5,
-      max_correction_age_sec: 5,
-      max_horizontal_spread_m: 0.03,
-    },
-  },
-};
-const live = {
-  schema_version: 1,
-  current_fix: {
-    qual: 1,
-    fix_status_text: "GPS_FIX",
-    sats: 12,
-    hdop: 0.8,
-    lat: 50,
-    lon: 8,
-    alt: 100,
-    receiver_accuracy: { horizontal_sigma_m: 0.2, altitude_sigma_m: 0.3 },
-  },
-  current_quality: tracking.current_quality,
-  quality_streak: { gate_streak_sec: 20 },
-  measurement_progress: { active: false, collected: 0, total: 5 },
-  rtcm: { mount: "TEST", last_msg_age_sec: 0.2, arrival_age_sec: 0.2, epoch_age_sec: 1.1, epoch_source: "GPS", stale: false },
-  board: status.board,
-  capacity: tracking.capacity,
-  active_project: { id: "p1", name: "Project", line_count: 1, point_count: 1 },
-  active_line: null,
-  system: { boot_id: "a1b2c3d4" },
-};
-const profileLimits = { fix_quality: "RTK_FIXED", min_satellites: 10, max_hdop: 1.5, max_correction_age_sec: 5,
-  max_gst_horizontal_sigma_m: 0.05, max_gst_vertical_sigma_m: 0.1, max_horizontal_spread_m: 0.05,
-  quality_window_samples: 5 };
-const softenedGate = [
-  { key: "required_fix", value: "DGPS", default: "RTK_FIXED" },
-  { key: "max_hdop", value: 2, default: 1.5 },
-  { key: "max_gst_horizontal_sigma_m", value: 2, default: 0.05 },
-  { key: "quality_window_samples", value: 3, default: 5 }];
-// The device answers a gate change with the deviations it now has; the fixture mirrors that.
-const setGateDeviations = list => { live.gate_deviations = list; status.gate_deviations = list; };
-const fieldStatus={enabled:false,error:null,samples_this_boot:0,stored_bytes:0,limit_bytes:4194304};
-const fieldMarkers=[];
-// failFieldPost: true answers the field diagnostics POST with 500 "storage busy", a string answers with that message.
-let failFieldPost=false;
-// Test access (#21c, --feedback-only only): inserted before the closing })(); of the served app.js copy, never in src/*.js or app.js.
-const FEEDBACK_HOOK='window.__rtkFeedbackTest={store,showFeedback:typeof showFeedback==="function"?showFeedback:null,showError,dismissFeedback:typeof dismissFeedback==="function"?dismissFeedback:null,capturedPointSpec:typeof capturedPointSpec==="function"?capturedPointSpec:null,undoCaptured:typeof undoCaptured==="function"?undoCaptured:null};\n';
-// Live stream (#27 B4): /api/events is refused like the firmware of an older release (404, the page polls) unless
-// streamMock.frame is set. Then the page's own EventSource gets that live frame after streamMock.delay and a response that
-// ends (retry: 60000 keeps the reconnect out of the test). requests holds the arrival time of every /api/events request.
-const streamMock={frame:null,delay:1500,requests:[]};
-// Stakeout (WP3, --stakeout-only): /api/stakeout* is answered by stakeoutMock. The set documents are what the device
-// stores for the sample package (stakeout.validate_import on the host), the live packet is tests/fixtures/stakeout_live_packet.json.
-// The packet names no target until a select_target (like the device). liveQueue holds answers for the next live requests ({packet} or {status, body}); liveHold() keeps every live request open
-// until the returned release(); liveRequests lists each live request ({at, open} with the number open at its start).
-// overviewAnswers / actionAnswers[action] / settingsAnswers / importAnswers are queues of {status, body, delay} answers
-// (a status 200 or no status answers normally after the delay). wp4a adds the WP4 A progress fields of the overview
-// (sets[i].progress from entry.progress, null leaves it out); progress answers GET /api/stakeout/progress (404 in WP3).
-// STAKEOUT_MOCK_ACTIONS answers POST /api/stakeout per action like the device.
-// WP4 B (--stakeout-actions-only): progressLive answers GET /api/stakeout/progress from targets ({tid: {status, gen, mode,
-// point_id}}) and floors ({set_id: n}) like the device (E18), and confirm/skip/reopen follow the decision table E20; an answer
-// {abort:true} drops the connection, with lost:true after the device acted (a lost answer). exports lists the export requests
-// that pass the page route (a download of an a[download] does not). progressFail "busy" answers the progress list with
-// 503 stakeout_busy, "abort" drops its connection (the overview itself still answers).
-const STAKEOUT_SET_DOC=(()=>{
-  const script="import sys,json,asyncio;sys.path[:0]=['tests','.'];import support,stakeout\n"+
-    "pkg=json.load(open('tests/fixtures/stakeout_sample_package.json'));pkg['project_id']='p1'\n"+
-    "doc=asyncio.run(stakeout.validate_import(pkg));doc['imported_at']=845000000;print(json.dumps(doc))";
-  try{const out=require("child_process").execFileSync("python3",["-c",script],{cwd:root,encoding:"utf8",stdio:["ignore","pipe","ignore"]});return JSON.parse(out.trim().split("\n").pop());}
-  catch(error){return null;}
-})();
-const STAKEOUT_PACKET=JSON.parse(fs.readFileSync(root+"/tests/fixtures/stakeout_live_packet.json","utf8"));
-const stakeoutMock={on:false};
-function stakeoutReset(){
-  Object.assign(stakeoutMock,{on:true,sets:{p1:[structuredClone(STAKEOUT_SET_DOC)],p2:[structuredClone(STAKEOUT_SET_DOC)]},extraSummaries:{},
-    packet:{...structuredClone(STAKEOUT_PACKET),target:null},seq:100,autoSeq:true,liveQueue:[],hold:null,liveRequests:[],liveOpen:0,liveMaxOpen:0,liveFail:false,
-    overviewAnswers:[],overviewRequests:[],setRequests:[],setDelay:0,actionAnswers:{},settingsAnswers:[],importAnswers:[],posts:[],settingsPuts:[],imports:[],
-    settings:{tolerance_m:0.1,fine_radius_m:5},selected:null,orders:{},wp4a:false,writeUncertain:false,activeTid:null,progress:null,progressEntry:{},
-    progressLive:false,progressFail:null,targets:{},floors:{},points:0,exports:[]});
-}
-const stakeoutLiveHold=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});stakeoutMock.hold={promise,release:()=>{stakeoutMock.hold=null;release();}};return stakeoutMock.hold;};
-const stakeoutSummary=(projectId,doc)=>{const summary={set_id:doc.set_id,state:"ok",imported_at:doc.imported_at,
-  source:{filename:doc.source.filename,bytes:doc.source.bytes,features:doc.source.features,skipped_total:doc.source.skipped_total},
-  parts:doc.parts.length,targets:doc.targets.length,coords:doc.parts.reduce((sum,part)=>sum+part.coords_e8.length,0)};
-  if(stakeoutMock.wp4a){const entry=stakeoutMock.progressLive?stakeoutProgressBody(projectId).counts[doc.set_id]:stakeoutMock.progressEntry[doc.set_id];if(entry!==null)summary.progress=entry||{confirmed:0,verified:0,manual:0,skipped:0};}
-  return summary;};
-function stakeoutOverviewBody(projectId){
-  const m=stakeoutMock,sets=(m.sets[projectId]||[]).map(doc=>stakeoutSummary(projectId,doc)).concat(m.extraSummaries[projectId]||[]);
-  const body={schema:1,project_id:projectId,sets,totals:{sets:sets.length,targets:sets.reduce((sum,set)=>sum+(set.targets||0),0),orphaned:0},
-    limits:{sets:4,targets_per_set:500,coords_per_set:2000,import_bytes:131072,set_file_bytes:393216},load_ms:3,load_block_ms:1,settings:m.settings,
-    session:{target:projectId===tracking.active_project_id?m.selected:null,orders:projectId===tracking.active_project_id?m.orders:{},on_fix_us_max:100,fixes_seen:5}};
-  if(m.wp4a)body.progress={active_tid:m.activeTid,damaged_lines:0,write_uncertain:Boolean(m.writeUncertain)};
-  return body;
-}
-const stakeoutFindTarget=tid=>{for(const docs of Object.values(stakeoutMock.sets))for(const doc of docs){const target=doc.targets.find(item=>item.tid===tid);if(target)return{tid:target.tid,set_id:doc.set_id,part_id:target.part_id,seq:target.seq,name:target.name,lat_e8:target.lat_e8,lon_e8:target.lon_e8,alt_import:target.alt_import};}return null;};
-const stakeoutTargetState=tid=>stakeoutMock.targets[tid]||{status:"open",gen:stakeoutMock.floors[tid.split("/")[0]]||0,mode:null,point_id:null};
-function stakeoutProgressBody(projectId){
-  const m=stakeoutMock,floors={},counts={},states=[];
-  for(const doc of m.sets[projectId]||[]){floors[doc.set_id]=m.floors[doc.set_id]||0;counts[doc.set_id]={confirmed:0,verified:0,manual:0,skipped:0};}
-  for(const [tid,state] of Object.entries(m.targets)){const count=counts[tid.split("/")[0]];if(!count)continue;states.push([tid,state.status,state.gen,state.mode,state.point_id]);
-    if(state.status==="confirmed"){count.confirmed++;count[state.mode]++;}else if(state.status==="skipped")count.skipped++;}
-  return{schema:1,project_id:projectId,active_tid:m.activeTid,write_uncertain:Boolean(m.writeUncertain),orders:m.orders,floors,counts,states};
-}
-// E20 in the mock: one decision per action and state; the selected target's live status follows the change.
-function stakeoutDecide(post){
-  const m=stakeoutMock,tid=post.tid,state=stakeoutTargetState(tid),g=state.gen,answer=(next,repeated)=>{m.targets[tid]=next;if(m.packet.target&&m.packet.target.tid===tid)m.packet.target={...m.packet.target,status:next.status};
-    return{body:{persisted:true,repeated,tid,gen:next.gen,status:next.status,mode:next.mode,point_id:next.point_id,dn_m:null,de_m:null,dist_m:null,tolerance_m:null}};};
-  const refuse=(code,status)=>({status:status||409,body:{error:code,message:"Refused: "+code,status:state.status,mode:state.mode,gen:g}});
-  if(!stakeoutFindTarget(tid))return{status:404,body:{error:"target_not_found",message:"No such target."}};
-  if(post.action==="reopen"){if(g>post.expect_gen&&state.status==="open")return answer(state,true);if(g!==post.expect_gen)return refuse("target_changed");if(state.status==="open")return refuse("target_open");
-    return answer({status:"open",gen:g+1,mode:null,point_id:null},false);}
-  if(post.expect_gen!==g)return refuse("target_changed");
-  if(post.action==="skip"){if(state.status==="skipped")return answer(state,true);if(state.status==="confirmed")return refuse("target_not_open");return answer({status:"skipped",gen:g,mode:null,point_id:null},false);}
-  if(state.status==="confirmed"&&state.mode===post.mode)return answer(state,true);
-  if(state.status!=="open")return refuse("target_not_open");
-  m.points++;return answer({status:"confirmed",gen:g,mode:post.mode,point_id:"stakeout-"+m.points},false);
-}
-const STAKEOUT_MOCK_ACTIONS={
-  confirm:stakeoutDecide,skip:stakeoutDecide,reopen:stakeoutDecide,
-  select_target(post){const m=stakeoutMock;if(post.tid===null){m.selected=null;m.packet.target=null;return{body:{selected:null,changed:true,remembered:true}};}
-    const target=stakeoutFindTarget(post.tid);if(!target)return{status:404,body:{error:"target_not_found",message:"No such target."}};
-    const changed=!m.selected||m.selected.tid!==target.tid;m.selected=target;m.packet.target={tid:target.tid,lat_e8:target.lat_e8,lon_e8:target.lon_e8,status:"open"};
-    return{body:{selected:target,changed,remembered:true}};},
-  set_order(post){const m=stakeoutMock,[set_id,part]=[post.part_id.split("/")[0],Number(post.part_id.split("/")[1])],list=new Set(m.orders[set_id]||[]);
-    if(post.reversed)list.add(part);else list.delete(part);m.orders[set_id]=[...list].sort((a,b)=>a-b);if(!m.orders[set_id].length)delete m.orders[set_id];
-    return{body:{part_id:post.part_id,reversed:post.reversed,remembered:true}};},
-  delete_set(post){const m=stakeoutMock,project=post.project_id||tracking.active_project_id;m.sets[project]=(m.sets[project]||[]).filter(doc=>doc.set_id!==post.set_id);
-    return{body:{deleted:post.set_id,cleanup:"done"}};},
-};
-async function stakeoutAnswer(route,queue,normal){
-  const answer=queue&&queue.length?queue.shift():null;
-  if(answer&&answer.delay)await new Promise(resolve=>setTimeout(resolve,answer.delay));
-  if(answer&&answer.abort){if(answer.lost)normal();return route.abort("connectionfailed").catch(()=>{});}
-  const json=(value,status)=>route.fulfill({status:status||200,contentType:"application/json",body:JSON.stringify(value)}).catch(()=>{});
-  if(answer&&answer.raw!==undefined)return route.fulfill({status:answer.status||200,contentType:"application/json",body:answer.raw}).catch(()=>{});
-  if(answer&&answer.status&&answer.status!==200)return json(answer.body,answer.status);
-  const result=normal();return json(result.body,result.status);
-}
-async function stakeoutFixture(route,url,path,method){
-  const m=stakeoutMock,body=method==="GET"?null:route.request().postDataJSON();
-  if(path==="/api/stakeout/live"){
-    const entry={at:Date.now(),open:++m.liveOpen};m.liveRequests.push(entry);m.liveMaxOpen=Math.max(m.liveMaxOpen,m.liveOpen);
-    try{
-      if(m.hold)await m.hold.promise;
-      if(m.liveFail){await route.abort("connectionfailed").catch(()=>{});return;}
-      const next=m.liveQueue.length?m.liveQueue.shift():null;
-      if(next&&next.raw!==undefined){await route.fulfill({status:200,contentType:"application/json",body:next.raw}).catch(()=>{});return;}
-      if(next&&next.status){await route.fulfill({status:next.status,contentType:"application/json",body:JSON.stringify(next.body)}).catch(()=>{});return;}
-      let packet=next&&next.packet?next.packet:m.packet;
-      if(!(next&&next.packet)&&m.autoSeq){m.seq+=1;packet={...packet,fix_seq:m.seq};}
-      await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(packet)}).catch(()=>{});
-    }finally{m.liveOpen--;}
-    return;
-  }
-  if(path==="/api/stakeout/progress"&&m.progressLive&&m.progressFail==="abort")return route.abort("connectionfailed").catch(()=>{});
-  if(path==="/api/stakeout/progress"&&m.progressLive&&m.progressFail)return route.fulfill({status:503,contentType:"application/json",body:JSON.stringify({error:"stakeout_busy",message:"Busy."})}).catch(()=>{});
-  if(path==="/api/stakeout/progress"&&m.progressLive)return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(stakeoutProgressBody(url.searchParams.get("project_id")))}).catch(()=>{});
-  if(path==="/api/stakeout/export"){const query=Object.fromEntries(url.searchParams);m.exports.push(query);
-    return route.fulfill({status:200,contentType:query.format==="csv"?"text/csv":"application/geo+json",headers:{"Content-Disposition":'attachment; filename="stakeout-'+query.project_id+"."+(query.format||"geojson")+'"'},
-      body:query.format==="csv"?"tid,set_id\n":JSON.stringify({type:"FeatureCollection",kind:"stakeout_export",schema:1,project_id:query.project_id,features:[]})}).catch(()=>{});}
-  if(path==="/api/stakeout/progress")return route.fulfill({status:m.progress?200:404,contentType:"application/json",body:JSON.stringify(m.progress||{error:"not_found",message:"No such stakeout endpoint."})}).catch(()=>{});
-  if(path==="/api/stakeout/settings"&&method==="PUT"){m.settingsPuts.push(body);
-    return stakeoutAnswer(route,m.settingsAnswers,()=>{Object.assign(m.settings,body);return{body:{values:m.settings,defaults:{tolerance_m:0.1,fine_radius_m:5}}};});}
-  if(path==="/api/stakeout/import"&&method==="POST"){m.imports.push(body);
-    return stakeoutAnswer(route,m.importAnswers,()=>({body:{set_id:"so-00000001",project_id:body.project_id,parts:body.parts.length,targets:body.targets.length,coords:0,skipped:body.source.skipped,skipped_total:body.source.skipped_total,bytes:1000,timing_ms:{}}}));}
-  if(path==="/api/stakeout"&&method==="POST"){m.posts.push(body);
-    return stakeoutAnswer(route,m.actionAnswers[body.action],()=>{const handler=STAKEOUT_MOCK_ACTIONS[body.action];return handler?handler(body):{status:400,body:{error:"unknown_action",message:"Unknown stakeout action."}};});}
-  if(path==="/api/stakeout"&&method==="GET"){
-    const projectId=url.searchParams.get("project_id")||tracking.active_project_id,setId=url.searchParams.get("set_id");
-    if(setId){m.setRequests.push(setId);if(m.setDelay)await new Promise(resolve=>setTimeout(resolve,m.setDelay));
-      const doc=(m.sets[projectId]||[]).find(item=>item.set_id===setId);
-      return route.fulfill({status:doc?200:404,contentType:"application/json",body:JSON.stringify(doc||{error:"set_not_found",message:"No such set."})}).catch(()=>{});}
-    m.overviewRequests.push(Date.now());
-    return stakeoutAnswer(route,m.overviewAnswers,()=>({body:stakeoutOverviewBody(projectId)}));
-  }
-  return route.fulfill({status:404,contentType:"application/json",body:JSON.stringify({error:"not_found",message:"No such stakeout endpoint."})}).catch(()=>{});
-}
-let wifiScanCalls = 0, applyCalls = 0, failNextStatus = false, failLive = false, failProgress = false, finishMeasurement = null;
-// Hanging live answers (#21b): blockLive() holds every /api/ui/live request until releaseLive(); lastLiveServedAt is the
-// reference point of all timing assertions (the last answer the page really received), never the moment of blocking.
-let holdLive=null,releaseLive=()=>{},lastLiveServedAt=0;
-const blockLive=()=>{holdLive=new Promise(resolve=>{releaseLive=()=>{holdLive=null;resolve();};});};
-// blockPolls() holds only the page's ordinary /api/ui/live polls (never verifyCapture's checks) until releasePolls().
-let holdPolls=null,releasePolls=()=>{};
-const blockPolls=()=>{holdPolls=new Promise(resolve=>{releasePolls=()=>{holdPolls=null;resolve();};});};
-// Mutation answers carry only the live_status() keys (tracking.py:4478-4484), never current_fix/current_quality; trackingPosts counts every POST /api/tracking.
-const LIVE_STATUS_KEYS=["revision","device_time","capacity","persistence","active_project","active_line","undo_candidate"];
-let partialMutations=false,trackingPosts=0;
-// mutateProjects (--router-cache-only): rename_project and delete_project change the project list like the device.
-let mutateProjects=false;
-// Capture fixture (#21c Task 4, active once captureState is set): actionAnswers answers the next POST of an action once
-// ({delay,status,body,apply,abort,cancelable,tag}); the server's undo candidates form a stack checked like Tracker.undo_last
-// (five fields, 409 for expect:null); liveAnswers patch the next /api/ui/live answers ({hang}, {status}, {delay}, {reboot}).
-// checkAnswers go only to the page's own result checks (verifyCapture, marked by the harness's fetch wrapper).
-let actionAnswers={},liveAnswers=[],checkAnswers=[],captureState=null,pendingCapture=null,signInPageDelay=0;
-const trackingPostLog=[];
-const serverUndoCandidate=()=>captureState&&captureState.stack.length?captureState.stack[captureState.stack.length-1]:null;
-const syncCandidate=()=>{live.undo_candidate=serverUndoCandidate();};
-const pushCandidate=candidate=>{captureState.stack.push(Object.assign({inventory_epoch:captureState.epoch,request_id:null},candidate));syncCandidate();return serverUndoCandidate();};
-const projectRow=()=>tracking.projects.find(item=>item.id===(live.active_project||{}).id)||{};
-// A point of a second browser: only the server state changes, the page learns it with its next poll.
-const addForeignPoint=name=>{const order=++captureState.order;live.active_project.point_count+=1;projectRow().point_count=live.active_project.point_count;
-  return pushCandidate({kind:"asset",feature_id:"f"+order,line_id:null,label:name,index:null,record_order:order,request_id:"other"});};
-// A restore of the same inventory: same ids, indices and record orders, a new epoch, no request tags.
-const replaceInventory=epoch=>{captureState.epoch=epoch;captureState.stack.forEach(item=>{item.inventory_epoch=epoch;item.request_id=null;});syncCandidate();};
-const UNDO_FIELDS=["inventory_epoch","kind","feature_id","index","record_order"];
-function applyCapture(post,tag){
-  const action=post.action,line=live.active_line,requestId=tag===false?null:typeof tag==="string"?tag:post.request_id||null;
-  if(action==="add_vertex"){line.vertex_count=(line.vertex_count||0)+1;const order=++captureState.order;
-    return pushCandidate({kind:"vertex",feature_id:line.id,line_id:line.id,label:`${line.name} · V-${line.vertex_count}`,index:line.vertex_count,record_order:order,request_id:requestId});}
-  if(action==="add_asset"){const order=++captureState.order,id="a"+order;live.active_project.point_count+=1;projectRow().point_count=live.active_project.point_count;
-    pushCandidate({kind:"asset",feature_id:id,line_id:null,label:post.name||"Object point",index:null,record_order:order,request_id:requestId});return{id,name:post.name||null};}
-  if(action==="start_line"){const order=++captureState.order;live.active_line={id:"ls"+order,name:post.name,state:"recording",recording_mode:post.recording_mode,vertex_count:0,length_m:0,recording_sec:0};
-    live.active_project.line_count+=1;return{id:live.active_line.id,name:post.name,state:"recording",recording_mode:post.recording_mode};}
-  if(action==="pause"||action==="resume"){line.state=action==="pause"?"paused":"recording";return{};}
-  if(action==="finish"){captureState.stack=captureState.stack.filter(item=>item.line_id!==line.id);live.active_line=null;syncCandidate();return{};}
-  if(action==="undo"){const top=serverUndoCandidate();
-    if(post.expect===null||("expect" in post&&top&&UNDO_FIELDS.some(key=>top[key]!==post.expect[key])))return{status:409,body:{error:"undo_candidate_changed",message:"The last recorded point changed. Nothing was removed."}};
-    if(!top)return{status:400,body:{error:"invalid_tracking_request",message:"No recorded point can be undone."}};
-    captureState.stack.pop();if(top.kind==="asset"){live.active_project.point_count-=1;projectRow().point_count=live.active_project.point_count;}else if(line&&line.id===top.line_id)line.vertex_count-=1;syncCandidate();return{};}
-  return{};
-}
-async function captureAnswer(route,post){
-  const action=post.action,answer=actionAnswers[action]||{};delete actionAnswers[action];
-  if(action==="cancel_measurement"){if(pendingCapture)pendingCapture();if(answer.abort)return route.abort("connectionreset");return route.fulfill({contentType:"application/json",body:"{}"});}
-  let cancelled=false;
-  // hold: a promise the test resolves to let the answer through (a response held back for as long as the test wants).
-  if(answer.hold)await answer.hold;
-  if(answer.delay)await new Promise(resolve=>{const timer=setTimeout(resolve,answer.delay);if(answer.cancelable)pendingCapture=()=>{cancelled=true;clearTimeout(timer);resolve();};});
-  pendingCapture=null;
-  if(cancelled)return route.fulfill({status:400,contentType:"application/json",body:JSON.stringify({error:"invalid_tracking_request",message:"Measurement cancelled."})});
-  const apply=answer.apply??!(answer.abort||answer.status>=400);
-  let result={};
-  if(apply){result=applyCapture(post,answer.tag);if(answer.afterApply)answer.afterApply();if(result.status)return route.fulfill({status:result.status,contentType:"application/json",body:JSON.stringify(result.body)});}
-  if(answer.abort)return route.abort("connectionreset");
-  if(answer.status)return route.fulfill({status:answer.status,contentType:"application/json",body:JSON.stringify(answer.body||{})});
-  if(answer.body)return route.fulfill({contentType:"application/json",body:JSON.stringify(answer.body)});
-  const full=servedLive(),body=Object.assign({},result,post.request_id?{request_id:post.request_id}:{},{tracking_live:Object.fromEntries(LIVE_STATUS_KEYS.filter(key=>key in full).map(key=>[key,full[key]]))});
-  return route.fulfill({contentType:"application/json",body:JSON.stringify(body)});
-}
-let projectDelay=0,mapDelay=0,accessDelay=0,mapRequests=0,rtcmOverride={};
-// mapFail (--router-cache-only, #29b Task 7): /api/tracking/map answers 503. archiveMock: archive_project moves the project into
-// tracking.archives and reactivate_archive moves it back (projects keeps the removed entries).
-let mapFail=false;
-const archiveMock={on:false,projects:{}};
-// #24-UI Task 7: GET /api/tracking (without a view) can be held until released or answered with an error.
-let trackingHold=null,trackingFail=null;
-// onTrackingRead (--router-cache-only, review #29b): called on every GET /api/tracking without a view before its answer, like
-// a device that records between two reads.
-let onTrackingRead=null;
-const holdTracking=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});trackingHold={promise,release};return trackingHold;};
-// Height chain: one point is on the initial map load, a second arrives through the map delta.
-let mapRevision=1;
-// Map model (--router-cache-only, #29b Task 6): while mapModel.on, /api/tracking/map serves mapModel.maps[project] in full or
-// the changes above since_revision (like Tracker.iter_map_data), /api/ui/live carries mapModel.revision, and a restore with
-// mapModel.restore replaces the geometry of the same project ids and sets the revision back. mapFullOnDelta answers a request
-// with since_revision in full (an exhausted change window). mapRequests counts full map requests, mapDeltaRequests the others.
-const mapModel={on:false,revision:50,maps:{},changes:[],restore:null};
-let mapFullOnDelta=false,mapDeltaRequests=0;
-const mapModelFull=id=>({project_id:id,revision:mapModel.revision,truncated:false,profiles:{"profile-1a2b3c4d":profileLimits},
-  ...structuredClone(mapModel.maps[id]||{lines:[],points:[]})});
-const mapModelChange=(id,change)=>{mapModel.revision+=1;mapModel.changes.push({revision:mapModel.revision,project_id:id,...change});};
-const mapModelAddPoint=(id,point)=>{mapModel.maps[id].points.push(point);mapModelChange(id,{op:"asset",point:structuredClone(point)});};
-const mapModelAddVertex=(id,lineId,coordinate)=>{const line=mapModel.maps[id].lines.find(item=>item.id===lineId);line.coordinates.push(coordinate);
-  line.vertex_count=line.coordinates.length;mapModelChange(id,{op:"vertex",line_id:lineId,coordinate});};
-let mapLineName = "Line", lineWarnings = [];
-let gateRequiredFix = "RTK_FIXED";
-const fieldSetup={antenna_height_m:2,reference_frame:"",reference_frame_epoch:""};
-const fieldSetupDefaults={antenna_height_m:1.8,reference_frame:"",reference_frame_epoch:""};
-let fieldSetupPuts=[];
-// Field setup (#24-UI Task 2): the device method of the gate mock, a log of every request, the number of answered
-// /api/ui/live polls and held answers. holdNext(test) holds the next request that test() accepts after its body is
-// computed (the answer keeps the state of its arrival) until release(); arrived resolves with that body.
-let gateSamples=5,liveAnswered=0,gateWindow=5;
-// liveVary (--router-cache-only): every answered /api/ui/live carries other satellites, sigma, correction age and streak
-// values (never a different verdict), like a moving receiver; liveAnswered counts the answers.
-let liveVary=false;
-const requestLog=[],requestHolds=[];
-// holdNext(test, status): with a status the held request is answered with that HTTP error instead of its body.
-const holdNext=(test,status)=>{const entry={test,status};entry.arrived=new Promise(resolve=>{entry.arrive=resolve;});entry.released=new Promise(resolve=>{entry.release=resolve;});requestHolds.push(entry);return entry;};
-// Extra object points of project p1's map (WP4 B --stakeout-actions-only: a stakeout point in the point list).
-let extraMapPoints=[];
-const deltaPoint={ id: "a3", type: "valve", name: "Valve 3", note: "Via delta", coordinate: [800080000, 5000080000, 120000], chainage_m: 4.5,
-  measurement: { precision: "e8", profile_id: "profile-1a2b3c4d", fix_quality: 4, fix_status: "RTK_FIXED", satellites: 17, hdop: .9,
-    geoid_sep_mm: 47100, alt_ellipsoid_mm: 167100, antenna_height_mm: 1800, quality: { accepted: true, reasons: [] },
-    recorded_at: 12, recorded_at_utc: "2000-01-01T00:00:12Z", clock_unsynced: true } };
-let labelWifiQr="WIFI:T:WPA;S:RTK-1A2B-SETUP;P:PASS\\;WORD;;";
-// Connections (#24-UI Task 4): failNext[path] answers the next request of that path (also /qr.js) with that HTTP status;
-// the TCP authentication and the stream key follow PUT /api/tcp-auth and POST /api/stream-token/rotate like the device.
-const failNext={};
-let tcpAuthRequired=true,streamToken="TOKEN",streamRotations=0;
+const {createMockBoard} = require("./acceptance/lib/mock-board");
+const {MOBILE_WIDTHS, LANDSCAPE, CONTRAST_SCOPE, auditTargets, auditContrast, auditFocus, layoutAudit, assertLayout} = require("./acceptance/lib/audits");
+const mockBoard = createMockBoard({root, html});
+const hasDeviceChanges=fs.existsSync(root+"/src/87-changelog.js");
+const {status, tracking, live, profileLimits, softenedGate, setGateDeviations, fieldStatus, fieldMarkers, fieldDeleteBodies, makeHold, FEEDBACK_HOOK, streamMock, STAKEOUT_SET_DOC, STAKEOUT_PACKET, stakeoutMock, stakeoutReset, stakeoutLiveHold, stakeoutSummary, stakeoutOverviewBody, stakeoutFindTarget, stakeoutTargetState, stakeoutProgressBody, stakeoutDecide, STAKEOUT_MOCK_ACTIONS, stakeoutAnswer, stakeoutFixture, blockLive, blockPolls, LIVE_STATUS_KEYS, trackingPostLog, serverUndoCandidate, syncCandidate, pushCandidate, projectRow, addForeignPoint, replaceInventory, UNDO_FIELDS, applyCapture, captureAnswer, archiveMock, holdTracking, mapModel, mapModelFull, mapModelChange, mapModelAddPoint, mapModelAddVertex, fieldSetup, fieldSetupDefaults, requestLog, requestHolds, holdNext, deltaPoint, failNext, FRAME_NAME, FRAME_TOKEN, FRAME_ASSIGNMENT_TOKEN, frameMock, framePreview, frameSummary, frameSetProject, frameSetLive, frameReset, frameSetOtherActive, frameTrackingPost, frameServedLive, flow, flowPublish, flowSuggestion, flowWrite, flowSelectProject, LONG_UNBROKEN, mobileArchives, largeMap, largeProject, logEntry, logFixture, fixtureReasons, setVerdict, clearVerdict, servedQuality, servedLive, fixture} = mockBoard;
 
-// Frame assignment fixtures (--frame-assignment-only, #39): the three POST /api/tracking actions, an optional 409,
-// live answers that carry the assignment, and a second project p2 as the active one. Inert unless frameMock.on.
-const FRAME_NAME="ETRS89 (example)",FRAME_TOKEN="0123456789abcdef",FRAME_ASSIGNMENT_TOKEN="fedcba9876543210";
-const frameMock={on:false,conflictNext:false,posts:[],trackingGets:0,otherActive:false,previewTotal:3397,scopeToken:FRAME_TOKEN};
-const framePreview=()=>({total:frameMock.previewTotal,new_unknown:frameMock.previewTotal,vertices:frameMock.previewTotal-1,points:1,
-  lines:[{id:"l1",name:mapLineName,count:frameMock.previewTotal-1}],more_lines:0,other_unknown:134,assignment:null,scope_token:frameMock.scopeToken});
-const frameSummary=(count,body)=>({reference_frame:body.reference_frame,reference_frame_epoch:body.reference_frame_epoch||"",count,
-  assigned_at:2000100,assigned_at_utc:"2026-10-27T10:00:00Z",token:FRAME_ASSIGNMENT_TOKEN});
-// Sets the p1 entry of /api/tracking: undefined removes the key, null states "none" explicitly.
-function frameSetProject(assignment){
-  const project=tracking.projects[0];
-  if(assignment)Object.assign(project,{frames:{[assignment.reference_frame]:assignment.count,unknown:134},mixed_frames:true,unknown_frames:false,frame_assignment:assignment});
-  else{Object.assign(project,{frames:{unknown:3531},mixed_frames:false,unknown_frames:true});if(assignment===null)project.frame_assignment=null;else delete project.frame_assignment;}
-}
-// What the live feed of the active project p1 says about the assignment (without touching /api/tracking).
-function frameSetLive(assignment){if(live.active_project&&live.active_project.id==="p1")live.active_project.frame_assignment=assignment;}
-function frameReset(){
-  frameSetProject(undefined);
-  Object.assign(frameMock,{conflictNext:false,posts:[],trackingGets:0,otherActive:false,previewTotal:3397,scopeToken:FRAME_TOKEN});
-  tracking.active_project_id="p1";
-  live.active_project={id:"p1",name:"Project",line_count:1,point_count:1,frame_assignment:null};
-}
-function frameSetOtherActive(){
-  frameMock.otherActive=true;
-  tracking.active_project_id="p2";
-  live.active_project={id:"p2",name:"Archive",line_count:0,point_count:0,frame_assignment:null};
-}
-async function frameTrackingPost(route){
-  const body=route.request().postDataJSON(),json=(value,status=200)=>route.fulfill({status,contentType:"application/json",body:JSON.stringify(value)});
-  frameMock.posts.push(body);
-  if(body.action==="frame_assignment_preview")return json(framePreview());
-  if(body.action==="assign_reference_frame"){
-    if(frameMock.conflictNext||body.scope_token!==frameMock.scopeToken){
-      frameMock.conflictNext=false;frameMock.previewTotal=3398;frameMock.scopeToken="abcdef0123456789";
-      return json({error:"frame_scope_changed",message:"The points of this project changed during the check; review the assignment again."},409);
-    }
-    const summary=frameSummary(body.expected_count,body);
-    frameSetProject(summary);frameSetLive(summary);
-    return json({project_id:body.project_id,frame_assignment:summary,tracking_live:frameServedLive()});
-  }
-  assert.strictEqual(body.action,"revoke_reference_frame","frame mock: unexpected action");
-  frameSetProject(undefined);frameSetLive(null);
-  return json({project_id:body.project_id,frame_assignment:null,tracking_live:frameServedLive()});
-}
-// Like the live feed: the tally of the active project comes from the project list, the assignment from live.
-function frameServedLive(){
-  const listed=tracking.projects.find(item=>item.id===live.active_project.id)||{};
-  return{...servedLive(),active_project:{frames:listed.frames,mixed_frames:listed.mixed_frames,unknown_frames:listed.unknown_frames,...live.active_project}};
-}
-// Field flow fixtures (--field-flow-only, #24-UI Task 11): one device model every browser context shares. The measurement
-// method, the antenna height and the reference frame live in flow.defaults; the PUTs of the gate and of the field setup write
-// into it and /api/ui/live serves it. Inert unless flow.on.
-const flow={on:false,defaults:{samples:5,antenna_height_m:0,reference_frame:"",reference_frame_epoch:""},service:undefined,putDelay:0};
-function flowPublish(){
-  live.measurement_defaults={...flow.defaults};gateSamples=flow.defaults.samples;
-  Object.assign(fieldSetup,{antenna_height_m:flow.defaults.antenna_height_m,reference_frame:flow.defaults.reference_frame,reference_frame_epoch:flow.defaults.reference_frame_epoch});
-  if(flow.service!==undefined)live.frame_suggestion=flowSuggestion();
-}
-// Frame suggestions (--frame-suggestion-only, #38b): flow.service is the 1300 announcement of the correction service
-// ({frame, epoch, anchor}); null = no 1300, undefined = the suggestion keys are not served at all. flowSuggestion applies
-// the rule of RtcmCounter.frame_suggestion (E8) to the device values: new without a frame, matches on an exactly equal frame
-// and an empty or equal epoch, differs otherwise (also when only the epoch differs); no case folding.
-// flow.putDelay holds a field setup PUT before the device applies it.
-function flowSuggestion(){
-  const service=flow.service;
-  if(!service)return null;
-  const frame=String(flow.defaults.reference_frame||"").trim(),epoch=String(flow.defaults.reference_frame_epoch||"").trim();
-  const state=!frame?"new":frame===service.frame&&(!service.epoch||service.epoch===epoch)?"matches":"differs";
-  return{reference_frame:service.frame,reference_frame_epoch:service.epoch||"",anchor:service.anchor||null,state};
-}
-function flowWrite(path,method,route){
-  if(method!=="PUT")return;
-  const put=route.request().postDataJSON();
-  if(path==="/api/measurement-gate"&&put&&"samples" in put)flow.defaults.samples=put.samples;
-  if(path==="/api/field-setup"&&put){
-    if("antenna_height_m" in put)flow.defaults.antenna_height_m=Number(put.antenna_height_m);
-    for(const key of ["reference_frame","reference_frame_epoch"])if(key in put)flow.defaults[key]=String(put[key]);
-  }
-  flowPublish();
-}
-// Activating a project sets it as the active one like the device; the answer carries the live_status() keys.
-function flowSelectProject(route){
-  const project=tracking.projects.find(item=>item.id===route.request().postDataJSON().project_id);
-  tracking.active_project_id=project.id;
-  live.active_project={id:project.id,name:project.name,line_count:project.line_count,point_count:project.point_count};
-  live.revision=(live.revision||1)+1;
-  const full=servedLive();
-  return route.fulfill({contentType:"application/json",body:JSON.stringify({tracking_live:Object.fromEntries(LIVE_STATUS_KEYS.filter(key=>key in full).map(key=>[key,full[key]]))})});
-}
-// Mobile layout fixtures (--mobile-layout-only): widths, a long name without a break opportunity, three archives.
-const MOBILE_WIDTHS=[320,360,390,480];
-const LANDSCAPE=[{width:640,height:360},{width:844,height:390}];
-const LONG_UNBROKEN="Unbroken_name_without_any_spaces_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
-const mobileArchives=[
-  {id:"ar1",project_id:"x1",name:"Old",point_count:3,line_count:1,schema_version:5,size_bytes:1200,archived_at:100},
-  {id:"ar2",project_id:"x2",name:"North ring utility corridor section south-west extension stage 7b",point_count:12345,line_count:678,schema_version:4,size_bytes:99999,archived_at:200},
-  {id:"ar3",project_id:"x3",name:LONG_UNBROKEN,point_count:0,line_count:0,schema_version:5,size_bytes:10,archived_at:300}];
-// Large project p3: 40 lines and 120 object points (map preview simplified), first line and point with the long name.
-const largeMap={revision:1,truncated:true,profiles:{"profile-1a2b3c4d":profileLimits},
-  lines:Array.from({length:40},(_,i)=>{const x=800000000+(i%8)*20000,y=5000000000+Math.floor(i/8)*20000;
-    return{id:"lb"+i,name:i===0?LONG_UNBROKEN:"Line "+i,state:"finished",vertex_count:3,length_m:4.2,
-      coordinates:[[x,y,100000],[x+10000,y+5000,100100],[x+20000,y+10000,100200]]};}),
-  points:Array.from({length:120},(_,i)=>({id:"pb"+i,type:["valve","hydrant","manhole","marker"][i%4],name:i===0?LONG_UNBROKEN:"Point "+i,
-    note:"Large project point",coordinate:[800000000+(i%12)*15000,5000000000+Math.floor(i/12)*15000,100000],chainage_m:i+.5,measurement:deltaPoint.measurement}))};
-const largeProject={id:"p3",name:LONG_UNBROKEN,line_count:40,point_count:120,created_at:700,updated_at:710,
-  frames:{"ETRS89 (synthetic)":100,"WGS84/ITRF":20},mixed_frames:true,unknown_frames:false};
-// /api/log fixture: the log keeps its own history so the browser tests can compare the ring with the DOM.
-let logSerial=0,logInitial=1,logBurst=0,logDelay=0,logGeneration=0,failLog=false,logInFlight=0,logMaxInFlight=0,logRequests=0,logSeenGeneration=0,logAll=[],logLevels=false,vertexStep=null;
-const logEntry=n=>({elapsed_sec:n,level:"INFO",source:"SYS",message:"entry "+n});
-async function logFixture(route,hasCursor){
-  logInFlight+=1;logRequests+=1;logMaxInFlight=Math.max(logMaxInFlight,logInFlight);
-  try{
-    if(logDelay)await new Promise(resolve=>setTimeout(resolve,logDelay));
-    if(failLog)return await route.abort("connectionfailed").catch(()=>{});
-    if(logSeenGeneration!==logGeneration){logSeenGeneration=logGeneration;logAll=[];}
-    let entries;
-    if(!hasCursor&&logInitial===1){entries=[{elapsed_sec:1,level:"INFO",source:"SYS",message:"ready"}];if(logLevels)entries.push({elapsed_sec:2,level:"WARN",source:"WIFI",message:"weak signal"},{elapsed_sec:3,level:"ERROR",source:"NTRIP",message:"connection lost"});if(!logAll.length)logAll.push(...entries);}
-    else if(!hasCursor){while(logAll.length<logInitial)logAll.push(logEntry(logAll.length));entries=logAll.slice(-logInitial);}
-    else{entries=[];for(let i=0;i<logBurst;i++){const item=logEntry(logAll.length);logAll.push(item);entries.push(item);}}
-    logSerial=logAll.length;
-    // A page change may cancel the request before the late answer is written.
-    await route.fulfill({contentType:"application/json",body:JSON.stringify({entries,cursor:"0:"+logSerial,generation:logGeneration})}).catch(()=>{});
-  }finally{logInFlight-=1;}
-}
-// Verdict fixture: every answer that carries current_quality gets reasons that fit its accepted flag, so the
-// checklist (which judges only the server reasons) and the flag never disagree by accident.
-// fixtureReasons mirrors the live part of tracking.quality_check; setVerdict() names reasons explicitly,
-// rawVerdict lets a test serve a deliberately contradicting accepted flag.
-let verdictReasons=null,rawVerdict=false;
-function fixtureReasons(fix,limits){
-  const f=fix||{},reasons=[],qual=Number(f.qual||0),required=limits.fix_quality||"RTK_FIXED",
-    allowed=({RTK_FIXED:[4],RTK_FLOAT:[4,5],DGPS:[2,4,5]})[required]||[4];
-  if(f.lat==null||f.lon==null)reasons.push("no_position");
-  if(!allowed.includes(qual))reasons.push(required==="RTK_FIXED"?"rtk_fixed_required":"required_fix_not_met");
-  if(Number(f.sats||0)<limits.min_satellites)reasons.push("too_few_satellites");
-  if(f.hdop==null||Number(f.hdop)>limits.max_hdop)reasons.push("hdop_too_high");
-  if(f.alt==null)reasons.push("altitude_required");
-  if(f.correction_age_sec!=null&&Number(f.correction_age_sec)>limits.max_correction_age_sec)reasons.push("corrections_too_old");
-  const receiver=f.receiver_accuracy;
-  if(!receiver)reasons.push("gst_required");
-  else{
-    if(Number(receiver.horizontal_sigma_m)>limits.max_gst_horizontal_sigma_m)reasons.push("gst_horizontal_error_too_high");
-    if(Number(receiver.altitude_sigma_m)>limits.max_gst_vertical_sigma_m)reasons.push("gst_vertical_error_too_high");
-  }
-  return reasons;
-}
-const setVerdict=reasons=>{verdictReasons=reasons;};
-const clearVerdict=()=>{verdictReasons=null;rawVerdict=false;};
-function servedQuality(){
-  if(live.current_quality==null)return live.current_quality;
-  const quality=live.current_quality,reasons=verdictReasons||(quality.accepted?[]:fixtureReasons(live.current_fix,quality.limits));
-  if(quality.accepted===false&&!verdictReasons&&!reasons.length)throw new Error("fixture verdict without a reason");
-  return {...quality,reasons,accepted:rawVerdict?quality.accepted:reasons.length===0};
-}
-const servedLive=()=>({...live,current_quality:servedQuality(),gnss_accuracy:live.gnss_accuracy||{state:"receiving",attempts:0}});
-async function fixture(route) {
-  const url = new URL(route.request().url()),
-    path = url.pathname,
-    method = route.request().method();
-  requestLog.push({path,method,search:url.search,body:method==="GET"?null:route.request().postData()});
-  if(stakeoutMock.on&&path.startsWith("/api/stakeout"))return stakeoutFixture(route,url,path,method);
-  if (path === "/api/events") {
-    streamMock.requests.push(Date.now());
-    if (!streamMock.frame) return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not_found", message: "Not found" }) });
-    await new Promise(resolve => setTimeout(resolve, streamMock.delay));
-    return route.fulfill({ status: 200, contentType: "text/event-stream", headers: { "Cache-Control": "no-store" },
-      body: "retry: 60000\n:ok\n\nevent: live\ndata: " + JSON.stringify(streamMock.frame) + "\n\n" }).catch(() => {});
-  }
-  if (failNext[path]) {
-    const code = failNext[path];
-    delete failNext[path];
-    return route.fulfill({ status: code, contentType: "application/json", body: JSON.stringify({ error: "unavailable", message: "Temporarily unavailable" }) });
-  }
-  // signInPageDelay (--feedback-only): a slow sign-in page like the device's keeps the redirect pending for that long.
-  if (path === "/") {
-    if (signInPageDelay && url.searchParams.has("return")) await new Promise(resolve => setTimeout(resolve, signInPageDelay));
-    return route.fulfill({ contentType: "text/html", body: html });
-  }
-  // A small page without app code: the known predecessor of a first visit (--navigation-only).
-  if (path === "/__history-start")
-    return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>history start</title><p>history start</p>" });
-  if (["/app.js", "/app.css", "/i18n.js", "/qr.js"].includes(path)) {
-    // An asset can be held like an API answer (the QR module while the page changes).
-    const heldAsset = requestHolds.find(entry => entry.test(path, method, url));
-    if (heldAsset) { requestHolds.splice(requestHolds.indexOf(heldAsset), 1); heldAsset.arrive(null); await heldAsset.released; }
-    const source = fs.readFileSync(root + path, "utf8");
-    let served = source;
-    if (path === "/app.js" && process.argv.includes("--feedback-only")) { served = source.replace(/\}\)\(\);\n$/, FEEDBACK_HOOK + "})();\n"); assert.notStrictEqual(served, source, "app.js must end with })(); for the feedback test access"); }
-    return route.fulfill({
-      contentType: path.endsWith(".js") ? "application/javascript" : "text/css",
-      body: served,
-    });
-  }
-  if(path==="/api/field-diagnostics"){
-    if(method==="POST"){
-      assert.strictEqual(route.request().headers()["x-csrf-token"],"csrf");
-      if(failFieldPost)return route.fulfill({status:500,contentType:"application/json",body:JSON.stringify({message:typeof failFieldPost==="string"?failFieldPost:"storage busy"})});
-      const value=route.request().postDataJSON();
-      if(value.action==="start")fieldStatus.enabled=true;
-      if(value.action==="stop")fieldStatus.enabled=false;
-      if(value.action==="mark")fieldMarkers.push(value.label);
-      live.field_diagnostics=fieldStatus;
-    }
-    return route.fulfill({contentType:"application/json",body:JSON.stringify(fieldStatus)});
-  }
-  if(path==="/api/tracking"&&method==="GET"&&projectDelay)await new Promise(resolve=>setTimeout(resolve,projectDelay));
-  if(path==="/api/tracking"&&method==="GET"&&!url.searchParams.has("view")){
-    if(onTrackingRead)onTrackingRead();
-    if(trackingHold)await trackingHold.promise;
-    if(trackingFail)return route.fulfill({status:trackingFail.status,contentType:"application/json",body:JSON.stringify(trackingFail.body)});
-  }
-  if(path==="/api/access"&&method==="GET"&&accessDelay)await new Promise(resolve=>setTimeout(resolve,accessDelay));
-  if(path==="/api/tracking/map"){if(url.searchParams.has("since_revision"))mapDeltaRequests++;else mapRequests++;if(mapDelay)await new Promise(resolve=>setTimeout(resolve,mapDelay));}
-  if(path==="/api/tracking/map"&&mapFail)return route.fulfill({status:503,contentType:"application/json",body:JSON.stringify({error:"storage_busy",message:"Storage maintenance in progress. Please wait."})});
-  if (path === "/api/log") return logFixture(route, url.searchParams.has("cursor"));
-  let body = {};
-  if (path === "/api/tracking" && method === "POST") { trackingPosts++; trackingPostLog.push(route.request().postDataJSON()); }
-  if (mutateProjects && path === "/api/tracking" && method === "POST") {
-    const post = route.request().postDataJSON();
-    if (post.action === "rename_project") tracking.projects.forEach(item => { if (item.id === post.project_id) item.name = post.name; });
-    if (post.action === "delete_project") tracking.projects = tracking.projects.filter(item => item.id !== post.project_id);
-  }
-  if (frameMock.on && path === "/api/tracking" && method === "GET" && !url.searchParams.has("view")) frameMock.trackingGets++;
-  if (frameMock.on && path === "/api/tracking" && method === "POST") return frameTrackingPost(route);
-  if (flow.on && flow.putDelay && path === "/api/field-setup" && method === "PUT") await new Promise(resolve => setTimeout(resolve, flow.putDelay));
-  if (mapModel.on && mapModel.restore && path === "/api/tracking" && method === "POST" && route.request().postDataJSON().action === "restore") {
-    mapModel.maps = structuredClone(mapModel.restore); mapModel.restore = null; mapModel.revision = 5; mapModel.changes = [];
-    const projects = Object.entries(mapModel.maps).map(([id, map]) => ({ id, feature_count: map.points.length }));
-    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ projects, legacy_values_skipped: 0 }) });
-  }
-  if (archiveMock.on && path === "/api/tracking" && method === "POST") {
-    const post = route.request().postDataJSON();
-    if (post.action === "archive_project") {
-      const project = tracking.projects.find(item => item.id === post.project_id);
-      archiveMock.projects["arc-" + project.id] = project;
-      tracking.projects = tracking.projects.filter(item => item !== project);
-      tracking.archives = [...tracking.archives, { id: "arc-" + project.id, project_id: project.id, name: project.name, point_count: project.point_count,
-        line_count: project.line_count, schema_version: 5, size_bytes: 900, archived_at: 400 }];
-      return route.fulfill({ contentType: "application/json", body: JSON.stringify({ tracking_live: servedLive() }) });
-    }
-    if (post.action === "reactivate_archive") {
-      tracking.projects = [...tracking.projects, archiveMock.projects[post.archive_id]];
-      tracking.archives = tracking.archives.filter(item => item.id !== post.archive_id);
-      return route.fulfill({ contentType: "application/json", body: JSON.stringify({ tracking_live: servedLive() }) });
-    }
-  }
-  if (flow.on) flowWrite(path, method, route);
-  if (flow.on && path === "/api/tracking" && method === "POST" && route.request().postDataJSON().action === "select_project") return flowSelectProject(route);
-  if (frameMock.on && frameMock.otherActive && path === "/api/ui/live") live.revision = (live.revision || 1) + 1;
-  if (captureState && path === "/api/tracking" && method === "POST") return captureAnswer(route, route.request().postDataJSON());
-  if (path === "/api/ui/live" && failLive) return route.abort("connectionfailed");
-  if(path==="/api/ui/live"&&holdLive){await holdLive;return route.abort("timedout").catch(()=>{});}
-  let livePatch=null;
-  const checkRequest=path==="/api/ui/live"&&route.request().headers()["x-rtk-check"]==="1";
-  if(path==="/api/ui/live"&&holdPolls&&!checkRequest){await holdPolls;return route.abort("timedout").catch(()=>{});}
-  if(path==="/api/ui/live"&&(checkRequest&&checkAnswers.length||liveAnswers.length)){
-    const entry=checkRequest&&checkAnswers.length?checkAnswers.shift():liveAnswers.shift();
-    if(entry.next)liveAnswers=entry.next.slice();
-    if(entry.reboot&&captureState)captureState.stack.forEach(item=>{item.request_id=null;});
-    if(entry.hang)return new Promise(()=>{});
-    if(entry.delay)await new Promise(resolve=>setTimeout(resolve,entry.delay));
-    if(entry.status)return route.fulfill({status:entry.status,contentType:"application/json",body:"{}"});
-    livePatch=Object.fromEntries(Object.entries(entry).filter(([key])=>!["reboot","delay","next"].includes(key)));
-  }
-  if (path === "/api/ui/live") {
-    // Like the server, live carries the frame tally of the active project (the same numbers /api/tracking lists).
-    const listed = live.active_project && tracking.projects.find(item => item.id === live.active_project.id) || {};
-    body = { ...servedLive(), active_project: live.active_project && { frames: listed.frames, mixed_frames: listed.mixed_frames, unknown_frames: listed.unknown_frames, ...live.active_project } };
-    if (mapModel.on) body.revision = mapModel.revision;
-    if (livePatch) Object.assign(body, livePatch);
-    if (liveVary) {
-      const n = liveAnswered;
-      body.current_fix = { ...body.current_fix, sats: 12 + n % 3, correction_age_sec: 1 + (n % 4) / 10,
-        receiver_accuracy: { horizontal_sigma_m: 0.01 + (n % 5) / 1000, altitude_sigma_m: 0.02 } };
-      body.quality_streak = { gate_streak_sec: 20 + n };
-    }
-    lastLiveServedAt=Date.now();
-  }
-  else if (path === "/status" && failNextStatus) {
-    failNextStatus = false;
-    return route.fulfill({ status: 503, contentType: "application/json", body: '{"message":"temporary"}' });
-  }
-  else if (path === "/status") body = status;
-  else if (path === "/api/tracking/map" && mapModel.on) {
-    const id = url.searchParams.get("project_id"), since = url.searchParams.get("since_revision");
-    body = since === null || mapFullOnDelta ? mapModelFull(id) : { project_id: id, revision: mapModel.revision, delta: true, profiles: {},
-      changes: mapModel.changes.filter(change => change.revision > Number(since) && change.project_id === id).map(({ revision, project_id, ...change }) => change) };
-  }
-  else if (path === "/api/tracking/map" && url.searchParams.has("since_revision"))
-    body = { delta: true, revision: mapRevision, changes: mapRevision > 1 ? [{ op: "asset", point: deltaPoint }] : [] };
-  else if (path === "/api/tracking/map" && url.searchParams.get("project_id") === "p3") body = largeMap;
-  else if (path === "/api/tracking/map")
-    body = url.searchParams.get("project_id") === "p2" ? { lines: [], points: [], truncated: false, revision: 1 } : {
-      revision: 1,
-      lines: [
-        {
-          id: "l1",
-          name: mapLineName,
-          coordinates: [
-            [800000000, 5000000000, 100000],
-            [800100000, 5000100000, 101000],
-          ],
-        },
-      ],
-      profiles: { "profile-1a2b3c4d": profileLimits },
-      points: [{ id: "a1", type: "valve", name: "Valve 1", note: "North side", coordinate: [800000000, 5000000000, 100000], chainage_m: 2.5,
-        receiver_accuracy: { horizontal_sigma_m: 0.012, altitude_sigma_m: .024 },
-        measurement: { precision: "e8", profile_id: "profile-1a2b3c4d", fix_quality: 4, fix_status: "RTK_FIXED", satellites: 18,
-          hdop: .7, correction_age_sec: .8, station_id: "0054",
-          geoid_sep_mm: 47100, alt_ellipsoid_mm: 147100, antenna_height_mm: 1800,
-          recorded_at: 841057764, recorded_at_utc: "2026-08-26T11:09:24Z", clock_unsynced: false,
-          receiver_accuracy: { source: "NMEA_GST", horizontal_sigma_mean_m: .012,
-            vertical_sigma_mean_m: .024, samples: 5, expected_samples: 5 },
-          accuracy_observation: { samples: 5, duration_sec: 4.2 },
-          quality: { accepted: true, reasons: [] } } },
-      { id: "a2", type: "valve", name: "Valve 2", note: "Converted", coordinate: [800050000, 5000050000, 100500], chainage_m: 3.5,
-        measurement: { precision: "legacy_float32", profile_id: "profile-deadbeef", fix_quality: 4, fix_status: "RTK_FIXED", satellites: 16,
-          hdop: .8, quality: { accepted: true, reasons: [] } } }, ...(mapRevision > 1 ? [deltaPoint] : []), ...extraMapPoints],
-    };
-  else if (path === "/api/tracking/line" && (url.searchParams.get("line_id") || "").startsWith("lb")) {
-    const line = largeMap.lines.find(item => item.id === url.searchParams.get("line_id")) || largeMap.lines[0];
-    body = { id: line.id, name: line.name, vertex_count: 3, legacy_vertex_count: 0, quality_accepted_count: 3, quality_total_count: 3, warnings: [],
-      vertices: [1, 2, 3].map(number => ({ number, precision: "e8", fix_status: "RTK_FIXED", satellites: 18, hdop: 0.7, correction_age_sec: 1, segment_length_m: 1,
-        recorded_at: 841057764, recorded_at_utc: "2026-08-26T11:09:24Z", clock_unsynced: false, receiver_accuracy: { horizontal_sigma_m: 0.01, altitude_sigma_m: 0.02 } })),
-      has_more_vertices: false };
-  } else if (path === "/api/tracking/line") {
-    const offset = Number(url.searchParams.get("offset") || 0);
-    body = {
-      id: "l1",
-      name: mapLineName,
-      vertex_count: 30,
-      legacy_vertex_count: 1,
-      quality_accepted_count: 30,
-      quality_total_count: 30,
-      warnings: lineWarnings,
-      vertices: [
-        {
-          number: offset + 1,
-          precision: offset === 0 ? "e8" : "legacy_float32",
-          fix_status: "RTK_FIXED",
-          satellites: 18,
-          hdop: 0.7,
-          correction_age_sec: 1,
-          segment_length_m: 1,
-          recorded_at: offset === 0 ? 841057764 : 12,
-          recorded_at_utc: offset === 0 ? "2026-08-26T11:09:24Z" : "2000-01-01T00:00:12Z",
-          clock_unsynced: offset !== 0,
-          ...(vertexStep != null && offset === 0 ? { vertical_step_m: vertexStep } : {}),
-          receiver_accuracy: {
-            horizontal_sigma_m: 0.01,
-            altitude_sigma_m: 0.02,
-          },
-        },
-      ],
-      has_more_vertices: offset === 0,
-    };
-  } else if (path === "/api/tracking" && method === "POST" && route.request().postDataJSON().action === "archive_project") {
-    const id=route.request().postDataJSON().project_id;
-    assert.notStrictEqual(id,tracking.active_line&&tracking.active_project_id);
-    const project=tracking.projects.find(item=>item.id===id);
-    tracking.projects=tracking.projects.filter(item=>item.id!==id);
-    live.capacity={...live.capacity,used:live.capacity.used-project.feature_count,
-      remaining:live.capacity.remaining+project.feature_count,level:"ok"};
-    tracking.capacity=live.capacity;
-    body={tracking_live:servedLive()};
-  } else if (path === "/api/tracking" && method === "POST" && route.request().postDataJSON().action === "select_project") {
-    // Activating sets the active project like the server; the answer is the tracking state.
-    tracking.active_project_id = route.request().postDataJSON().project_id;
-    body = { ...tracking };
-  } else if (path === "/api/tracking" && method === "POST" && route.request().postDataJSON().action === "add_vertex") {
-    await new Promise(resolve => { finishMeasurement = resolve; });
-    body = { tracking_live: servedLive() };
-  } else if (partialMutations && path === "/api/tracking" && method === "POST") {
-    live.revision = (live.revision || 1) + 1;
-    const full = servedLive();
-    body = { ok: true, tracking_live: Object.fromEntries(LIVE_STATUS_KEYS.filter(key => key in full).map(key => [key, full[key]])) };
-  } else if (path === "/api/tracking" && url.searchParams.get("view") === "progress") {
-    if (failProgress) return route.abort("connectionfailed");
-    body = { current_fix: live.current_fix, current_quality: servedQuality(),
-      measurement_progress: live.measurement_progress, ...(live.network ? { network: live.network } : {}) };
-  } else if (path === "/api/tracking" && url.searchParams.get("view") === "name_check") {
-    const name = url.searchParams.get("name");
-    body = { available: name !== "Valve 1", existing: name === "Valve 1" ? "Valve 1" : null };
-  } else if (path === "/api/tracking") body = { ...tracking, current_quality: { ...servedQuality(), limits: tracking.current_quality.limits } };
-  else if (path === "/api/session") body = { csrf_token: "csrf" };
-  else if (path === "/api/config" && method === "PUT") {
-    const put = route.request().postDataJSON();
-    // Only a Wi-Fi change still needs the staged apply; caster edits are live (#23b).
-    body = { pending: false, restart_required: put.wifi_ssid !== "Field", applied: true, staged: false };
-  } else if (path === "/api/config")
-    body = {
-      wifi_ssid: "Field",
-      wifi_pass_set: true,
-      wifi_networks: [{ ssid: "Fallback", password_set: true }],
-      ntrip_host: "caster",
-      ntrip_port: 2101,
-      ntrip_mount: "MOUNT",
-      ntrip_user: "user",
-      ntrip_pass_set: true,
-      staging: { revision: "c0ffee01-0", keys: [], restart_required: false },
-    };
-  else if (path === "/api/config-result") body = { schema_version: 2, status: "none", details: {}, uptime_sec: 0, boot_id: null, apply_id: null };
-  else if (path === "/api/measurement-gate") {
-    // Like the device: a PUT with gate fields changes the limits, its optional samples the device method (live follows).
-    const put = method === "PUT" ? route.request().postDataJSON() : null;
-    if (put && Object.keys(put).some(key => key !== "samples")) setGateDeviations([{ key: "max_hdop", value: 2, default: 1.5 }]);
-    if (put && "samples" in put) { gateSamples = put.samples; if (live.measurement_defaults) live.measurement_defaults = { ...live.measurement_defaults, samples: put.samples }; }
-    if (method === "DELETE") setGateDeviations([]);
-    // The sample window follows a PUT and returns to its factory value with DELETE.
-    if (put && "quality_window_samples" in put) gateWindow = Number(put.quality_window_samples);
-    if (method === "DELETE") gateWindow = 5;
-    body = {
-    deviations: status.gate_deviations || [],
-    values: { required_fix: gateRequiredFix, quality_window_samples: gateWindow, min_satellites: 10, max_hdop: 1.5,
-      max_correction_age_sec: 5, max_horizontal_spread_m: .05,
-      max_gst_horizontal_sigma_m: .05, max_gst_vertical_sigma_m: .1 },
-    defaults: { required_fix: "RTK_FIXED", quality_window_samples: 5, min_satellites: 10, max_hdop: 1.5,
-      max_correction_age_sec: 5, max_horizontal_spread_m: .05,
-      max_gst_horizontal_sigma_m: .05, max_gst_vertical_sigma_m: .1 },
-    samples: gateSamples, samples_default: 5,
-    };
-  }
-  else if (path === "/api/field-setup") {
-    if (method === "PUT") {
-      assert.strictEqual(route.request().headers()["x-csrf-token"], "csrf");
-      const put = route.request().postDataJSON();
-      fieldSetupPuts.push(put);
-      Object.assign(fieldSetup, put);
-      if ("antenna_height_m" in put) fieldSetup.antenna_height_m = Number(put.antenna_height_m);
-    }
-    body = { values: fieldSetup, defaults: fieldSetupDefaults };
-    if (flow.on && flow.service !== undefined) body.suggestion = flowSuggestion();
-  }
-  else if (path === "/api/tcp-auth") {
-    if (method === "PUT") tcpAuthRequired = route.request().postDataJSON().required !== false;
-    body = { required: tcpAuthRequired, default: true };
-  }
-  else if (path === "/api/stream-token/rotate") { streamRotations += 1; streamToken = "TOKEN-" + streamRotations; body = { ok: true }; }
-  else if (path === "/api/config/apply") { applyCalls += 1; body = { accepted: true }; }
-  else if (path === "/api/wifi-scan") {
-    wifiScanCalls += 1;
-    body = wifiScanCalls === 1 ? { status: "pending" } : {
-      status: "ready", networks: [{ ssid: "Visible", rssi: -48 }],
-    };
-  }
-  else if (path === "/api/access")
-    body = {
-      hostname: "rtk.local",
-      nmea_tcp: {
-        canonical_port: 10110,
-        legacy_ports: [2947],
-        authentication_required: tcpAuthRequired,
-        authentication: "AUTH token",
-      },
-      ble_nus: {
-        name: "RTK",
-        service_uuid: "service",
-        rx_uuid: "rx",
-        tx_uuid: "tx",
-        mitm_protection: "passkey",
-      },
-    };
-  else if (path === "/api/label")
-    body = {
-      schema_version: 1,
-      display_name: "RTK-TEST",
-      device_id: "dev-1",
-      device_code: "CODE",
-      stream_token: streamToken,
-      ble_pin: "123456",
-      hostname: "rtk-test.local",
-      wifi_qr: labelWifiQr,
-      portal_qr: "http://rtk-test.local/setup#code=CODE",
-    };
-  else if (path === "/rtcm")
-    body = {
-      last_msg_age_sec: 1,
-      arrival_age_sec: 1,
-      epoch_age_sec: 1.1,
-      epoch_source: "GPS",
-      stale: false,
-      mount: "MOUNT",
-      msm: ["MSM5"],
-      messages: { 1075: 2 },
-      ...rtcmOverride,
-    };
-  else if (path === "/api/diagnostics") body = { healthy: true };
-  else if (path === "/gnss")
-    return route.fulfill({ contentType: "text/plain", body: "receiver ready" });
-  else if (path === "/errors")
-    return route.fulfill({
-      contentType: "text/plain",
-      body: "[1] INFO SYS ready",
-    });
-  else if (path.includes("/export") || path.includes("/backup"))
-    return route.fulfill({ contentType: "application/json", body: "{}" });
-  const payload = JSON.stringify(body), held = requestHolds.find(entry => entry.test(path, method, url));
-  if (held) {
-    requestHolds.splice(requestHolds.indexOf(held), 1);
-    held.arrive(JSON.parse(payload));
-    await held.released;
-    if (path === "/api/ui/live") liveAnswered += 1;
-    // The page may have cancelled the request meanwhile.
-    if (held.status) return route.fulfill({ status: held.status, contentType: "application/json", body: JSON.stringify({ error: "busy", message: "Device busy" }) }).catch(() => {});
-    return route.fulfill({ contentType: "application/json", body: payload }).catch(() => {});
-  }
-  if (path === "/api/ui/live") liveAnswered += 1;
-  return route.fulfill({
-    contentType: "application/json",
-    body: payload,
-  });
-}
-// Connections (#24-UI Task 4, label mode): one page with the configuration form and the device access group. Every block
-// fails on its own with a local retry; access actions next to an unsaved form never reload it; a late answer never touches
-// the next view but is still reported in the feedback dock (late-action ruling). Checks read the page and the requests.
+// #118 E2 (R-191, as 497c7fc): a closed sheet removes its history entry with history.back() from its close event, a task
+// after the dialog closed; wait until that back has landed, or a reload or navigation right after lands in it and Chromium drops it.
+async function closeSheet(page){await page.keyboard.press("Escape");await page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));}
+// #118 E2: in the access section the stream key and the transport details are in the folded data streams; the QR codes
+// are on the label sheet opened from there (only when the selector asks for them).
+async function openAccessDetails(page,selector){await page.waitForSelector('.device-page[data-ready="true"]');await page.locator('[data-section="access"] details.kit-disclosure > summary').click();await page.waitForSelector(".stream-details .stream-key");
+ // The chevron turns for 0.15 s; mid-turn its box is wider than at rest, so layout audits wait for the end of the turn.
+ await page.waitForFunction(()=>!document.querySelector('[data-section="access"] details.kit-disclosure').getAnimations({subtree:true}).length);
+ if(/label-grid|qr-graphic/.test(selector))await page.locator('[data-section="access"]').getByRole("button",{name:await page.evaluate(()=>RtkI18n.t("device.label_sheet"))}).click();await page.waitForSelector(selector);}
 async function testConnections(page){
-  const en=require(root+"/i18n.js").dictionaries.en;
-  const logged=(since,path,method="GET")=>requestLog.slice(since).filter(entry=>entry.path===path&&entry.method===method);
-  const waitFor=async(check,message,timeout=8000)=>{const end=Date.now()+timeout;while(!check()){if(Date.now()>end)assert.fail(message);await page.waitForTimeout(50);}};
-  const settled=()=>page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
-  const sheetClosed=()=>page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));
-  const hash=()=>page.evaluate(()=>location.hash);
-  const groupTop=name=>page.evaluate(value=>document.querySelector(`.connection-group[data-group="${value}"]`).getBoundingClientRect().top,name);
-  const scrollPadding=()=>page.evaluate(()=>parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)||0);
-  const atTop=async name=>{const top=await groupTop(name),padding=await scrollPadding();assert(Math.abs(top-padding)<=2,`${name} group starts at the top (${top} vs ${padding})`);};
-  const ssid=page.locator('input[name="wifi_ssid"]'),form=page.locator("form.configuration-layout");
-  const row=label=>page.locator(".secret-panel .data-row").filter({has:page.locator("span",{hasText:new RegExp("^"+label+"$")})}).locator("b");
-  const clean=()=>page.evaluate(()=>{const node=document.querySelector("form.configuration-layout");if(node)node.dataset.dirty="false";});
-  const clearDock=()=>page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
-  const reloadAt=async(route,selector)=>{await clean();await page.evaluate(value=>{location.hash=value;},route);await page.reload();await page.waitForSelector(selector);await settled();};
-
-  console.log("connections: access group, QR codes and one /api/access per mount");
-  let since=requestLog.length;
-  await go(page,"projects",".project-list");
-  since=requestLog.length;
-  await go(page,"device/connections/access","#app-main > *");
-  assert.strictEqual(await page.locator('.connection-group[data-group="access"] .label-grid').count(),1,"QR codes in the access group");
-  assert.strictEqual(logged(since,"/api/access").length,1,"/api/access once per mount");
-  assert.strictEqual(logged(since,"/api/label").length,1,"/api/label once per mount");
-  assert.strictEqual(logged(since,"/api/config").length,1,"the form loaded once");
-  await atTop("access");
-  assert.strictEqual(await page.locator(".label-grid .qr-graphic svg").count(),2,"portal and hotspot QR");
-  const portal=page.locator(".label-card").filter({has:page.locator("h2",{hasText:"Direct web portal"})});
-  assert.strictEqual(await portal.locator("code").innerText(),"CODE","portal QR text is the device code");
-  assert.strictEqual(await page.locator('.connection-group[data-group="internet"] form.configuration-layout').count(),1);
-  assert.strictEqual(await page.locator(".connections-layout .connection-group").count(),2);
-
-  console.log("connections: the old configuration link lands on the form at the top");
-  const formSince=requestLog.length;
-  await go(page,"device/configuration",'.connection-group[data-group="internet"] form.configuration-layout');
-  assert.strictEqual(await hash(),"#device/connections/internet");
-  assert(await page.evaluate(()=>scrollY)>0,"scrolled to the group");
-  await atTop("internet");
-  assert.strictEqual(await page.locator('.connection-group[data-group="internet"] a[href="/#device/maintenance"]').innerText(),en["ui.connections_backup_link"]);
-
-  console.log("connections: group jumps keep the hash and the unsaved form");
-  await ssid.fill("Edited");
-  assert.strictEqual(await form.getAttribute("data-dirty"),"true");
-  await page.locator(".connection-jump button",{hasText:en["ui.group_access"]}).click();
-  await atTop("access");
-  assert.strictEqual(await hash(),"#device/connections/internet","jump keeps the hash");
-  await page.locator(".connection-jump button",{hasText:en["ui.group_internet"]}).click();
-  await atTop("internet");
-  assert.strictEqual(await hash(),"#device/connections/internet","jump keeps the hash");
-  assert.strictEqual(await page.locator("dialog[open]").count(),0,"no dirty dialog for a group jump");
-  await page.locator('#mobile-nav a[data-route="projects"]').click();
-  await page.waitForSelector("dialog[open]");
-  assert.strictEqual(await hash(),"#device/connections/internet","the dirty dialog asks first (#23c)");
-  await page.locator("dialog[open]").getByRole("button",{name:"Cancel"}).click();
-  await sheetClosed();
-  assert.strictEqual(await ssid.inputValue(),"Edited");
-
-  console.log("connections: access actions beside an unsaved form");
-  since=requestLog.length;
-  await page.locator(".tcp-auth-card .switch").click();
-  await page.waitForSelector("dialog[open]");
-  await page.locator("dialog[open]").getByRole("button",{name:"Disable authentication"}).click();
-  await page.waitForFunction(()=>{const node=document.querySelector(".tcp-auth-card .switch");return node&&node.getAttribute("aria-pressed")==="false";});
-  await sheetClosed();
-  assert.strictEqual(logged(since,"/api/tcp-auth","PUT").length,1,"one PUT /api/tcp-auth");
-  assert.strictEqual(await page.locator(".tcp-auth-card .notice.critical").count(),1,"the group shows the new state");
-  assert.strictEqual(await ssid.inputValue(),"Edited");
-  assert.strictEqual(await form.getAttribute("data-dirty"),"true");
-  assert.strictEqual(await page.locator("dialog[open]").count(),0,"no dirty dialog");
-  assert.strictEqual(logged(formSince,"/api/config").length,1,"the form is not reloaded");
-  since=requestLog.length;
-  await page.getByRole("button",{name:"Rotate stream key"}).click();
-  await page.waitForSelector("dialog[open]");
-  await page.locator("dialog[open]").getByRole("button",{name:"Rotate key"}).click();
-  await waitFor(()=>logged(since,"/api/label").length===1,"the access group reloads its label");
-  await settled();
-  await page.waitForSelector(".secret-panel");
-  await sheetClosed();
-  assert.strictEqual(logged(since,"/api/stream-token/rotate","POST").length,1,"one POST /api/stream-token/rotate");
-  assert.strictEqual(await ssid.inputValue(),"Edited");
-  assert.strictEqual(await form.getAttribute("data-dirty"),"true");
-  assert.strictEqual(logged(formSince,"/api/config").length,1,"the form is not reloaded");
-  assert.strictEqual(await page.locator("dialog[open]").count(),0,"no dirty dialog");
-  tcpAuthRequired=true;
-
-  console.log("connections: QR module fails, the secrets stand");
-  await page.addInitScript(()=>{window.__clipboard=[];Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async value=>{window.__clipboard.push(value);}}});});
-  failNext["/qr.js"]=404;
-  since=requestLog.length;
-  await reloadAt("device/connections/access",'[data-notice="qr-unavailable"]');
-  assert.strictEqual(logged(since,"/qr.js").length,1);
-  assert(await page.locator(".access-grid").isVisible());
-  await ssid.fill("QR");
-  assert.strictEqual(await form.getAttribute("data-dirty"),"true","the form stays usable");
-  assert.strictEqual(await row("Device code").innerText(),"CODE");
-  assert.strictEqual(await row("BLE pairing PIN").innerText(),"123456");
-  await page.getByRole("button",{name:"Show and copy stream key"}).click();
-  await page.waitForFunction(token=>[...document.querySelectorAll(".secret-panel .data-row b")].some(node=>node.textContent===token),streamToken);
-  assert.strictEqual(await row("Stream key").innerText(),streamToken);
-  assert.deepStrictEqual(await page.evaluate(()=>window.__clipboard),[streamToken],"the clipboard got the stream key");
-  await page.locator('[data-notice="qr-unavailable"]').getByRole("button",{name:"Try again"}).click();
-  await page.waitForSelector(".label-grid");
-  assert.strictEqual(await page.locator(".label-grid .qr-graphic svg").count(),2);
-  assert.strictEqual(await portal.locator("code").innerText(),"CODE");
-  assert.strictEqual(logged(since,"/qr.js").length,2,"the retry loads the module again");
-  assert.strictEqual(logged(since,"/api/label").length,1,"the retry does not reload the label");
-  assert.strictEqual(await ssid.inputValue(),"QR");
-
-  console.log("connections: no label, the secrets have their own retry");
-  failNext["/api/label"]=500;
-  since=requestLog.length;
-  await reloadAt("device/connections/access",'.secret-slot [data-notice="label-unavailable"]');
-  assert(await page.locator(".access-grid").isVisible());
-  assert.strictEqual(await page.locator(".secret-panel").count(),0);
-  assert.strictEqual(logged(since,"/qr.js").length,0,"no QR module without a label");
-  assert.strictEqual(await page.locator("#feedback-dock .feedback-item.critical").count(),0,"no error message of the page");
-  await page.locator('[data-notice="label-unavailable"]').getByRole("button",{name:"Try again"}).click();
-  await page.waitForSelector(".secret-panel");
-  assert.strictEqual(await row("Device code").innerText(),"CODE");
-  await page.waitForSelector(".label-grid");
-  assert.strictEqual(await page.locator(".label-grid .qr-graphic svg").count(),2);
-
-  console.log("connections: a temporary 503 of /api/access stays in its group");
-  failNext["/api/access"]=503;
-  since=requestLog.length;
-  await go(page,"device/connections/internet",'.connection-group[data-group="access"] [data-notice="access-unavailable"]');
-  assert((await page.locator('[data-notice="access-unavailable"]').innerText()).includes(en["ui.access_unavailable"]));
-  assert.strictEqual(await page.locator('.connection-group[data-group="internet"] form.configuration-layout').count(),1);
-  assert.strictEqual(logged(since,"/api/config").length,1,"no router retry of the whole page");
-  await page.locator('[data-notice="access-unavailable"]').getByRole("button",{name:"Try again"}).click();
-  await page.waitForSelector(".access-grid");
-  assert.strictEqual(logged(since,"/api/access").length,2);
-  assert.strictEqual(logged(since,"/api/config").length,1);
-
-  for(const failure of [null,500]){
-    console.log(`connections: a late TCP answer (${failure?"failure":"success"}) after navigation`);
-    tcpAuthRequired=true;
-    await clean();
-    await go(page,"device/connections/access",".tcp-auth-card .switch");
-    // The mock configuration has no ntrip_enabled, so the fresh form already differs from its baseline: mark it clean.
-    await clean();
-    const late=holdNext((path,method)=>path==="/api/tcp-auth"&&method==="PUT",failure||undefined);
-    await page.locator(".tcp-auth-card .switch").click();
-    await page.waitForSelector("dialog[open]");
-    await page.locator("dialog[open]").getByRole("button",{name:"Disable authentication"}).click();
-    await late.arrived;
-    if(failure)tcpAuthRequired=true;
-    await sheetClosed();
-    await page.locator('#mobile-nav a[data-route="measure"]').click();
-    await page.waitForSelector(".status-setup a.setup-edit");
-    await page.locator(".status-setup a.setup-edit").click();
-    await page.waitForSelector(".field-setup-layout");
-    await settled();
-    const antenna=page.locator("#field-setup-antenna-height");
-    await antenna.fill("1.5");
-    await clearDock();
-    const released=requestLog.length;
-    late.release();
-    await page.waitForSelector(`#feedback-dock .feedback-item.${failure?"critical":"ok"}`);
-    await page.waitForTimeout(500);
-    assert.strictEqual(await antenna.inputValue(),"1.5");
-    for(const path of ["/api/field-setup","/api/measurement-gate","/api/access","/api/label"])
-      assert.strictEqual(logged(released,path).length,0,`no ${path} after the late answer`);
-    assert.strictEqual(await page.locator(".connections-layout").count(),0);
-    if(!failure)assert((await page.locator("#feedback-dock .feedback-item.ok").innerText()).includes("TCP authentication disabled"),"the late result is reported");
-    assert.strictEqual(await page.locator("dialog[open]").count(),0);
-  }
-  tcpAuthRequired=true;
-
-  console.log("connections: navigation while the QR module loads");
-  await reloadAt("projects",".project-list");
-  const qrHold=holdNext(path=>path==="/qr.js");
-  since=requestLog.length;
-  await page.evaluate(()=>{location.hash="device/connections/access";});
-  await qrHold.arrived;
-  assert.strictEqual(logged(since,"/api/label").length,1,"the API answers are already there");
-  await page.waitForSelector(".secret-panel");
-  await clean();
-  await page.locator('#mobile-nav a[data-route="projects"]').click();
-  await page.waitForSelector(".project-list");
-  qrHold.release();
-  await page.waitForTimeout(500);
-  assert(await page.locator(".project-list").isVisible(),"the project library stays");
-  assert.strictEqual(await page.locator(".connections-layout").count(),0);
-  assert.strictEqual(await page.locator("#feedback-dock .feedback-item.critical").count(),0,"no error message");
-
-  console.log("connections: no overflow at 320 px");
-  await page.setViewportSize({width:320,height:800});
-  await go(page,"device/connections/internet",".label-grid");
-  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"connections overflow at 320 px");
-  await page.setViewportSize({width:360,height:900});
+ const logged=(since,path,method="GET")=>requestLog.slice(since).filter(entry=>entry.path===path&&entry.method===method);
+ const settled=()=>page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
+ const reloadAt=async(hash,selector)=>{await discardFieldDraft(page);await page.evaluate(hash=>location.hash=hash,hash);await page.reload();await page.waitForSelector(selector);await settled();};
+ const switcher=page.locator('[data-group="access"] [role="switch"]'),READY='.device-page[data-ready="true"]',KEY=".stream-details .stream-key";
+ let since=requestLog.length;
+ // #118 E2: the data streams (stream key, TCP, BLE) read when they are opened; `since` starts at that tap. The QR codes are on the label sheet.
+ const tapStreams=async selector=>{await page.waitForSelector(READY);since=requestLog.length;await page.locator('[data-section="access"] details.kit-disclosure > summary').click();await page.waitForSelector(selector);};
+ const labelSheet=async selector=>{await page.locator('[data-section="access"]').getByRole("button",{name:await page.evaluate(()=>RtkI18n.t("device.label_sheet"))}).click();await page.waitForSelector(selector);};
+ const openAccess=async selector=>{await go(page,"device/access",READY);await tapStreams(selector);},reloadAccess=async selector=>{await reloadAt("device/access",READY);await tapStreams(selector);};
+ const revealKey=async()=>{await page.getByRole("button",{name:"Reveal stream key"}).click();await page.waitForFunction(()=>document.querySelector(".stream-details .stream-key").textContent!=="••••••••");};
+ await go(page,"projects",".project-list");since=requestLog.length;
+ await go(page,"device/access",READY);
+ assert.equal(logged(since,"/api/access").length,0,"nothing of the access details is read on entry");assert.equal(logged(since,"/api/label").length,0);assert.equal(logged(since,"/qr.js").length,0);
+ await tapStreams(KEY);
+ assert.equal(logged(since,"/api/access").length,1);assert.equal(logged(since,"/api/label").length,0,"the label is read only on request");assert.equal(logged(since,"/api/config").length,0);
+ await labelSheet(".label-sheet .qr-graphic svg");await page.waitForFunction(()=>document.querySelectorAll(".label-sheet .qr-graphic svg").length===2);assert.equal(logged(since,"/api/label").length,1);await closeSheet(page);
+ assert.equal(await page.locator(".configuration-layout").count(),0);
+ await go(page,"device/connections/edit",".configuration-layout");assert.equal(await page.evaluate(()=>location.hash),"#device/connections/edit");
+ await page.locator('[name="wifi_ssid"]').fill("Edited");await page.locator("#view-back").click();await page.waitForSelector("dialog[open]");await page.locator('dialog button[type="button"]').click();
+ await page.waitForFunction(()=>!document.querySelector("dialog[open]"));assert.equal(await page.locator('[name="wifi_ssid"]').inputValue(),"Edited");
+ await page.locator("#view-back").click();await page.locator('dialog button[type="submit"]').click();await page.waitForSelector('[data-section="connections"] a[href="/#device/connections/edit/ntrip"]');
+ assert.equal(await page.evaluate(()=>location.hash),"#device/connections","discard follows the canonical Connections parent");
+ // #118: the parent of the editor is the connections section of the device page itself.
+ assert.equal(await page.locator(".device-overview").count(),1);assert.equal(await page.locator("#view-back").isVisible(),false);
+ await openAccess(KEY);since=requestLog.length;
+ await switcher.click();await page.waitForSelector("dialog[open]");await page.locator('dialog button[type="submit"]').click();
+ await page.waitForFunction(()=>document.querySelector('[data-group="access"] [role="switch"]')?.getAttribute("aria-checked")==="false");assert.equal(logged(since,"/api/tcp-auth","PUT").length,1);
+ since=requestLog.length;await page.getByRole("button",{name:"Rotate stream key",exact:true}).click();await page.locator('dialog button[type="submit"]').click();
+ await page.waitForFunction(()=>!document.querySelector(".stream-details[data-pending]")&&document.querySelector(".stream-details .stream-key"));assert.equal(logged(since,"/api/stream-token/rotate","POST").length,1);assert.equal(logged(since,"/api/config").length,0);
+ mockBoard.tcpAuthRequired=true;
+ await page.addInitScript(()=>{window.__clipboard=[];Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async value=>window.__clipboard.push(value)}});});
+ failNext["/qr.js"]=404;await reloadAccess(KEY);
+ await revealKey();assert.deepEqual(await page.evaluate(()=>window.__clipboard),[mockBoard.streamToken]);assert.equal(await page.locator(".stream-key").innerText(),mockBoard.streamToken);
+ await labelSheet('.label-sheet [data-notice="qr-unavailable"]');await page.locator('.label-sheet [data-notice="qr-unavailable"] button').click();await page.waitForSelector(".label-sheet .label-grid");assert.equal(logged(since,"/api/label").length,1,"one label read for key and sheet");assert.equal(logged(since,"/qr.js").length,2);await closeSheet(page);
+ failNext["/api/label"]=500;await reloadAccess(KEY);assert.equal(await switcher.count(),1);await page.getByRole("button",{name:"Reveal stream key"}).click();await page.waitForFunction(text=>document.querySelector(".stream-details [role=status]").textContent===text,await page.evaluate(()=>RtkI18n.t("ui.label_unavailable")));await revealKey();
+ failNext["/api/access"]=503;await reloadAt("device/access",READY);await tapStreams('[data-notice="access-unavailable"]');await page.locator('[data-notice="access-unavailable"] button').click();await page.waitForSelector(KEY);assert.equal(logged(since,"/api/access").length,2);assert.equal(logged(since,"/api/config").length,0);
+ for(const failure of [null,500]){
+   mockBoard.tcpAuthRequired=true;await reloadAccess(KEY);const held=holdNext((path,method)=>path==="/api/tcp-auth"&&method==="PUT",failure||undefined);
+   await switcher.click();await page.locator('dialog button[type="submit"]').click();await held.arrived;await go(page,"measure/setup",".field-setup-layout");await page.locator("#field-setup-antenna-height").fill("1.5");
+   const released=requestLog.length;held.release();await page.waitForTimeout(300);assert.equal(logged(released,"/api/access").length,0);assert.equal(await page.locator("#field-setup-antenna-height").inputValue(),"1.5");assert.equal(await page.locator(KEY).count(),0);
+ }
+ mockBoard.tcpAuthRequired=true;
+ await reloadAt("projects",".project-list");const qrHold=holdNext(path=>path==="/qr.js");await page.evaluate(()=>location.hash="device/access");await page.waitForSelector(READY);await page.locator('[data-section="access"]').getByRole("button",{name:await page.evaluate(()=>RtkI18n.t("device.label_sheet"))}).click();await qrHold.arrived;await go(page,"projects",".project-list");qrHold.release();await page.waitForTimeout(100);assert.equal(await page.locator(".label-grid,dialog.label-sheet").count(),0);
+ await page.setViewportSize({width:320,height:800});await go(page,"device/connections","a[href$='connections/edit/ntrip']");assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.setViewportSize({width:360,height:900});
 }
 // Field setup (#24-UI Task 2, app mode, at the end of the run): Measure → Field setup with the device-wide method.
 // Every check reads the page (aria-pressed, sheet text) and the requests; the encapsulated store is never read.
 async function testFieldSetup(page){
   const en=require(root+"/i18n.js").dictionaries.en;
   const label={1:en["ui.sample_single"],5:en["ui.sample_avg"].replace("{count}","5"),10:en["ui.sample_avg"].replace("{count}","10"),quality:"Until quality is OK"};
-  const choice=value=>page.locator(".measurement-choice").getByRole("button",{name:label[value],exact:true});
+  const choice=value=>page.locator('.measurement-choice [data-method="'+value+'"]');
   const pressed=()=>page.locator('.measurement-choice button[aria-pressed="true"]').allInnerTexts();
-  const waitPressed=(value,timeout=8000)=>page.waitForFunction(text=>{const on=[...document.querySelectorAll('.measurement-choice button[aria-pressed="true"]')].map(node=>node.textContent);return on.length===1&&on[0]===text;},label[value],{timeout});
+  const waitPressed=(value,timeout=8000)=>page.waitForFunction(value=>{const on=[...document.querySelectorAll('.measurement-choice button[aria-checked="true"]')];return on.length===1&&on[0].dataset.method===String(value);},value,{timeout});
   const disabled=()=>page.locator(".measurement-choice button").evaluateAll(nodes=>nodes.map(node=>node.disabled));
   const logged=(since,path,method,search)=>requestLog.slice(since).filter(entry=>entry.path===path&&entry.method===method&&(search===undefined||entry.search===search));
   const gatePuts=since=>logged(since,"/api/measurement-gate","PUT").map(entry=>JSON.parse(entry.body));
@@ -1079,21 +80,21 @@ async function testFieldSetup(page){
   const progressArrivals=since=>logged(since,"/api/tracking","GET","?view=progress").length;
   const assetPosts=since=>logged(since,"/api/tracking","POST").map(entry=>JSON.parse(entry.body)).filter(post=>post.action==="add_asset");
   const waitFor=async(check,message,timeout=8000)=>{const end=Date.now()+timeout;while(!check()){if(Date.now()>end)assert.fail(message);await page.waitForTimeout(50);}};
-  const answeredLive=async(count=1)=>{const start=liveAnswered;await waitFor(()=>liveAnswered>=start+count,`${count} answered live poll(s)`);};
+  const answeredLive=async(count=1)=>{const start=mockBoard.liveAnswered;await waitFor(()=>mockBoard.liveAnswered>=start+count,`${count} answered live poll(s)`);};
   const markGateCard=()=>page.evaluate(()=>{document.querySelector('[data-card="gate"]').dataset.old="1";});
   // Tab Measure while its live answer is held (or every poll is blocked): the field setup summary already shows the
   // confirmed method, so it comes from the page's own state, not from a later poll (r2-7).
   const de=require(root+"/i18n.js").dictionaries.de;
   const summaryShowsTen=async(language,pollsBlocked)=>{
-    const answered=liveAnswered,held=pollsBlocked?null:holdNext(path=>path==="/api/ui/live");
+    const answered=mockBoard.liveAnswered,held=pollsBlocked?null:holdNext(path=>path==="/api/ui/live");
     if(language==="de")await page.evaluate(()=>RtkI18n.setLanguage("de"));
-    await page.locator('#mobile-nav a[data-route="measure"]').click();
-    await page.waitForSelector(".status-setup");
+    await clickRoot(page,"measure");
+    await page.waitForSelector(".field-setup-summary");
     if(held)await held.arrived;
-    assert.strictEqual(await page.locator('.status-setup [data-context="method"]').count(),1,`${language}: method row in the Measure summary`);
+    assert.strictEqual(await page.locator('.field-setup-summary').count(),1,`${language}: method row in the Measure summary`);
     const expected=language==="de"?de["ui.sample_avg"].replace("{count}","10"):label[10];
-    assert.strictEqual(await page.locator('.status-setup [data-context="method"] b').innerText(),expected,`${language}: Measure summary before any live answer`);
-    assert.strictEqual(liveAnswered,answered,"no live answer reached the page");
+    assert.strictEqual((await page.locator('.field-setup-summary b').innerText()).split(" · ")[0],expected,`${language}: Measure summary before any live answer`);
+    assert.strictEqual(mockBoard.liveAnswered,answered,"no live answer reached the page");
     if(held)held.release();
     if(language==="de")await page.evaluate(()=>RtkI18n.setLanguage("en"));
   };
@@ -1109,9 +110,9 @@ async function testFieldSetup(page){
   // One object point from Measure; the POST answer is held until release(), progress is served once the sheet is open.
   const startAsset=async(name,progress)=>{
     await go(page,"measure",".readiness-hero");
-    await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Object point"&&!node.disabled),null,{timeout:8000});
+    await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.dataset.action==="object-point"&&!node.disabled),null,{timeout:8000});
     const post=holdNext((path,method)=>path==="/api/tracking"&&method==="POST");
-    await page.locator(".field-actions > button",{hasText:"Object point"}).first().click();
+    await page.locator('.field-actions [data-action="object-point"]').click();
     await page.locator('dialog.asset-sheet input[name="name"]').fill(name);
     await page.locator("dialog.asset-sheet").getByRole("button",{name:"Save point"}).click();
     // Open: the closing asset sheet's history.back() no longer closes the new sheet (#24-UI Task 8, R2).
@@ -1123,7 +124,7 @@ async function testFieldSetup(page){
   const finishAsset=async post=>{live.measurement_progress={active:false,collected:0,total:5};post.release();await page.waitForSelector(".measurement-sheet",{state:"detached"});};
 
   console.log("field-setup: live without measurement_defaults");
-  delete live.measurement_defaults;gateSamples=10;
+  delete live.measurement_defaults;mockBoard.gateSamples=10;
   await page.evaluate(()=>{location.hash="measure";});
   await page.reload();
   await page.waitForSelector(".readiness-hero");
@@ -1137,18 +138,18 @@ async function testFieldSetup(page){
   console.log("field-setup: focus and the display page");
   await go(page,"measure/setup/frame",".field-setup-layout");
   await page.waitForFunction(()=>document.activeElement&&document.activeElement.id==="field-setup-reference-frame");
-  await go(page,"device/settings",".settings-layout");
+  await go(page,"device/display",".settings-layout");
   assert.strictEqual(await page.evaluate(()=>location.hash),"#device/display");
   assert.strictEqual(await page.locator('.settings-layout :is([data-card="method"], [data-card="gate"], [data-card="field-setup"])').count(),0);
 
   console.log("field-setup: one PUT, double click, success without a further poll");
-  live.measurement_defaults=defaults(5);gateSamples=5;
+  live.measurement_defaults=defaults(5);mockBoard.gateSamples=5;
   await go(page,"measure/setup",".field-setup-layout");
   await waitPressed(5);
   let since=requestLog.length;
   const put=holdNext((path,method)=>path==="/api/measurement-gate"&&method==="PUT");
   blockPolls();
-  const answeredAtClick=liveAnswered;
+  const answeredAtClick=mockBoard.liveAnswered;
   await choice(10).click();
   await put.arrived;
   assert.deepStrictEqual(await disabled(),[true,true,true,true],"buttons locked during the PUT");
@@ -1159,10 +160,10 @@ async function testFieldSetup(page){
   put.release();
   await waitPressed(10,1000);
   assert.deepStrictEqual(await disabled(),[false,false,false,false]);
-  assert.strictEqual(liveAnswered,answeredAtClick,"the selection follows the PUT answer, not a poll");
+  assert.strictEqual(mockBoard.liveAnswered,answeredAtClick,"the selection follows the PUT answer, not a poll");
   await summaryShowsTen("en",true);
   await go(page,"measure/setup",".field-setup-layout");
-  releasePolls();
+  mockBoard.releasePolls();
   await answeredLive();
   assert.deepStrictEqual(await pressed(),[label[10]],"live with samples 10 keeps the selection");
   live.measurement_defaults=defaults("quality");
@@ -1182,18 +183,18 @@ async function testFieldSetup(page){
   assert.deepStrictEqual(await pressed(),[label[10]]);
   await summaryShowsTen("de",false);
   since=requestLog.length;
-  let asset=await startAsset("Method 10",{active:true,mode:"fixed",phase:"collecting",collected:1,elapsed_sec:1,rejected_samples:0});
-  await page.waitForFunction(()=>document.querySelector(".measurement-state").textContent.includes("1 of 10"));
+  let asset=await startAsset("Method 10",{active:true,mode:"fixed",phase:"collecting",total:10,collected:1,elapsed_sec:1,rejected_samples:0});
+  await page.waitForFunction(()=>document.querySelector("dialog.measuring-sheet .kit-metric b").textContent==="1 / 10");
   assert.strictEqual(assetPosts(since)[0].samples,10);
   await finishAsset(asset);
 
   console.log("field-setup: an old gate GET after the method PUT");
-  live.measurement_defaults=defaults(5);gateSamples=5;
+  live.measurement_defaults=defaults(5);mockBoard.gateSamples=5;
   await go(page,"measure/setup",".field-setup-layout");
   await waitPressed(5);
   const oldGate=holdNext((path,method)=>path==="/api/measurement-gate"&&method==="GET");
   await markGateCard();
-  await page.getByRole("button",{name:"Restore factory values (measurement rules)"}).click();
+  await invokeFieldRules(page,"resetMeasurementGate");
   await page.locator("dialog[open]").getByRole("button",{name:"Restore defaults"}).click();
   assert.strictEqual((await oldGate.arrived).samples,5);
   await choice(10).click();
@@ -1209,7 +210,7 @@ async function testFieldSetup(page){
   await finishAsset(asset);
 
   console.log("field-setup: a method change while a measurement sheet is open");
-  live.measurement_defaults=defaults(5);gateSamples=5;
+  live.measurement_defaults=defaults(5);mockBoard.gateSamples=5;
   await go(page,"measure",".readiness-hero");
   await answeredLive(2);
   since=requestLog.length;
@@ -1219,15 +220,15 @@ async function testFieldSetup(page){
   await page.waitForTimeout(300);
   const sheetSince=requestLog.length;
   await waitFor(()=>progressArrivals(sheetSince)>=2,"two progress polls while the sheet is open");
-  await page.waitForFunction(()=>document.querySelector(".measurement-state").textContent.includes("2 of 5"));
+  await page.waitForFunction(()=>document.querySelector("dialog.measuring-sheet .kit-metric b").textContent==="2 / 5");
   assert.strictEqual(liveArrivals(sheetSince),0,"no live poll while the measurement sheet is open");
   await finishAsset(asset);
   await answeredLive(2);
   since=requestLog.length;
   asset=await startAsset("Quality",{active:true,mode:"quality",phase:"collecting",collected:1,elapsed_sec:1,rejected_samples:0});
   assert.strictEqual(assetPosts(since)[0].samples,"quality");
-  await page.waitForFunction(()=>document.querySelector(".measurement-state").textContent.includes("valid samples"));
-  assert(!/ of \d/.test(await page.locator(".measurement-state").innerText()),"quality mode shows no \"of N\"");
+  await page.waitForFunction(()=>document.querySelector("dialog.measuring-sheet .kit-metric b").textContent.includes("valid · window"));
+  assert(!/ of \d/.test(await page.locator("dialog.measuring-sheet .kit-metric b").first().innerText()),"quality mode shows no \"of N\"");
   await finishAsset(asset);
 
   console.log("field-setup: rules actions keep unsaved field setup input");
@@ -1236,7 +237,7 @@ async function testFieldSetup(page){
   await antenna.fill("1.5");
   since=requestLog.length;
   await markGateCard();
-  await page.getByRole("button",{name:"Restore factory values (measurement rules)"}).click();
+  await invokeFieldRules(page,"resetMeasurementGate");
   await page.locator("dialog[open]").getByRole("button",{name:"Restore defaults"}).click();
   await gateRedrawn();
   assert.strictEqual(logged(since,"/api/measurement-gate","DELETE").length,1);
@@ -1244,7 +245,7 @@ async function testFieldSetup(page){
   assert.strictEqual(logged(since,"/api/field-setup","GET").length,0,"no field setup reload after the reset");
   await page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));
   await markGateCard();
-  await page.getByRole("button",{name:"Configure acceptance rules"}).click();
+  await invokeFieldRules(page,"editMeasurementGate");
   await page.waitForSelector("dialog[open]");
   await page.getByRole("button",{name:"Save acceptance rules"}).click();
   await gateRedrawn();
@@ -1261,7 +262,7 @@ async function testFieldSetup(page){
   await frameInput.fill("ETRS89 unsaved");
   assert.strictEqual(await hintText(),qualityHint(5),"the hint starts with the window of the mount");
   await markGateCard();
-  await page.getByRole("button",{name:"Configure acceptance rules"}).click();
+  await invokeFieldRules(page,"editMeasurementGate");
   await page.waitForSelector("dialog[open]");
   await page.locator('dialog[open] input[name="quality_window_samples"]').fill("10");
   await page.getByRole("button",{name:"Save acceptance rules"}).click();
@@ -1271,7 +272,7 @@ async function testFieldSetup(page){
   assert.strictEqual(await frameInput.inputValue(),"ETRS89 unsaved","the unsaved frame stays after the window change");
   await page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));
   await markGateCard();
-  await page.getByRole("button",{name:"Restore factory values (measurement rules)"}).click();
+  await invokeFieldRules(page,"resetMeasurementGate");
   await page.locator("dialog[open]").getByRole("button",{name:"Restore defaults"}).click();
   await gateRedrawn();
   await waitHint(5,"factory values");
@@ -1283,12 +284,12 @@ async function testFieldSetup(page){
   console.log("field-setup: a late rules reset after navigation");
   await go(page,"measure/setup",".field-setup-layout");
   const lateDelete=holdNext((path,method)=>path==="/api/measurement-gate"&&method==="DELETE");
-  await page.getByRole("button",{name:"Restore factory values (measurement rules)"}).click();
+  await invokeFieldRules(page,"resetMeasurementGate");
   await page.locator("dialog[open]").getByRole("button",{name:"Restore defaults"}).click();
   await lateDelete.arrived;
   await page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));
   since=requestLog.length;
-  await go(page,"device/connections/internet","form.configuration-layout");
+  await go(page,"device/connections/edit","form.configuration-layout");
   await page.locator('input[name="wifi_ssid"]').fill("Edited");
   await page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
   const released=requestLog.length;
@@ -1306,7 +307,7 @@ async function testFieldSetup(page){
   const lateSetup=holdNext((path,method)=>path==="/api/field-setup"&&method==="GET");
   await page.evaluate(()=>{location.hash="measure/setup";});
   await lateSetup.arrived;
-  await page.locator('#mobile-nav a[data-route="projects"]').click();
+  await clickRoot(page,"projects");
   await page.waitForSelector(".project-list");
   lateSetup.release();
   await page.waitForTimeout(500);
@@ -1316,9 +317,17 @@ async function testFieldSetup(page){
 
   live.current_fix=saved.fix;live.current_quality.accepted=saved.accepted;live.measurement_progress=saved.progress;live.active_line=saved.line;
   if(saved.defaults===undefined)delete live.measurement_defaults;else live.measurement_defaults=saved.defaults;
-  gateSamples=5;gateWindow=5;
+  mockBoard.gateSamples=5;mockBoard.gateWindow=5;
   console.log("field-setup-browser=ok");
 }
+// Project actions share the #66 sheet in every geometry state: Export is the header action (#117), the project actions
+// are the sheet's second section until #116 builds "More".
+const PROJECT_EXPORT='#header-extra [data-action="project-export"]';
+async function projectExport(page){await page.locator(PROJECT_EXPORT).click();await page.waitForSelector('.project-sheet [data-project-panel="export"]:visible');}
+// Plan #116 E2 Task 2.1: one sheet with both panels – no section click, the More panel is visible with the sheet.
+async function openProjectActions(page){await projectExport(page);await page.waitForSelector('.project-sheet [data-project-panel="project"]:visible');}
+async function projectMutation(page,action){await openProjectActions(page);await page.locator('.project-sheet [data-project-action="'+action+'"]').click();}
+async function closeProjectOptions(page){await page.keyboard.press("Escape");await page.waitForSelector(".project-sheet",{state:"detached"});}
 // Project view (#24-UI Task 8): opening never activates, activating is its own step, the project actions carry one export
 // entry and deleting stands apart. The export sheet closes by button, Escape and Back without leaving a history entry behind.
 async function testProjectView(page,browser){
@@ -1332,8 +341,8 @@ async function testProjectView(page,browser){
   page.on("pageerror",error=>errors.push(error.message));
   const savedActive=tracking.active_project_id;
   // A fresh pair of entries (library, project) so history.length counts from a known place.
-  const openProject=async id=>{await go(page,"projects",".project-list");await go(page,"projects/"+id,".map-panel");assert.strictEqual(await page.locator(".map-panel .project-actions").count(),1,"project view: one project actions section");};
-  const openExport=async lang=>{await page.locator(".project-actions").getByRole("button",{name:text(lang,"ui.project_export"),exact:true}).click();await sheet.waitFor();};
+  const openProject=async id=>{await go(page,"projects",".project-list");await go(page,"projects/"+id,".map-panel");assert.strictEqual(await page.locator(".project-action-bar").count(),0,"project view: no action bar in the page");assert.strictEqual(await page.locator(PROJECT_EXPORT).count(),1,"project view: one header export");};
+  const openExport=async lang=>{await projectExport(page);await sheet.waitFor();};
   const closeButton=lang=>sheet.getByRole("button",{name:text(lang,"ui.why_close"),exact:true});
   for(const lang of["en","de"]){
     await setLanguage(page,lang);
@@ -1342,40 +351,35 @@ async function testProjectView(page,browser){
       tracking.active_project_id="p1";
       await page.setViewportSize({width,height:width===1280?900:780});
       console.log(`project view: ${label}`);
-      await go(page,"measure",".status-project");
-      const projectRow=await page.locator(".status-project b").innerText();
+      await go(page,"measure","#view-title-action button");
+      const projectRow=await page.locator("#view-title").innerText();
       // Opening an inactive project sends nothing; the hint says so.
       let since=requestLog.length;
       await openProject("p2");
       assert.strictEqual(posts(since).filter(post=>post.action==="select_project").length,0,label+": opening does not activate");
       const activation=page.locator(".project-activation");
-      assert.strictEqual((await activation.locator("p.muted").innerText()).trim(),text(lang,"ui.project_open_not_active"),label+": hint under the activation");
+      assert.strictEqual((await activation.locator("p").innerText()).trim(),text(lang,"project.inactive").replace("{name}",tracking.projects.find(p=>p.id===tracking.active_project_id).name),label+": hint under the activation");
       // The way back is the navigation: Measure still shows the active project.
-      await page.locator('a[data-route="measure"]:visible').first().click();
-      await page.waitForSelector(".status-project");
-      assert.strictEqual(await page.locator(".status-project b").innerText(),projectRow,label+": Measure keeps the active project");
+      await clickRoot(page,"measure");
+      await page.waitForSelector("#view-title-action button");
+      assert.strictEqual(await page.locator("#view-title").innerText(),projectRow,label+": Measure keeps the active project");
       await openProject("p2");
       since=requestLog.length;
-      await activation.getByRole("button",{name:literal(lang,"Activate for measurement"),exact:true}).click();
+      assert.strictEqual(await activation.locator("button").count(),0,label+": the activation row holds no button");
+      await page.locator("#shell-action-bar").getByRole("button",{name:literal(lang,"Activate for measurement"),exact:true}).click();
       await page.waitForSelector(".project-activation .notice.ok");
       assert.deepStrictEqual(posts(since).filter(post=>post.action==="select_project").map(post=>post.project_id),["p2"],label+": one activation");
       assert.strictEqual(await hash(),"#projects/p2",label+": activating stays in the project");
       const toMeasure=page.locator('.project-activation a.btn.secondary[href="/#measure"]');
       assert.strictEqual((await toMeasure.innerText()).trim(),text(lang,"ui.go_measure"),label+": link to Measure");
       assert.strictEqual((await page.locator(".project-activation .notice.ok").innerText()).trim(),literal(lang,"Active project for field recording"));
-      // Actions: one export entry, rename, archive; the empty tools slot; delete in its own area 24 px or more below.
-      assert.strictEqual((await page.locator(".project-actions h3").innerText()).trim(),text(lang,"ui.project_actions"));
-      assert.deepStrictEqual((await page.locator(".project-action-list .btn").allInnerTexts()).map(value=>value.trim()),
-        [text(lang,"ui.project_export"),literal(lang,"Rename"),literal(lang,"Archive")],label+": project actions");
-      assert.strictEqual(await page.locator('.map-panel [data-slot="project-tools"]').count(),1,label+": tools slot");
-      assert.strictEqual(await page.locator(".map-panel .export-links, .map-panel .text-actions").count(),0,label+": no old action rows");
-      assert.strictEqual((await page.locator(".project-danger h3").innerText()).trim(),text(lang,"ui.project_danger_title"));
-      const spacing=await page.evaluate(()=>{const actions=[...document.querySelectorAll(".project-actions .btn")],last=actions[actions.length-1].getBoundingClientRect(),button=document.querySelector(".project-danger .btn"),rect=button.getBoundingClientRect();return{gap:rect.top-last.bottom,text:button.textContent.trim(),width:rect.width,height:rect.height};});
-      assert(spacing.gap>=24,`${label}: delete is ${spacing.gap}px below the last action`);
-      assert.strictEqual(spacing.text,text(lang,"ui.project_delete"));
-      assert(spacing.width>=48&&spacing.height>=48,`${label}: delete ${spacing.width}x${spacing.height}`);
+      assert.strictEqual(await page.locator("#shell-action-bar .btn").count(),0,label+": the active project has no primary action");
       assertLayout(await layoutAudit(page),label+": project view");
-      await page.locator(".project-danger .btn").click();
+      await openProjectActions(page);
+      assert.deepStrictEqual(await sheet.locator('[data-project-panel="project"] [data-project-action]').evaluateAll(nodes=>nodes.map(node=>node.dataset.projectAction)),["rename","archive","delete"],label+": project actions");
+      const spacing=await page.evaluate(()=>{const last=document.querySelector('[data-project-action="archive"]').getBoundingClientRect(),button=document.querySelector('[data-project-action="delete"]'),rect=button.getBoundingClientRect();return{gap:rect.top-last.bottom,width:rect.width,height:rect.height};});
+      assert(spacing.gap>=24,`${label}: delete is ${spacing.gap}px below archive`);assert(spacing.width>=48&&spacing.height>=48,label+": delete target");
+      await sheet.locator('[data-project-action="delete"]').click();
       await page.waitForSelector("dialog.action-sheet[open] input[name=confirm]");
       assert.strictEqual((await page.locator("dialog[open] h2").innerText()).trim(),literal(lang,"Delete project"),label+": delete asks as before");
       await page.locator("dialog[open]").getByRole("button",{name:text(lang,"action.cancel"),exact:true}).click();
@@ -1383,20 +387,14 @@ async function testProjectView(page,browser){
       // The export sheet: three formats, GeoJSON through the export flow (#46), CSV and archive as direct download links,
       // no sideways overflow at 320 px.
       await openExport(lang);
-      assert.strictEqual((await sheet.locator("h2").innerText()).trim(),text(lang,"ui.export_title"));
-      assert.strictEqual((await sheet.locator("p.muted").innerText()).trim(),text(lang,"ui.export_share_hint"));
-      const formats=await sheet.locator("[data-export-format]").evaluateAll(nodes=>nodes.map(node=>[node.dataset.exportFormat,node.querySelector("b").textContent,node.querySelector("small").textContent]));
-      assert.deepStrictEqual(formats,[["geojson",...text(lang,"ui.export_geojson").split(" – ")],["csv",...text(lang,"ui.export_csv").split(" – ")],["archive",...text(lang,"ui.export_archive").split(" – ")]],label+": formats");
-      const geojsonRow=sheet.locator('[data-export-format="geojson"]');
-      assert.strictEqual(await geojsonRow.locator(".export-flow [data-export-action=start]").count(),1,label+": GeoJSON starts the export flow");
-      assert.strictEqual((await geojsonRow.locator("[data-export-action=start]").innerText()).trim(),text(lang,"ui.export_flow_start"),label+": start label");
-      assert.strictEqual(await geojsonRow.locator(".export-flow").getAttribute("data-phase"),"idle",label+": the flow is idle");
-      assert.strictEqual(await sheet.locator('a[href*="format=geojson"]').count(),0,label+": no direct GeoJSON link");
-      assert.strictEqual(await sheet.locator('[data-export="geojson-share"]').count(),0,label+": no share before an export");
-      assert.deepStrictEqual(await sheet.locator("a[download]").evaluateAll(nodes=>nodes.map(node=>[node.dataset.export,node.getAttribute("href"),node.textContent])),
-        [["csv","/api/tracking/export?project_id=p2&format=csv",text(lang,"ui.export_download")],
-         ["archive","/api/tracking/export?project_id=p2&format=backup",text(lang,"ui.export_download")]],label+": download links");
-      const targets=await sheet.locator(".btn").evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return[r.width,r.height];}));
+      assert.strictEqual((await sheet.locator("h2:not(.kit-section-label)").innerText()).trim(),text(lang,"export.title").replace("{name}",tracking.projects.find(p=>p.id==="p2").name),label+": export names its project");
+      assert.strictEqual((await sheet.locator(".export-share-hint").innerText()).trim(),text(lang,"ui.export_share_hint"));
+      assert.deepStrictEqual(await sheet.locator("[data-export-format]").evaluateAll(nodes=>nodes.map(node=>node.dataset.exportFormat)),["geojson","csv","archive"],label+": formats");
+      assert.strictEqual(await sheet.locator(".export-flow [data-export-action=start]").count(),1,label+": one explicit export start");
+      assert.strictEqual(await sheet.locator(".export-flow").getAttribute("data-phase"),"idle",label+": the flow is idle");
+      assert.strictEqual(await sheet.locator('a[href*="format="]').count(),0,label+": files start through the shared transfer owner");
+      assert.strictEqual(await sheet.locator('[data-export-action="share"]').count(),0,label+": no share before an export");
+      const targets=await sheet.locator("button:visible").evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return[r.width,r.height];}));
       assert(targets.every(([w,hgt])=>w>=48&&hgt>=48),`${label}: export targets ${JSON.stringify(targets)}`);
       await assertSheetLayout(page,label+": export sheet");
       await closeButton(lang).click();
@@ -1412,9 +410,9 @@ async function testProjectView(page,browser){
         const freshSheet=fresh.locator("dialog.export-sheet[open]");
         for(const way of["button","escape","back"]){
           await go(fresh,"projects",".project-list");
-          await go(fresh,"projects/p1",".map-panel .project-actions");
+          await go(fresh,"projects/p1",PROJECT_EXPORT);
           const before=await fresh.evaluate(()=>history.length);
-          await fresh.locator(".project-actions").getByRole("button",{name:text(lang,"ui.project_export"),exact:true}).click();
+          await projectExport(fresh);
           await freshSheet.waitFor();
           if(way==="button")await freshSheet.getByRole("button",{name:text(lang,"ui.why_close"),exact:true}).click();
           else if(way==="escape")await fresh.keyboard.press("Escape");
@@ -1436,34 +434,35 @@ async function testProjectView(page,browser){
   await openProject("p1");
   await openExport("en");
   await page.evaluate(()=>{location.hash="device";});
-  await page.waitForSelector(".device-links");
+  await page.waitForSelector(".device-overview");
   assert.strictEqual(await page.locator("dialog[open]").count(),0,"navigation closes the export sheet");
   // A navigation right after the sheet's own history.back() (before its popstate) is not undone.
   await openProject("p1");
   await openExport("en");
   await page.evaluate(()=>document.querySelector("dialog.export-sheet").addEventListener("close",()=>{location.hash="device";}));
   await closeButton("en").click();
-  await page.waitForSelector(".device-links");
+  await page.waitForSelector(".device-overview");
   await page.waitForTimeout(500);
   assert.strictEqual(await hash(),"#device","the navigation in the back window stays");
-  assert.strictEqual(await page.locator(".device-links").count(),1,"the device overview stays");
+  assert.strictEqual(await page.locator(".device-overview").count(),1,"the device overview stays");
   await page.goBack();
   await page.waitForFunction(()=>location.hash==="#projects/p1");
   // Existing sheets close by Back as before: the rename sheet sends nothing.
-  await page.waitForSelector(".map-panel .project-actions");
+  await page.waitForSelector(PROJECT_EXPORT);
   let since=requestLog.length;
-  await page.locator(".project-action-list").getByRole("button",{name:"Rename",exact:true}).click();
+  await projectMutation(page,"rename");
   await page.waitForSelector("dialog[open] input[name=name]");
   await page.goBack();
   await sheetGone();
   assert.strictEqual(await hash(),"#projects/p1","Back closes the rename sheet in place");
   assert.strictEqual(posts(since).length,0,"a closed rename sheet sends nothing");
   // Sharing and downloading the GeoJSON file are cases of the export flow (#46, suite export).
-  // A stakeout link opens its page inside the project (WP3) without an error.
-  await page.evaluate(()=>{location.hash="projects/p1/stakeout/import";});
-  await page.waitForSelector(".stakeout-page .stakeout-import");
-  assert.strictEqual(await hash(),"#projects/p1/stakeout/import","the stakeout link stays");
+  // A stakeout import link opens the import sheet above the project's stakeout tab (#113 A2) without an error.
+  await page.evaluate(()=>{location.hash="projects/p1/import";});
+  await page.waitForSelector("dialog.stakeout-import-sheet[open] .kit-drop");
+  assert.strictEqual(await hash(),"#projects/p1/stakeout","the import link becomes the stakeout tab");
   assert.strictEqual(await page.locator("#app-main .notice.critical:visible").count(),0,"stakeout page without an error");
+  await page.keyboard.press("Escape");await page.waitForSelector("dialog.stakeout-import-sheet[open]",{state:"detached"});
   assert.deepStrictEqual(errors,[],"no page errors");
   tracking.active_project_id=savedActive;
 }
@@ -1477,9 +476,9 @@ async function testSheetHistory(page){
   live.current_quality.accepted=true;live.active_line=null;live.measurement_progress={active:false,collected:0,total:5};
   console.log("sheet history: object point -> measure sheet stays open");
   await go(page,"measure",".readiness-hero");
-  await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Object point"&&!node.disabled),null,{timeout:8000});
+  await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.dataset.action==="object-point"&&!node.disabled),null,{timeout:8000});
   const post=holdNext((path,method)=>path==="/api/tracking"&&method==="POST");
-  await page.locator(".field-actions > button",{hasText:"Object point"}).first().click();
+  await page.locator('.field-actions [data-action="object-point"]').click();
   await page.locator('dialog.asset-sheet input[name="name"]').fill("History 1");
   await page.locator("dialog.asset-sheet").getByRole("button",{name:"Save point"}).click();
   await page.waitForSelector(".measurement-sheet",{state:"attached"});
@@ -1494,7 +493,7 @@ async function testSheetHistory(page){
   await page.waitForFunction(()=>!(history.state&&history.state.rtkSheet));
   assert.strictEqual(await page.evaluate(()=>location.hash),"#measure","the measurement ends on Measure");
   console.log("sheet history: a navigation right after a sheet's own history.back() stays");
-  await page.locator(".field-actions > button",{hasText:"Object point"}).first().click();
+  await page.locator('.field-actions [data-action="object-point"]').click();
   await page.waitForSelector("dialog.asset-sheet[open]");
   await page.evaluate(()=>document.querySelector("dialog.asset-sheet").addEventListener("close",()=>{location.hash="projects";}));
   await page.locator("dialog.asset-sheet").getByRole("button",{name:"Cancel"}).click();
@@ -1504,40 +503,45 @@ async function testSheetHistory(page){
   await page.goBack();
   await page.waitForFunction(()=>location.hash==="#measure");
   console.log("sheet history: a modal's navigation is not undone");
-  await go(page,"device/connections/internet","form.configuration-layout");
+  await go(page,"device/connections/edit","form.configuration-layout");
   await page.locator('input[name="wifi_ssid"]').fill("Unsaved network");
   await page.waitForFunction(()=>document.querySelector("form.configuration-layout").dataset.dirty==="true");
-  await page.locator('a[data-route="device"]:visible').first().click();
+  await page.locator("#view-back").click();
   await page.waitForSelector("dialog[open]");
   await page.getByRole("button",{name:"Discard changes"}).click();
   await page.waitForTimeout(800);
-  assert.strictEqual(await page.evaluate(()=>location.hash),"#device","the guarded link's navigation stays");
-  await page.waitForSelector(".device-links");
+  assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections","the guarded canonical parent navigation stays");
+  await page.waitForSelector('[data-section="connections"] a[href="/#device/connections/edit/ntrip"]');
   // The modal resolved after its own back: Back returns to the form page itself, not to a left-over sheet entry.
   await page.goBack();
-  await page.waitForFunction(()=>location.hash==="#device/connections/internet");
+  await page.waitForFunction(()=>location.hash==="#device/connections/edit");
   await page.waitForSelector("form.configuration-layout");
   assert.strictEqual(await page.evaluate(()=>Boolean(history.state&&history.state.rtkSheet)),false,"no sheet entry left behind the modal");
   Object.assign(live,{current_fix:saved.fix,active_line:saved.line,measurement_progress:saved.progress});live.current_quality.accepted=saved.accepted;
 }
+// #112 A6 (mapping in acceptance/lib/field-fixture.js): the conditions disclosure of the field context column is closed below
+// 900 px; these suites read its rows like the former always open card, so the harness opens it once per mount. The closed
+// phone state itself is checked by the suite "field" (field.context-13px).
+const openFieldConditions=page=>page.context().addInitScript(()=>{new MutationObserver(()=>{for(const node of document.querySelectorAll("[data-field-slot=context] details.conditions:not([data-harness-open])")){node.dataset.harnessOpen="";node.open=true;}}).observe(document,{childList:true,subtree:true});});
 async function testCapacity(page){
   console.log("capacity: initial display");
-  const panel=page.locator(".recording-capacity");
+  // #112 A6: the capacity is a disclosure of the context column, closed below 900 px (the former compact panel).
+  const panel=page.locator("[data-field-capacity]"),capacityBox=page.locator("[data-field-slot=context] details.kit-disclosure").filter({has:panel}),summary=capacityBox.locator("summary");
   await page.setViewportSize({width:360,height:900});
   await page.waitForFunction(()=>document.querySelector(".capacity-count").textContent.includes("5,000"));
-  // Normal case (#45): title, count and meter only; the sentences of the full card stay hidden.
-  assert(await panel.evaluate(node=>node.classList.contains("compact")),"idle capacity panel must be compact");
-  assert((await panel.innerText()).includes("31 / 5,000"));
-  assert(!(await panel.innerText()).includes("points available"),"compact panel hides the remaining count");
-  assert(await panel.isVisible());
-  assert((await panel.boundingBox()).height<=120,"compact panel height "+(await panel.boundingBox()).height);
-  // The capacity panel follows the checklist (secondary information): it is reached by scrolling and must then
+  assert.strictEqual(await capacityBox.evaluate(node=>node.open),false,"idle capacity disclosure is closed on the phone");
+  assert((await summary.innerText()).includes("31 / 5,000"),"the subtitle names the count");
+  assert(!(await summary.innerText()).includes("points available"),"the closed disclosure hides the remaining count");
+  assert(await summary.isVisible());
+  assert((await summary.boundingBox()).height<=120,"capacity summary height "+(await summary.boundingBox()).height);
+  // The capacity follows the checklist (secondary information): it is reached by scrolling and must then
   // clear both the phone navigation and the action bar.
-  await panel.scrollIntoViewIfNeeded();
-  const box=await panel.boundingBox(),nav=await page.locator(".mobile-nav").boundingBox(),bar=await page.locator(".field-actions").boundingBox();
+  await summary.scrollIntoViewIfNeeded();
+  const box=await summary.boundingBox(),nav=await page.locator(".mobile-nav").boundingBox(),bar=await page.locator(".field-actions").boundingBox();
   const clear=(a,b)=>a.y+a.height<=b.y+0.5||b.y+b.height<=a.y+0.5||a.x+a.width<=b.x||b.x+b.width<=a.x;
   assert(clear(box,nav),"capacity must not sit under the phone navigation");
   assert(clear(box,bar),"capacity must not sit under the action bar");
+  await summary.click();await page.waitForFunction(()=>document.querySelector("[data-field-capacity]").closest("details").open);
   console.log("capacity: warning thresholds");
   const capacityEntry=page.locator('.feedback-item[data-key="capacity"]');
   for(const [used,level] of [[4000,"notice"],[4500,"warning"],[4900,"critical"],[5000,"full"]]){
@@ -1545,12 +549,13 @@ async function testCapacity(page){
     await page.waitForFunction(value=>document.querySelector(".capacity-count").textContent.startsWith(value),used.toLocaleString("en-US"));
     if(used<4900){
       // Levels 1-2 are quiet on the measuring screen: the full panel carries the message, no entry appears.
-      await page.waitForFunction(()=>!document.querySelector(".recording-capacity").classList.contains("compact"));
+      await page.waitForFunction(()=>!document.querySelector("[data-field-capacity] .capacity-message").hidden);
       await page.waitForTimeout(600);
       assert.strictEqual(await capacityEntry.count(),0,"a quiet threshold must not add a message on the measuring screen");
-      assert((await panel.innerText()).includes(used===4000?"Recording capacity is running low":"Archive a project soon"));
+      assert((await panel.textContent()).includes(used===4000?"Recording capacity is running low":"Archive a project soon"));
     }else{
-      await page.waitForSelector('.capture-strip .feedback-item.critical[data-key="capacity"]');
+      await page.waitForSelector('#feedback-dock .feedback-item.critical[data-key="capacity"]');
+      assert.strictEqual(await page.locator('#shell-capture .feedback-item[data-key="capacity"]').count(),0,"capacity notices use the flow host");
       assert.strictEqual(await capacityEntry.count(),1);
       await capacityEntry.locator("[data-feedback-dismiss]").click();
       assert.strictEqual(await capacityEntry.count(),0,"dismissing removes the entry");
@@ -1563,17 +568,23 @@ async function testCapacity(page){
   tracking.active_line={...live.active_line};tracking.active_project_id="p1";
   tracking.projects[0].feature_count=3500;tracking.projects[1].feature_count=1500;
   tracking.capacity=live.capacity;
-  await page.waitForFunction(()=>document.querySelector(".readiness-hero h2").textContent.includes("Recording paused"));
-  assert(await page.getByRole("button",{name:"Resume",exact:true}).isDisabled());
-  assert((await panel.innerText()).includes("Your recorded points are saved"));
+  await page.waitForFunction(()=>document.querySelector(".hero-state b").textContent.includes("Recording paused"));
+  // #112 B1: a locked button carries its reason inside, so it is found by its action and its label is checked.
+  const resume=page.locator('.field-actions [data-action="line-state"]');
+  assert.strictEqual(await resume.locator(":scope>span:not(.kit-mark)").innerText(),"Resume");
+  assert(await resume.isDisabled());
+  const lockedPrefix=require(root+"/i18n.js").dictionaries.en["measure.locked"].split("{reason}")[0],resumeWhy=await resume.locator(".kit-reason").innerText();
+  assert(resumeWhy.startsWith(lockedPrefix)&&resumeWhy.length>lockedPrefix.length,"the locked Resume names its reason: "+resumeWhy);
+  assert((await panel.textContent()).includes("Your recorded points are saved"));
   await go(page,"projects/p1",".map-workspace");
-  assert(await page.getByRole("button",{name:"Archive",exact:true}).isDisabled());
-  assert(await page.getByRole("button",{name:"Delete project",exact:true}).isDisabled());
+  await openProjectActions(page);assert(await page.locator('.project-sheet [data-project-action="archive"]').isDisabled());
+  assert(await page.locator('.project-sheet [data-project-action="delete"]').isDisabled());await closeProjectOptions(page);
   await go(page,"projects/p2",".map-workspace");
-  assert(await page.getByRole("button",{name:"Archive",exact:true}).isEnabled());
-  assert(await page.getByRole("button",{name:"Delete project",exact:true}).isEnabled());
-  await go(page,"status",".recording-capacity");
-  await page.getByRole("button",{name:"Choose project to archive",exact:true}).click();
+  await openProjectActions(page);assert(await page.locator('.project-sheet [data-project-action="archive"]').isEnabled());
+  assert(await page.locator('.project-sheet [data-project-action="delete"]').isEnabled());await closeProjectOptions(page);
+  await go(page,"measure",".readiness-hero");await page.evaluate(()=>{document.querySelector("[data-field-capacity]").closest("details").open=true;});
+  // #112 B6: the hero's state form offers the same choice; this case keeps the capacity row's button.
+  await page.locator("[data-field-capacity]").getByRole("button",{name:"Choose project to archive",exact:true}).click();
   await page.waitForSelector("dialog[open] select");
   assert.strictEqual(await page.locator('select[name="project_id"] option').count(),1);
   assert((await page.locator('select[name="project_id"]').innerText()).includes("1,500"));
@@ -1581,21 +592,21 @@ async function testCapacity(page){
   await page.waitForFunction(()=>document.querySelector(".capacity-count").textContent.startsWith("3,500"));
   assert.strictEqual(live.active_line.state,"paused");
   assert.strictEqual(live.active_line.id,"capacity-line");
-  assert(await page.getByRole("button",{name:"Resume",exact:true}).isEnabled());
-  assert((await panel.innerText()).includes("Capacity is available again"));
+  assert(await resume.isEnabled());
+  assert((await panel.textContent()).includes("Capacity is available again"));
   live.capacity={...live.capacity,writable:false};
-  await page.waitForFunction(()=>document.querySelector(".readiness-hero h2").textContent.includes("storage reserve"));
-  assert(await page.getByRole("button",{name:"Resume",exact:true}).isDisabled());
+  await page.waitForFunction(()=>document.querySelector(".hero-state b").textContent.includes("storage reserve"));
+  assert(await resume.isDisabled());
   live.capacity={...live.capacity,writable:true};
-  failLive=true;
+  mockBoard.failLive=true;
   await page.waitForFunction(()=>document.querySelector(".capacity-remaining").textContent.includes("unavailable"));
   assert.strictEqual(await page.locator(".capacity-count").innerText(),"—");
-  failLive=false;
+  mockBoard.failLive=false;
   await page.waitForFunction(()=>document.querySelector(".capacity-count").textContent.startsWith("3,500"));
   await page.evaluate(()=>RtkI18n.setLanguage("de"));
-  await page.waitForFunction(()=>document.querySelector(".recording-capacity h2").textContent===RtkI18n.v2de["Recording capacity"]);
-  assert((await panel.innerText()).includes("3.500 / 5.000"));
-  assert((await panel.innerText()).includes("1.500"));
+  await page.waitForFunction(()=>document.querySelector("[data-field-capacity] h2").textContent===RtkI18n.v2de["Recording capacity"]);
+  assert((await panel.textContent()).includes("3.500 / 5.000"));
+  assert((await panel.textContent()).includes("1.500"));
   for(const width of [320,360,1280]){
     await page.setViewportSize({width,height:900});
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`capacity overflow at ${width}`);
@@ -1612,53 +623,46 @@ async function testCorrectionsCause(page){
   const net=(state,config,code,extra)=>({ntrip_state:state,ntrip_config:config,last_ntrip_error_code:code,access_state:"connected",...extra});
   const ERROR=en["ntrip_error.timeout"];
   const CASES=[
-    {key:"parked",id:"parked",mark:"×",short:"NTRIP stopped",action:"Check NTRIP settings",hash:"#device/connections/internet",network:net("backoff","ready","retries_exhausted"),
+    {key:"parked",id:"parked",mark:"×",short:"NTRIP stopped",action:"Check NTRIP settings",hash:"#device/connections/edit",network:net("backoff","ready","retries_exhausted"),
       text:"NTRIP stopped after repeated failures – it starts again when the caster settings change, the device restarts or Wi-Fi reconnects"},
-    {key:"off",id:"switched_off",mark:"⊘",short:"NTRIP off",action:"Open NTRIP settings",hash:"#device/connections/internet",network:net("disabled","switched_off",null),
+    {key:"off",id:"switched_off",mark:"⊘",short:"NTRIP off",action:"Open NTRIP settings",hash:"#device/connections/edit",network:net("disabled","switched_off",null),
       text:"NTRIP switched off – no correction data via NTRIP"},
-    {key:"incomplete",id:"incomplete",mark:"!",short:"NTRIP not set up",action:"Set up NTRIP",hash:"#device/connections/internet",network:net("disabled","incomplete",null),
+    {key:"incomplete",id:"incomplete",mark:"!",short:"NTRIP not set up",action:"Set up NTRIP",hash:"#device/connections/edit",network:net("disabled","incomplete",null),
       text:"NTRIP is on, but no caster with host and mountpoint is configured"},
     {key:"unavailable",id:"unavailable",mark:"!",short:"NTRIP inactive",action:"Open diagnostics",hash:"#device/diagnostics",network:net("disabled",null,null),
       text:en["ui.corrections_unavailable"],deText:deDict["ui.corrections_unavailable"]},
-    {key:"waiting_wifi",id:"waiting_wifi",mark:"!",short:"NTRIP waits for Wi-Fi",action:"Check Wi-Fi",hash:"#device/connections/internet",network:net("waiting_wifi","ready",null),
+    {key:"waiting_wifi",id:"waiting_wifi",mark:"!",short:"NTRIP waits for Wi-Fi",action:"Check Wi-Fi",hash:"#device/connections/edit",network:net("waiting_wifi","ready",null),
       text:"Waiting for Wi-Fi before connecting to the caster"},
-    {key:"auth",id:"auth_error",mark:"×",short:"NTRIP login refused",action:"Check NTRIP settings",hash:"#device/connections/internet",network:net("auth_error","ready","auth_error"),
+    {key:"auth",id:"auth_error",mark:"×",short:"NTRIP login refused",action:"Check NTRIP settings",hash:"#device/connections/edit",network:net("auth_error","ready","auth_error"),
       text:"The caster refuses the NTRIP user or password"},
-    {key:"mount",id:"mount_error",mark:"×",short:"NTRIP mountpoint missing",action:"Check NTRIP settings",hash:"#device/connections/internet",network:net("mount_error","ready","mount_error"),
+    {key:"mount",id:"mount_error",mark:"×",short:"NTRIP mountpoint missing",action:"Check NTRIP settings",hash:"#device/connections/edit",network:net("mount_error","ready","mount_error"),
       text:"The caster does not offer this mountpoint"},
-    {key:"failed",id:"connection_error",mark:"×",short:"NTRIP error",action:"Check NTRIP settings",hash:"#device/connections/internet",network:net("backoff","ready","timeout"),
+    {key:"failed",id:"connection_error",mark:"×",short:"NTRIP error",action:"Check NTRIP settings",hash:"#device/connections/edit",network:net("backoff","ready","timeout"),
       text:"Caster connection failed ("+ERROR+") – the device retries automatically"},
-    {key:"reconnecting",id:"connection_error",mark:"!",short:"NTRIP reconnecting",action:"Check NTRIP settings",hash:"#device/connections/internet",network:net("connecting","ready","timeout"),
+    {key:"reconnecting",id:"connection_error",mark:"!",short:"NTRIP reconnecting",action:"Check NTRIP settings",hash:"#device/connections/edit",network:net("connecting","ready","timeout"),
       text:"Connecting to the caster again after: "+ERROR}];
   const NONE=[["connecting without a code",net("connecting","ready",null)],["streaming",net("streaming","ready",null)],["streaming with an old code",net("streaming","ready","timeout")]];
   const ACTION_KEY={"Check NTRIP settings":"check_ntrip","Open NTRIP settings":"open_ntrip","Set up NTRIP":"setup","Open diagnostics":"diagnostics","Check Wi-Fi":"wifi"};
   const LINE={id:"l7",name:"Field route",state:"recording",recording_mode:"route",vertex_count:12,length_m:8.5,recording_sec:30};
-  const clickBar=name=>page.evaluate(name=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent===name);if(!button)throw new Error("bar button "+name+" missing");button.click();},name);
-  const view=async()=>{const got=await rawView();assert(got,"the .measure-help card is missing from the measuring screen");return got;};
-  const rawView=()=>page.evaluate(()=>{const card=document.querySelector(".measure-help");if(!card)return null;const line=card.querySelector(".cause-line"),pill=document.querySelector("#live-state"),
-    start=document.querySelector(".field-actions > button"),diag=document.querySelector('[data-gate="corrections"] .condition-diagnostic span:last-child'),symbol=card.querySelector(".cause-symbol");
-    return{hidden:card.hidden,cause:card.dataset.cause,mark:symbol&&symbol.textContent,markHidden:symbol&&symbol.getAttribute("aria-hidden"),text:line&&line.querySelector(".cause-text")&&line.querySelector(".cause-text").textContent,
-      lineText:line&&line.textContent,buttons:[...card.querySelectorAll("button")].map(button=>button.textContent),small:pill.querySelector("small").textContent,title:pill.title,aria:pill.getAttribute("aria-label"),
-      hero:document.querySelector(".readiness-hero").className,diag:diag&&diag.textContent,start:start&&{text:start.textContent,disabled:start.disabled},
-      afterHero:document.querySelector(".readiness-hero").nextElementSibling===card};});
+  const clickBar=name=>clickMeasureAction(page,name);
+  const view=()=>page.evaluate(()=>{const row=document.querySelector('[data-gate="corrections"]'),diag=row.querySelector('.condition-diagnostic'),pill=document.querySelector('#live-state'),start=document.querySelector('[data-action="start-line"]');return{text:diag.querySelector('span:last-child').textContent,mark:diag.querySelector('.kit-mark').dataset.state,markLabel:diag.querySelector('svg').getAttribute('aria-label'),small:pill.querySelector('.pill-value').textContent,title:pill.title,aria:pill.getAttribute('aria-label'),hero:document.querySelector('.readiness-hero').className,diag:diag.querySelector('span:last-child').textContent,start:start&&{text:start.innerText,disabled:start.disabled},quality:!!row.closest('.conditions')};});
   const expected=(c,lang)=>lang==="en"?{short:c.short,text:c.text,action:c.action}:{short:deDict["ui.cause_"+c.key+"_short"],
     text:c.deText||deDict["ui.cause_"+c.key+"_text"].replace("{error}",deDict["ntrip_error.timeout"]),action:deDict["ui.cause_action_"+ACTION_KEY[c.action]]};
   const check=async(c,lang)=>{
-    live.network=c.network;await nextPoll();
+    live.network=c.network;live.link={...(live.link||{}),corrections:c.id==="switched_off"?"off":"ok"};await nextPoll();
     const want=expected(c,lang),got=await view();
-    assert.strictEqual(got.hidden,false,`${c.key} ${lang}: card visible`);
-    assert.strictEqual(got.cause,c.id,`${c.key} ${lang}: cause id`);
+    assert(got.quality,`${c.key} ${lang}: cause remains in the quality diagnostic`);
     assert.strictEqual(got.text,want.text,`${c.key} ${lang}: text`);
-    assert.strictEqual(got.mark,c.mark,`${c.key} ${lang}: symbol`);
-    assert.strictEqual(got.markHidden,"true",`${c.key} ${lang}: symbol is decoration`);
-    assert.deepStrictEqual(got.buttons,[want.action],`${c.key} ${lang}: action`);
-    assert(got.small.startsWith(lang==="en"?"Live · ":deDict["ui.link_live"]+" · "),`${c.key} ${lang}: pill starts with the link word "${got.small}"`);
-    assert(got.small.includes(want.short),`${c.key} ${lang}: pill token "${want.short}" in "${got.small}"`);
+    assert.strictEqual(got.mark,c.mark==="×"?"fail":"warn",`${c.key} ${lang}: native state mark`);
+    assert(got.markLabel,`${c.key} ${lang}: native symbol has localized state words`);
+    // #110 (R-10 Q2): the visible line is fix + correction age; link word and cause live in title and accessible name.
+    assert(/( s|—)$/.test(got.small)&&!got.small.includes(want.short),`${c.key} ${lang}: visible pill line "${got.small}"`);
+    assert(got.aria.includes(lang==="en"?"Live":deDict["ui.link_live"]),`${c.key} ${lang}: link word in the pill name "${got.aria}"`);
     assert(got.title.includes(want.text)&&got.aria.includes(want.text),`${c.key} ${lang}: pill title and label carry the text`);
     assert.strictEqual(got.diag,want.text,`${c.key} ${lang}: checklist row`);
     assert(/\bready\b/.test(got.hero),`${c.key} ${lang}: the gate stays open ("${got.hero}")`);
     assert(got.start&&!got.start.disabled,`${c.key} ${lang}: the start action stays usable`);
-    assert(got.afterHero,`${c.key} ${lang}: card directly after the hero`);
+    assert(got.quality,`${c.key} ${lang}: cause is owned by the quality card`);
   };
   try{
     await page.setViewportSize({width:360,height:800});
@@ -1670,42 +674,46 @@ async function testCorrectionsCause(page){
     console.log("feedback: cause matrix #30");
     live.network=net("streaming","ready",null);await nextPoll();
     let idle=await view();
-    assert.strictEqual(idle.hidden,true,"streaming: no card");
-    assert(!/NTRIP/.test(idle.small),"streaming: no token "+idle.small);
+    assert(!idle.text.includes("NTRIP"),"streaming: no cause diagnostic");
+    assert(!/NTRIP/.test(idle.aria),"streaming: no cause in the pill name "+idle.aria);
     assert.strictEqual((await view()).start.text,"Start line");
     for(const c of CASES)await check(c,"en");
     for(const [name,network] of NONE){live.network=network;await nextPoll();idle=await view();
-      assert.strictEqual(idle.hidden,true,name+": no card");assert.strictEqual(idle.cause,"",name+": empty cause");
-      assert(!/NTRIP/.test(idle.small),name+": no token "+idle.small);assert(/\bready\b/.test(idle.hero));}
+      assert(!idle.text.includes("NTRIP"),name+": no cause diagnostic");
+      assert(!/NTRIP/.test(idle.aria),name+": no cause in the pill name "+idle.aria);assert(/\bready\b/.test(idle.hero));}
     // A Wi-Fi error is a separate part of the waiting text.
     live.network=net("waiting_wifi","ready",null,{last_wifi_error:"access_point_not_found"});await nextPoll();
     assert.strictEqual((await view()).text,CASES[4].text+" · Hotspot not found");
     console.log("feedback: cause actions #30");
     for(const c of [CASES[1],CASES[3],CASES[4],CASES[0]]){
-      await go(page,"status",".readiness-hero");
-      live.network=c.network;await nextPoll();
-      await page.locator(".measure-help").getByRole("button",{name:c.action,exact:true}).click();
-      await page.waitForFunction(hash=>location.hash===hash,c.hash);
+      await go(page,"measure",".readiness-hero");
+      live.network=c.network;live.link={...(live.link||{}),corrections:c.id==="switched_off"?"off":"ok"};await nextPoll();
+      // #112 B2: every cause, switched off included, goes through the gate card's "Why not?" disclosure; a corrections cause
+      // opens the RTCM tab of the diagnostics (R-120 Q9).
+      const why=".readiness-hero details.kit-disclosure",target=c.hash==="#device/diagnostics"?"#device/diagnostics/rtcm":c.hash;
+      await page.locator(why+">summary").click();await page.waitForSelector(why+"[open]");assert.strictEqual(await page.locator("dialog[open]").count(),0,c.key+": Why opens in place");
+      await page.locator(why).getByRole("button",{name:c.hash==="#device/diagnostics"?"Open diagnostics":en["field.why_connections"],exact:true}).click();
+      await page.waitForFunction(hash=>location.hash===hash,target);
     }
-    await go(page,"status",".readiness-hero");
+    await go(page,"measure",".readiness-hero");
     console.log("feedback: cause while recording and paused #30");
     for(const state of ["recording","paused"]){
       live.active_line=Object.assign({},LINE,{state});live.network=CASES[0].network;await nextPoll();
       const got=await view();
-      assert.strictEqual(got.hidden,false,state+": card visible");assert.strictEqual(got.cause,"parked");
-      assert(got.small.includes("NTRIP stopped"),state+": token in the pill "+got.small);
+      assert.strictEqual(got.text,CASES[0].text,state+": actual stopped cause visible");
+      assert(got.aria.includes("NTRIP stopped"),state+": cause in the pill name "+got.aria);
     }
     live.active_line=null;
     console.log("feedback: cause in the measurement sheet #30");
-    live.active_line=Object.assign({},LINE);live.network=CASES[1].network;captureState={epoch:"a1b2c3d4",stack:[],order:40};actionAnswers={};
+    live.active_line=Object.assign({},LINE);live.network=CASES[1].network;mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};mockBoard.actionAnswers={};
     await nextPoll();
-    actionAnswers.add_vertex={delay:12000,cancelable:true};
+    mockBoard.actionAnswers.add_vertex={delay:12000,cancelable:true};
     await clickBar("Add line point");
     await page.locator(".measurement-sheet[open]").waitFor();
     await page.waitForFunction(()=>document.querySelector(".measurement-cause")&&!document.querySelector(".measurement-cause").hidden,null,{timeout:1500});
     await page.waitForTimeout(400);
     const liveBefore=await page.evaluate(()=>window.__liveFetches.length);
-    const cause=()=>page.evaluate(()=>{const node=document.querySelector(".measurement-cause");return{hidden:node.hidden,text:node.textContent,afterState:node.previousElementSibling.classList.contains("measurement-state")};});
+    const cause=()=>page.evaluate(()=>{const node=document.querySelector(".measurement-cause");return{hidden:node.hidden,text:node.textContent,afterState:node.compareDocumentPosition(document.querySelector("dialog.measuring-sheet .measurement-state"))===Node.DOCUMENT_POSITION_PRECEDING};});
     assert.deepStrictEqual(await cause(),{hidden:false,text:CASES[1].text,afterState:true},"sheet: switched off");
     for(const [name,network,text] of [["reactivated",net("connecting","ready",null),""],["login refused",CASES[5].network,CASES[5].text],["parked",CASES[0].network,CASES[0].text]]){
       live.network=network;const started=Date.now();
@@ -1717,10 +725,10 @@ async function testCorrectionsCause(page){
     assert.strictEqual(await page.evaluate(()=>window.__liveFetches.length),liveBefore,"no /api/ui/live request while the measurement runs");
     await page.locator(".measurement-sheet").getByRole("button",{name:"Cancel measurement"}).click();
     await page.waitForFunction(()=>!document.querySelector(".measurement-sheet"),null,{timeout:4000});
-    captureState=null;actionAnswers={};live.active_line=null;
+    mockBoard.captureState=null;mockBoard.actionAnswers={};live.active_line=null;
     await page.evaluate(()=>{for(const button of document.querySelectorAll(".capture-strip [data-feedback-dismiss]"))button.click();});
     console.log("feedback: cause reactivation #30");
-    await go(page,"status",".readiness-hero");
+    await go(page,"measure",".readiness-hero");
     live.network=net("streaming","ready",null);await nextPoll();
     await page.evaluate(()=>{window.__causeLive=[];const node=document.getElementById("rtk-feedback-live");
       new MutationObserver(()=>window.__causeLive.push(node.textContent)).observe(node,{childList:true,characterData:true,subtree:true});});
@@ -1728,33 +736,34 @@ async function testCorrectionsCause(page){
     assert.deepStrictEqual(await page.evaluate(()=>window.__causeLive),[CASES[1].text],"the new cause is announced once, polls repeat nothing");
     live.network=net("connecting","ready",null);await nextPoll();
     idle=await view();
-    assert.strictEqual(idle.hidden,true,"reactivated: card gone");assert(!/NTRIP/.test(idle.small),"reactivated: token gone "+idle.small);
+    assert(!idle.text.includes("NTRIP"),"reactivated: cause diagnostic gone");assert(!/NTRIP/.test(idle.aria),"reactivated: cause gone from the pill name "+idle.aria);
     live.network=net("streaming","ready",null);await nextPoll();
     assert.deepStrictEqual(await page.evaluate(()=>window.__causeLive),[CASES[1].text],"no announcement for a cause that went away");
     console.log("feedback: cause widths #30");
     for(const lang of ["en","de"]){
       live.network=CASES[0].network;
       await page.evaluate(value=>{localStorage["rtk-language"]=value;location.hash="status";},lang);
-      await page.reload();await page.waitForSelector(".measure-help:not([hidden])");
+      await page.reload();await page.waitForSelector(".conditions",{state:"attached"});
       for(const width of [320,360,390,480,1280]){
         await page.setViewportSize({width,height:800});await page.waitForTimeout(150);
-        const m=await page.evaluate(()=>{const card=document.querySelector(".measure-help"),button=card.querySelector("button"),bar=document.querySelector(".field-actions").getBoundingClientRect(),
-          small=document.querySelector("#live-state small"),text=small.textContent,range=document.createRange();range.setStart(small.firstChild,0);range.setEnd(small.firstChild,text.split(" · ")[0].length);
-          const word=range.getBoundingClientRect(),box=card.getBoundingClientRect(),b=button.getBoundingClientRect();
+        const m=await page.evaluate(()=>{const card=document.querySelector(".conditions"),button=document.querySelector("#live-state"),bar=document.querySelector(".field-actions").getBoundingClientRect(),
+          label=document.querySelector("#live-state b"),range=document.createRange();range.selectNodeContents(label);
+          // The text bounds of the fix label against the pill's content edge (padding excluded) and the label's own overflow.
+          const word=range.getBoundingClientRect(),box=card.getBoundingClientRect(),b=button.getBoundingClientRect(),inner=b.right-parseFloat(getComputedStyle(button).paddingRight)-parseFloat(getComputedStyle(button).borderRightWidth);
           return{overflow:document.documentElement.scrollWidth>innerWidth,cardOverflow:card.scrollWidth>card.clientWidth+1,right:box.right,innerWidth,buttonHeight:b.height,buttonRight:b.right,
-            barTop:bar.top,barBottom:bar.bottom,innerHeight,wordWidth:word.width,wordRight:word.right,smallRight:small.getBoundingClientRect().right};});
+            barTop:bar.top,barBottom:bar.bottom,innerHeight,wordWidth:word.width,wordRight:word.right,smallRight:inner,labelOverflow:label.scrollWidth>label.clientWidth};});
         const label=`${lang} ${width}`;
         assert(!m.overflow,label+": no horizontal page overflow");assert(!m.cardOverflow,label+": card content fits");
-        assert(m.right<=m.innerWidth+0.5&&m.buttonRight<=m.right+0.5,label+": card and action inside the viewport");
+        assert(m.right<=m.innerWidth+0.5&&m.buttonRight<=m.innerWidth+0.5,label+": card and action inside the viewport");
         assert(m.buttonHeight>=47.5,label+": action height "+m.buttonHeight);
         assert(m.barTop>=0&&m.barBottom<=m.innerHeight+0.5,label+": action bar inside the viewport");
-        assert(m.wordWidth>0&&m.wordRight<=m.smallRight+0.5,label+": the link word of the pill is not clipped");
+        assert(m.wordWidth>0&&m.wordRight<=m.smallRight+0.5&&!m.labelOverflow,label+": the fix label of the pill is not clipped (#110: the link word moved to title and aria-label) "+JSON.stringify(m));
         if(process.env.RTK_SHOT_DIR&&(width===320||width===1280))await page.screenshot({path:`${process.env.RTK_SHOT_DIR}/cause-${lang}-${width}.png`});
       }
       if(lang==="de")for(const c of CASES)await check(c,"de");
     }
   }finally{
-    captureState=null;actionAnswers={};live.network=saved.network;if(saved.network===undefined)delete live.network;
+    mockBoard.captureState=null;mockBoard.actionAnswers={};live.network=saved.network;if(saved.network===undefined)delete live.network;
     live.current_fix=saved.fix;live.current_quality.accepted=saved.accepted;clearVerdict();live.active_line=saved.line;live.measurement_progress=saved.progress;
     live.active_project=saved.project;if(saved.undo===undefined)delete live.undo_candidate;else live.undo_candidate=saved.undo;
     await page.setViewportSize({width:360,height:800});
@@ -1775,85 +784,95 @@ async function testWhyNot(page){
     live.current_quality=saved.quality;live.current_quality.accepted=reasons.length===0;setVerdict(reasons);
     live.gnss_accuracy={state:"receiving",attempts:0};live.network=network;
   };
-  const labelRe=new RegExp("^("+[en,deDict].map(dict=>dict["ui.why_open"].replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("|")+")$");
-  const button=()=>page.locator(".measure-help").getByRole("button",{name:labelRe});
-  const sheet=page.locator("dialog.why-sheet");
-  const steps=()=>page.evaluate(()=>[...document.querySelectorAll("dialog.why-sheet li.why-step")].map(item=>({step:item.dataset.step,state:item.dataset.state,
-    current:item.getAttribute("aria-current"),cause:item.classList.contains("cause"),text:item.textContent,buttons:[...item.querySelectorAll("button")].map(node=>node.textContent),
-    mark:item.querySelector(".why-mark").textContent,markHidden:item.querySelector(".why-mark").getAttribute("aria-hidden")})));
+  // #112 B2: "Why not?" is one disclosure on the gate card (W); the pill opens the same disclosure in place. The hero has no
+  // button outside W's body, the bar has no Why button.
+  const W=".readiness-hero details.kit-disclosure";
+  const pill=()=>page.locator("#live-state");
+  const whyEntry=async label=>{
+    assert.strictEqual(await pill().count(),1,label+": one pill");assert(await pill().isVisible(),label+": the pill is visible");
+    assert.strictEqual(await page.locator(".readiness-hero").count(),1,label+": the hero is there");
+    assert.strictEqual(await page.locator(W).count(),1,label+": one Why disclosure on the gate card");
+    assert(await page.locator(W+">summary").isVisible(),label+": its summary is visible");
+    assert.strictEqual(await page.locator(".readiness-hero button").evaluateAll(nodes=>nodes.filter(node=>!node.closest(".kit-disclosure-body")).length),0,label+": no other button in the hero");
+    const bar=await page.evaluate(()=>{const node=document.querySelector(".field-actions");return node&&[...node.querySelectorAll("button")].map(item=>item.textContent);});
+    assert(bar&&bar.length>0,label+": the bar has its actions "+JSON.stringify(bar));
+    assert(!bar.some(text=>text===en["shell.why"]||text===deDict["shell.why"]),label+": no Why button in the bar "+JSON.stringify(bar));
+  };
+  const sheet=page.locator(W);
+  const steps=()=>page.evaluate(()=>[...document.querySelectorAll(".readiness-hero details.kit-disclosure .kit-steps li")].map((item,index)=>{const mark=item.querySelector(".kit-mark"),state=mark.dataset.state;return{step:["app","receiver","wifi","caster","corrections","accuracy"][index],state:state==="na"?"unknown":state,current:item.getAttribute("aria-current"),cause:!!item.querySelector("small:not([hidden])"),text:item.textContent,mark:state,markLabel:mark.querySelector("svg").getAttribute("aria-label")};}));
   const causeOf=async()=>(await steps()).filter(item=>item.current==="step").map(item=>item.step);
-  const waitCause=(step,why)=>page.waitForFunction(step=>{const node=document.querySelector('dialog.why-sheet li.why-step[aria-current="step"]');return node&&node.dataset.step===step;},step,{timeout:2500})
+  const waitCause=(step,why)=>page.waitForFunction(step=>{const node=document.querySelector('.readiness-hero details.kit-disclosure .kit-steps li[aria-current="step"]');return node&&[...node.parentElement.children].indexOf(node)===["app","receiver","wifi","caster","corrections","accuracy"].indexOf(step);},step,{timeout:2500})
     .catch(async()=>assert.fail(`${why}: expected the cause at ${step}, got ${JSON.stringify(await steps())}`));
-  const open=async()=>{await button().click();await sheet.waitFor({state:"visible"});};
+  const open=async()=>{await page.locator(W+">summary").click();await page.waitForSelector(W+"[open]");};
+  const close=async()=>{await page.locator(W+">summary").click();await page.waitForSelector(W+"[open]",{state:"detached"});};
   try{
     await page.setViewportSize({width:360,height:800});
     await setLanguage(page,"en");
     live.active_line=null;live.measurement_progress={active:false,collected:0,total:5};delete live.tracking_startup;
-    console.log("feedback: why-not sheet #21c");
-    // Projects before Measure, so the history check after the sheet action has a known predecessor.
+    console.log("feedback: why-not disclosure #21c");
+    // Projects before Measure, so the history check after the disclosure's jump has a known predecessor.
     await go(page,"projects",".project-list");
     await go(page,"measure",".readiness-hero");
     // Switched off NTRIP behind a rejected gate: the cause is the caster, the accuracy step fails as well.
     setGate(["rtk_fixed_required"],net("disabled","switched_off",null));await nextPoll();
-    assert.strictEqual(await button().count(),1,"the button is on the measuring screen");
-    assert(await button().isVisible(),"the button is visible while the gate blocks");
+    await whyEntry("blocked gate");
     await open();
     let list=await steps();
     assert.deepStrictEqual(list.map(item=>item.step),["app","receiver","wifi","caster","corrections","accuracy"],"six steps in order");
     assert.deepStrictEqual(list.map(item=>item.state),["ok","ok","ok","off","off","fail"],"states "+JSON.stringify(list));
-    assert.deepStrictEqual(await causeOf(),["caster"],"exactly one step is the cause");
-    assert(list[3].cause&&!list[5].cause,"only the cause carries the class");
-    assert.deepStrictEqual(list.map(item=>item.mark),["✓","✓","✓","⊘","⊘","×"],"marks");
-    assert(list.every(item=>item.markHidden==="true"),"marks are decoration");
+    assert.deepStrictEqual(await causeOf(),["accuracy"],"only the first red step is the cause; off is neutral");
+    assert(!list[3].cause&&list[5].cause,"only the first failing step carries Cause");
+    assert.deepStrictEqual(list.map(item=>item.mark),["ok","ok","ok","off","off","fail"],"Kit marks");
+    assert(list.every(item=>item.markLabel&&item.markLabel.length),"every SVG state cue is named");
     assert(list[3].text.includes(en["ui.cause_off_text"]),"caster text: "+list[3].text);
     assert(list[5].text.includes("RTK FIXED"),"accuracy text names the fix reason: "+list[5].text);
-    assert.deepStrictEqual(list[3].buttons,["Open NTRIP settings"],"the caster step offers its action");
-    assert.strictEqual(await sheet.getAttribute("aria-labelledby"),"why-title","the sheet is labelled");
-    assert.strictEqual(await sheet.locator("h2#why-title").innerText(),en["ui.why_title"]);
-    await sheet.getByRole("button",{name:"Open NTRIP settings",exact:true}).click();
-    await page.waitForFunction(()=>location.hash==="#device/connections/internet"&&!document.querySelector("dialog.why-sheet"),null,{timeout:3000});
-    // The closed sheet leaves no history entry behind: Back returns to Measure, a second Back to the page before it.
-    await page.waitForSelector('[data-group="internet"] .configuration-layout');
-    assert.strictEqual(await page.evaluate(()=>Boolean(history.state&&history.state.rtkSheet)),false,"the sheet action lands on an untagged entry");
-    await page.goBack();
-    await page.waitForFunction(()=>location.hash==="#measure");
-    await page.waitForSelector(".readiness-hero");
+    assert.strictEqual(await sheet.getByRole("button",{name:en["field.why_connections"],exact:true}).count(),1,"connections destination remains available");
+    assert.deepStrictEqual(await page.locator(W+">summary").evaluate(node=>[node.querySelector("b").textContent,node.querySelector("small").textContent]),[en["shell.why"],en["kit.cause"]+": "+en["ui.why_step_accuracy"]],"the summary names the cause's step, not its reason");
+    assert.strictEqual(await page.locator("dialog[open]").count(),0,"no sheet");
+    await sheet.getByRole("button",{name:en["field.why_connections"],exact:true}).click();
+    await page.waitForFunction(()=>location.hash==="#device/connections/edit"&&!document.querySelector(".readiness-hero"),null,{timeout:3000});
+    // The disclosure writes no history entry: Back returns to Measure (closed), a second Back to the page before it.
+    await page.waitForSelector('form.configuration-layout');
+    assert.strictEqual(await page.evaluate(()=>Boolean(history.state&&history.state.rtkSheet)),false,"the jump lands on an untagged entry");
+    await page.goBack();await page.waitForFunction(()=>location.hash==="#measure");await page.waitForSelector(".readiness-hero");
+    assert.strictEqual(await page.locator(W+"[open]").count(),0,"Back returns to Measure with Why closed");
     await page.goBack({timeout:5000}).catch(()=>null);
     await page.waitForFunction(()=>location.hash==="#projects",null,{timeout:3000})
-      .catch(async()=>assert.fail("the second Back after the sheet action stays on "+await page.evaluate(()=>location.hash)+" (closed sheet left a history entry)"));
+      .catch(async()=>assert.fail("the second Back after the jump stays on "+await page.evaluate(()=>location.hash)+" (Why left a history entry)"));
     await page.waitForSelector(".project-list");
-    // A live gate change moves the cause while the sheet is open (store subscription, no extra poll).
-    await go(page,"status",".readiness-hero");
+    // A live gate change moves the cause while the disclosure is open (every packet, no extra poll).
+    await go(page,"measure",".readiness-hero");
     setGate(["hdop_too_high"],net("streaming","ready",null));await nextPoll();
+    await whyEntry("hdop");
     await open();
     await waitCause("receiver","hdop");
-    const reason=await page.locator('.condition[data-gate="satellites"] .condition-reason').first().innerText();
+    const reason=await page.locator('.condition[data-gate="satellites"] .condition-reason').first().textContent();
     list=await steps();
     assert(reason.length>0&&list[1].text.includes(reason),`receiver step carries the gate reason "${reason}": ${list[1].text}`);
     assert.deepStrictEqual(list.map(item=>item.state),["ok","fail","ok","ok","ok","ok"],"hdop states");
-    assert.deepStrictEqual(list[3].buttons,[],"no action without a cause");
+    assert.strictEqual(await sheet.getByRole("button",{name:en["field.why_connections"],exact:true}).count(),1,"explicit connection action does not disappear when cause moves");
     setGate(["corrections_too_old"],net("streaming","ready",null));
     await waitCause("corrections","corrections too old");
     setGate(["rtk_fixed_required"],net("streaming","ready",null));
     await waitCause("accuracy","fix");
     setGate([],net("streaming","ready",null));
-    await page.waitForFunction(()=>[...document.querySelectorAll("dialog.why-sheet li.why-step")].every(item=>item.dataset.state==="ok"),null,{timeout:2500})
+    await page.waitForFunction(()=>[...document.querySelectorAll(".readiness-hero details.kit-disclosure .kit-steps li")].every(item=>item.querySelector(".kit-mark").dataset.state==="ok"),null,{timeout:2500})
       .catch(async()=>assert.fail("all steps ok with an open gate: "+JSON.stringify(await steps())));
     assert.deepStrictEqual(await causeOf(),[],"no cause when everything is fine");
     // #21d: without a correction age the corrections step is unknown, never the cause.
     live.current_fix=Object.assign({},live.current_fix,{correction_age_sec:null,fix_seq:(live.current_fix.fix_seq||0)+1});
-    await page.waitForFunction(()=>document.querySelector('dialog.why-sheet li.why-step[data-step="corrections"]').dataset.state==="unknown",null,{timeout:2500})
+    await page.waitForFunction(()=>document.querySelectorAll('.readiness-hero details.kit-disclosure .kit-steps li')[4].querySelector('.kit-mark').dataset.state==="na",null,{timeout:2500})
       .catch(async()=>assert.fail("unknown correction age: "+JSON.stringify(await steps())));
     assert.deepStrictEqual((await steps()).map(item=>item.state),["ok","ok","ok","ok","unknown","ok"],"unknown correction age states");
     assert.deepStrictEqual(await causeOf(),[],"an unknown correction age is no cause");
     live.current_fix=Object.assign({},live.current_fix,{correction_age_sec:1.2,fix_seq:(live.current_fix.fix_seq||0)+1});
-    await page.keyboard.press("Escape");
-    await sheet.waitFor({state:"detached"});
-    // The sheet follows the transport: lost within the ticker second, ok again with the first fresh answer.
+    await close();
+    // The disclosure follows the transport: lost within the ticker second, ok again with the first fresh answer.
     setGate(["hdop_too_high"],net("streaming","ready",null));await nextPoll();
+    await whyEntry("hdop");
     await open();
     await waitCause("receiver","before the loss");
-    blockLive();
+    const last=holdNext(path=>path==="/api/ui/live");await last.arrived;blockLive();const delivery=page.waitForResponse(response=>response.url().endsWith("/api/ui/live")&&response.status()===200);last.release();await (await delivery).finished();await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     try{
       await shiftClock(11000);
       await waitCause("app","loss");
@@ -1861,54 +880,58 @@ async function testWhyNot(page){
       assert.deepStrictEqual(list.map(item=>item.state),["fail","unknown","unknown","unknown","unknown","unknown"],"lost states "+JSON.stringify(list));
       assert(list[0].text.includes(en["ui.live_lost_title"].replace(" for {seconds} s","")),"app text: "+list[0].text);
       assert(list.slice(1).every(item=>item.text.includes(en["ui.why_no_data"])),"no data text");
-      assert.deepStrictEqual(list.slice(1).map(item=>item.mark),["–","–","–","–","–"],"unknown marks");
-    }finally{releaseLive();}
+      assert.deepStrictEqual(list.slice(1).map(item=>item.mark),["na","na","na","na","na"],"unknown native marks plus explicit question text");
+    }finally{mockBoard.releaseLive();}
     await waitCause("receiver","after the loss");
     list=await steps();
     assert.strictEqual(list[0].state,"ok","app step ok again");
-    await page.keyboard.press("Escape");await sheet.waitFor({state:"detached"});
+    await close();
     // A missing device verdict is a waiting state and the cause (r2-8).
     setGate([],net("streaming","ready",null));live.current_quality=null;await nextPoll();
-    assert(await button().isVisible(),"the button shows while the verdict is missing");
+    await whyEntry("missing verdict");
     await open();
-    await waitCause("accuracy","missing verdict");
+    await page.waitForFunction(()=>document.querySelectorAll(".readiness-hero details.kit-disclosure .kit-steps li")[5].querySelector(".kit-mark").dataset.state==="warn");assert.deepStrictEqual(await causeOf(),[],"missing verdict remains waiting, never a fabricated red cause");
     list=await steps();
     assert.strictEqual(list[5].state,"warn");
     assert(list[5].text.includes(en["gate.no_verdict"]),"waiting text: "+list[5].text);
-    await page.keyboard.press("Escape");await sheet.waitFor({state:"detached"});
-    // Gate open: the button and the card are hidden.
+    await close();
+    // Gate open: the same disclosure says all conditions are met; the page offers no Why button of its own.
     setGate([],net("streaming","ready",null));await nextPoll();
-    assert.strictEqual(await button().isVisible(),false,"no button while the gate is open");
-    assert.strictEqual(await page.locator(".measure-help").isVisible(),false,"no card while the gate is open");
-    // German and the widths: no overflow, the sheet scrolls on a short screen, Escape closes it.
-    console.log("feedback: why-not sheet widths #21c");
+    await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("ready"),null,{timeout:2500});
+    await whyEntry("open gate");
+    assert.strictEqual(await page.locator(W+">summary b").textContent(),en["why.summary_ready"].replace("{count}","6"),"open gate: all conditions met");
+    // The pill opens the same disclosure in place: no history entry, no dialog.
+    const entries=await page.evaluate(()=>history.length);await pill().click();await page.waitForSelector(W+"[open]");
+    assert.deepStrictEqual(await page.evaluate(()=>[location.hash,history.length,document.querySelectorAll("dialog[open]").length]),["#measure/why",entries,0],"the pill opens Why in place");
+    await close();
+    // German and the widths: no overflow, the content scrolls with the page on a short screen, the summary closes it.
+    console.log("feedback: why-not disclosure widths #21c");
     setGate(["hdop_too_high","rtk_fixed_required"],net("disabled","switched_off",null));
     for(const lang of ["en","de"]){
       await setLanguage(page,lang);await nextPoll();
       const dict=lang==="en"?en:deDict;
-      assert.strictEqual(await button().innerText(),dict["ui.why_open"],lang+": button label");
+      await whyEntry(lang+": switched-off corrections");
       for(const [width,height] of [[320,400],[360,800],[1280,800]]){
         await page.setViewportSize({width,height});await page.waitForTimeout(150);
         await open();
         const label=`${lang} ${width}x${height}`;
-        assert.strictEqual(await sheet.locator("h2#why-title").innerText(),dict["ui.why_title"],label+": title");
-        const m=await page.evaluate(()=>{const dialog=document.querySelector("dialog.why-sheet"),box=dialog.getBoundingClientRect(),
-          wide=[...dialog.querySelectorAll("li.why-step")].filter(item=>item.scrollWidth>item.clientWidth+1).length,
-          buttons=[...dialog.querySelectorAll("button")].map(node=>node.getBoundingClientRect()).map(rect=>({h:rect.height,r:rect.right}));
-          dialog.scrollTop=dialog.scrollHeight;
+        assert.strictEqual(await page.locator(W+">summary b").textContent(),dict["shell.why"],label+": title");
+        const m=await page.evaluate(()=>{const dialog=document.querySelector(".readiness-hero details.kit-disclosure"),box=dialog.getBoundingClientRect(),
+          wide=[...dialog.querySelectorAll(".kit-steps li")].filter(item=>item.scrollWidth>item.clientWidth+1).length,
+          buttons=[...dialog.querySelectorAll("button")].filter(node=>node.checkVisibility()).map(node=>node.getBoundingClientRect()).map(rect=>({h:rect.height,r:rect.right}));
           return{pageOverflow:document.documentElement.scrollWidth>innerWidth,dialogOverflow:dialog.scrollWidth>dialog.clientWidth+1,wide,left:box.left,right:box.right,bottom:box.bottom,top:box.top,innerWidth,innerHeight,
-            scrolls:dialog.scrollHeight>dialog.clientHeight+1,scrolled:dialog.scrollTop,overflowY:getComputedStyle(dialog).overflowY,buttons};});
+            buttons};});
         assert(!m.pageOverflow,label+": no horizontal page overflow");
-        assert(!m.dialogOverflow&&m.wide===0,label+": the steps fit the sheet");
-        assert(m.left>=-0.5&&m.right<=m.innerWidth+0.5&&m.top>=-0.5&&m.bottom<=m.innerHeight+0.5,label+": the sheet is inside the viewport "+JSON.stringify(m));
+        assert(!m.dialogOverflow&&m.wide===0,label+": the steps fit the disclosure");
+        assert(m.left>=-0.5&&m.right<=m.innerWidth+0.5,label+": the disclosure is inside the viewport width "+JSON.stringify(m));
         assert(m.buttons.every(rect=>rect.h>=47.5),label+": targets are at least 48 px "+JSON.stringify(m.buttons));
-        if(height===400){assert(m.scrolls&&["auto","scroll"].includes(m.overflowY),label+": the sheet scrolls "+JSON.stringify(m));assert(m.scrolled>0,label+": it really scrolls");}
+        if(height===400)await require("./acceptance/lib/why-scroll").assertWhyScroll(page,label);
         if(process.env.RTK_SHOT_DIR&&(width===320||width===1280))await page.screenshot({path:`${process.env.RTK_SHOT_DIR}/why-${lang}-${width}.png`});
-        await page.keyboard.press("Escape");await sheet.waitFor({state:"detached"});
+        await close();
       }
     }
   }finally{
-    releaseLive();clearVerdict();
+    mockBoard.releaseLive();clearVerdict();
     live.current_quality=saved.quality;live.current_quality.accepted=saved.accepted;live.current_fix=saved.fix;live.gnss_accuracy=saved.gst;if(saved.gst===undefined)delete live.gnss_accuracy;
     live.network=saved.network;if(saved.network===undefined)delete live.network;live.active_line=saved.line;live.measurement_progress=saved.progress;live.active_project=saved.project;
     if(saved.undo===undefined)delete live.undo_candidate;else live.undo_candidate=saved.undo;
@@ -1934,10 +957,10 @@ async function testJourney(page){
   };
   const setCapacity=used=>{live.capacity={used,limit:5000,remaining:5000-used,percent:Math.floor(used*100/5000),writable:true,
     level:used>=5000?"full":used>=4900?"critical":used>=4500?"warning":used>=4000?"notice":"ok"};};
-  const resetCapture=()=>{actionAnswers={};liveAnswers=[];checkAnswers=[];captureState={epoch:"a1b2c3d4",stack:[],order:40};trackingPostLog.length=0;
+  const resetCapture=()=>{mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};trackingPostLog.length=0;
     live.measurement_progress={active:false,collected:0,total:5};delete live.tracking_startup;live.active_line=null;
     live.active_project={id:"p1",name:"Project",line_count:1,point_count:31};projectRow().point_count=31;syncCandidate();};
-  const STRIP=".field-actions > .capture-strip";
+  const STRIP="#shell-capture";
   // Announcement records: both regions are observed for the whole case; a step reads and resets them.
   const record=()=>page.evaluate(()=>{window.__jAnn=[];window.__jLive=[];const watch=(id,list)=>{const node=document.getElementById(id);
     new MutationObserver(()=>{if(node.textContent)window[list].push(node.textContent);}).observe(node,{childList:true,characterData:true,subtree:true});};
@@ -1945,19 +968,26 @@ async function testJourney(page){
   const reset=()=>page.evaluate(()=>{window.__jAnn=[];window.__jLive=[];});
   const heard=()=>page.evaluate(()=>({hero:window.__jAnn.slice(),live:window.__jLive.slice()}));
   const waitHero=(cls,timeout=2500)=>page.waitForFunction(value=>document.querySelector(".readiness-hero").classList.contains(value),cls,{timeout});
-  const item=()=>page.evaluate(selector=>{const node=document.querySelector(selector+' .feedback-item[data-key="capture"]');if(!node)return null;
-    return{kind:[...node.classList].find(name=>name!=="feedback-item"),text:node.querySelector(".feedback-text").textContent,reasons:[...node.querySelectorAll(".feedback-reasons li")].map(li=>li.textContent),
-      actions:[...node.querySelectorAll(".feedback-actions button")].map(button=>({text:button.textContent,disabled:button.disabled}))};},STRIP);
+  const item=()=>page.evaluate(selector=>__captureDOM.read(document.querySelector(selector+' .feedback-item[data-key="capture"]')),STRIP);
   const waitItem=(kind,text,label)=>page.waitForFunction(([selector,kind,text])=>{const node=document.querySelector(selector+' .feedback-item[data-key="capture"]');
-    return Boolean(node)&&node.classList.contains(kind)&&node.querySelector(".feedback-text").textContent===text;},[STRIP,kind,text],{timeout:8000})
+    return Boolean(node)&&node.classList.contains(kind)&&__captureDOM.read(node).text===__captureDOM.expected(text);},[STRIP,kind,text],{timeout:8000})
     .catch(async()=>assert.fail(`${label}: capture entry ${kind} "${text}" expected, got ${JSON.stringify(await item())}`));
-  const clickBar=name=>page.evaluate(name=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent===name);if(!button)throw new Error("bar button "+name+" missing");button.click();},name);
-  const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>node.textContent===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
+  const clickBar=name=>clickMeasureAction(page,name);
+  const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>__captureDOM.label(node)===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
   const settleFrames=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   // (6) Nothing covers the hero or the project row, the action bar stays in the view and above the navigation, the dock is empty on the measuring screen.
   const uncovered=async label=>{
     await page.evaluate(()=>scrollTo({top:0,behavior:"instant"}));await settleFrames();
-    for(const selector of [".readiness-hero",".status-project"])assert.deepStrictEqual(await paintProblems(page,selector),[],`${label}: ${selector}`);
+    if(!uncovered.absenceChecked){
+      // R-214: a measurement page without its action bar is a paint problem, not a pass.
+      uncovered.absenceChecked=true;
+      await page.evaluate(()=>{const bar=document.querySelector(".field-actions");window.__barPlace=[bar,bar.parentNode,bar.nextSibling];bar.remove();});
+      const absent=await paintProblems(page,".readiness-hero");
+      await page.evaluate(()=>{const [bar,parent,next]=window.__barPlace;parent.insertBefore(bar,next);delete window.__barPlace;});
+      assert.deepStrictEqual(absent,["missing .field-actions on the measurement page"],`${label}: a missing bar fails`);
+    }
+    for(const selector of [".readiness-hero","#view-title"])assert.deepStrictEqual(await paintProblems(page,selector),[],`${label}: ${selector}`);
+    if(await page.locator('#shell-bottom[data-placement="flow"]').count())await page.locator("#shell-bottom").evaluate(node=>node.scrollIntoView({block:"end",behavior:"instant"}));
     const bar=await page.evaluate(()=>{const r=document.querySelector(".field-actions").getBoundingClientRect(),nav=document.querySelector(".mobile-nav"),
       navTop=getComputedStyle(nav).display!=="none"?nav.getBoundingClientRect().top:innerHeight;return{top:r.top,bottom:r.bottom,navTop,innerHeight,left:r.left,right:r.right,innerWidth,overflow:document.documentElement.scrollWidth>innerWidth,
         dock:document.querySelectorAll("#feedback-dock .feedback-item").length};});
@@ -1977,15 +1007,16 @@ async function testJourney(page){
       setCapacity(4100);resetCapture();setGate(["rtk_fixed_required"],net("disabled","switched_off",null),1);
       await page.setViewportSize(size);
       await setLanguage(page,lang);
-      await page.waitForSelector(".measure-help:not([hidden])");
+      await page.waitForSelector('.field-actions [data-action="object-point"][disabled] .kit-reason:not([hidden])');
       await record();
-      // 1. Device reachable, gate blocked: server reason in the hero, help card with cause and "Why not?", pill token, nothing above hero or project row.
+      // 1. Device reachable, gate blocked: server reason in the hero, the locked button names the same cause, help card with cause, pill token, nothing above hero or project row.
       await waitHero("blocked");
-      assert.strictEqual(await page.locator(".hero-state p").innerText(),fill(dict["gate.rtk_fixed_required"],{fix:"GPS FIX"}),`${label}: the hero names the server reason`);
-      const card=await page.evaluate(()=>{const c=document.querySelector(".measure-help");return{text:c.querySelector(".cause-text").textContent,buttons:[...c.querySelectorAll("button")].map(b=>b.textContent),pill:document.querySelector("#live-state small").textContent};});
+      assert.strictEqual(await page.locator(".field-reason").innerText(),fill(dict["gate.rtk_fixed_required"],{fix:"GPS FIX"}),`${label}: the hero names the server reason`);
+      const card=await page.evaluate(()=>{const c=document.querySelector('[data-gate="corrections"] .condition-diagnostic');return{text:c.querySelector("span:last-child").textContent,locked:document.querySelector('.field-actions [data-action="object-point"] .kit-reason').textContent,pill:document.querySelector("#live-state").getAttribute("aria-label")};});
       assert.strictEqual(card.text,dict["ui.cause_off_text"],`${label}: card cause`);
-      assert(card.buttons.includes(dict["ui.why_open"]),`${label}: card offers "Why not?" ${JSON.stringify(card.buttons)}`);
-      assert(card.pill.includes(dict["ui.cause_off_short"]),`${label}: pill token ${card.pill}`);
+      assert.strictEqual(card.locked,fill(dict["measure.locked"],{reason:dict["ui.gate_row_fix"]}),`${label}: the locked point button names the hero's cause`);
+      // #110 (R-10 Q2): the cause lives in the pill's accessible name, not in the visible line.
+      assert(card.pill.includes(dict["ui.cause_off_text"]),`${label}: pill names the cause ${card.pill}`);
       assert.strictEqual(await page.locator(".capture-strip .feedback-item").count(),0,`${label}: no entry in the strip`);
       assert.strictEqual(await page.locator('.feedback-item[data-key="capacity"]').count(),0,`${label}: capacity warning is quiet on the measuring screen`);
       await uncovered(label+" 1 blocked");
@@ -1996,7 +1027,7 @@ async function testJourney(page){
       await reset();
       setGate([],net("streaming","ready",null),4);
       await nextPoll();await waitHero("ready");
-      await page.waitForFunction(()=>document.querySelector(".measure-help").hidden,null,{timeout:2500});
+      await page.waitForFunction(()=>{const button=document.querySelector('.field-actions [data-action="object-point"]');return button&&!button.disabled&&button.querySelector(".kit-reason").hidden;},null,{timeout:2500});
       await page.waitForTimeout(2500);
       assert.strictEqual((await heroNote(label+" 2 ready",1)).hero.length,1,`${label}: exactly one hero announcement for the new state`);
       await uncovered(label+" 2 ready");
@@ -2012,7 +1043,7 @@ async function testJourney(page){
         await uncovered(label+" 3 lost");
         await page.waitForTimeout(1500);
         await heroNote(label+" 3 lost",1);
-      }finally{releaseLive();}
+      }finally{mockBoard.releaseLive();}
       // 4. Recovery: ready again within a tick.
       await reset();
       await waitHero("ready",2500);
@@ -2026,7 +1057,7 @@ async function testJourney(page){
         await page.locator("dialog.asset-sheet").getByRole("button",{name:vt("Save point")}).click();};
       const savedText=vt("Object point saved")+" · Valve 21c",undoLabel=dict["ui.undo_point"],undoOf=entry=>entry&&entry.actions.find(action=>action.text===undoLabel);
       await reset();
-      actionAnswers.add_asset={delay:1500};
+      mockBoard.actionAnswers.add_asset={delay:1500};
       await assetFlow();
       await waitItem("running",dict["ui.capture_saving_asset"],label+" 5a");
       // The measurement sheet stays open over the page while the point is saved (#24-UI Task 8, R2: the closing asset
@@ -2050,18 +1081,23 @@ async function testJourney(page){
       await uncovered(label+" 5b removed");
       // Refusal with reasons: critical, stays.
       await reset();
-      actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
+      mockBoard.actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
       await assetFlow();
       await waitItem("critical",vt("Measurement could not be completed."),label+" 5c");
-      assert.deepStrictEqual((await item()).reasons,[dict["quality.gst_required"]],`${label}: refusal reasons`);
+      assert.deepStrictEqual((await item()).detail,dict["quality.gst_required"],`${label}: refusal reasons`);
+      const refusal=page.locator("dialog.measurement-sheet[open]");
+      assert(await refusal.locator(".measuring-failure").isVisible(),label+": terminal refusal stays in its sheet");
+      assert((await refusal.locator(".measuring-failure").innerText()).includes(dict["quality.gst_required"]),label+": sheet retains the refusal reason");
+      await refusal.getByRole("button",{name:dict["ui.why_close"],exact:true}).click();
+      await refusal.waitFor({state:"detached"});
       await uncovered(label+" 5c refused");
       await page.waitForTimeout(2500);
       assert.strictEqual((await item()).kind,"critical",`${label}: the refusal stays`);
       await liveOnce(vt("Measurement could not be completed."),label+" 5c");
       // Lost answer, mutation applied: checking, then confirmed with Undo.
       await reset();
-      actionAnswers.add_asset={apply:true,abort:true};
-      checkAnswers=[{delay:1500}];
+      mockBoard.actionAnswers.add_asset={apply:true,abort:true};
+      mockBoard.checkAnswers=[{delay:1500}];
       await assetFlow();
       await waitItem("running",dict["ui.capture_checking"],label+" 5d");
       await uncovered(label+" 5d checking");
@@ -2071,7 +1107,7 @@ async function testJourney(page){
       await uncovered(label+" 5d confirmed");
       // Lost answer, nothing stored, a foreign point: unclear, no Undo.
       await reset();
-      actionAnswers.add_asset={apply:false,abort:true,delay:800};
+      mockBoard.actionAnswers.add_asset={apply:false,abort:true,delay:800};
       await assetFlow();
       addForeignPoint("B1");
       await waitItem("warn",dict["ui.capture_unclear"],label+" 5e");
@@ -2083,7 +1119,7 @@ async function testJourney(page){
       await page.evaluate(()=>{for(const button of document.querySelectorAll(".capture-strip [data-feedback-dismiss]"))button.click();});
     }
   }finally{
-    releaseLive();releasePolls();captureState=null;actionAnswers={};liveAnswers=[];checkAnswers=[];
+    mockBoard.releaseLive();mockBoard.releasePolls();mockBoard.captureState=null;mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];
     live.network=saved.network;if(saved.network===undefined)delete live.network;live.gnss_accuracy=saved.gst;if(saved.gst===undefined)delete live.gnss_accuracy;
     live.current_fix=saved.fix;live.current_quality=saved.quality;live.current_quality.accepted=saved.accepted;clearVerdict();live.active_line=saved.line;live.measurement_progress=saved.progress;
     live.active_project=saved.project;live.capacity=saved.capacity;tracking.projects=saved.projects;
@@ -2102,69 +1138,33 @@ async function testStorageReserve(page){
       board.fs_free_bytes=free;
       await page.reload();
       await page.waitForSelector(".readiness-hero");
-      await page.waitForFunction(()=>document.querySelector('[data-context="storage"] b').textContent!=="");
-      const row=await page.locator('[data-context="storage"]').evaluate(node=>node.closest(".context-row").classList.contains("warn"));
-      assert.strictEqual(row,low,`status storage row at ${free}`);
-      await go(page,"device",".device-metric");
-      await page.waitForFunction(()=>document.querySelectorAll(".device-metric")[3].querySelector("small").textContent!=="");
-      const text=await page.locator(".device-metric").nth(3).locator("small").innerText();
-      assert.strictEqual(text.includes("Storage is running low"),low,`device summary at ${free}: ${text}`);
+      await page.waitForFunction(()=>document.querySelector("[data-field-capacity] .context-row")?.querySelector("b").textContent!=="—");
+      assert((await page.locator("[data-field-capacity] .context-row").textContent()).includes((free/1048576).toFixed(1)),`status shows free storage at ${free}`);
+      const reserve=await page.locator("[data-field-capacity] .capacity-message").textContent();
+      assert.strictEqual(reserve.includes("Device storage reserve reached"),low,`status storage reserve at ${free}`);
+      if(low){
+        assert.strictEqual(await page.locator(".hero-state b").innerText(),"Device storage reserve reached",`storage reserve judgment at ${free}`);
+        assert.strictEqual(await page.locator(".hero-state").getAttribute("data-state"),"critical",`storage reserve state at ${free}`);
+      }
+      await go(page,"device",'.device-page[data-ready="true"]');
+      // #118: the storage row says the reserve in words (no state by colour alone).
+      const storage=page.locator('[data-section="status"] .data-row').filter({hasText:"MB free"});
+      await page.waitForFunction(()=>!/Last: /.test(document.querySelector('[data-section="status"]').innerText));
+      assert.strictEqual((await storage.innerText()).includes(require(root+"/i18n.js").dictionaries.en["stakeout.error.storage_reserve"]),low,`device storage reserve at ${free}`);
+      assert((await storage.innerText()).includes((free/1048576).toFixed(1)),`device shows free storage at ${free}`);
       await page.evaluate(()=>{location.hash="status";});
     }
   }finally{board.fs_free_bytes=original;}
 }
 // Accessibility audits (#17); Tasks 6 and 8 reuse them. SVG content is out of scope here.
 // Visible HTML targets below 48 px: [selector, text, width, height].
-async function auditTargets(page){
-  return page.evaluate(()=>{
-    const describe=el=>el.tagName.toLowerCase()+(el.id?"#"+el.id:"")+[...el.classList].map(name=>"."+name).join("");
-    const found=[];
-    for(const el of document.querySelectorAll("button,a,[role=button],summary,select,input:not([type=hidden])")){
-      if(el.closest("svg"))continue;
-      const rect=el.getBoundingClientRect();
-      if(!rect.width||!rect.height||!el.checkVisibility())continue;
-      if(rect.width<47.5||rect.height<47.5)found.push([describe(el),(el.textContent||el.getAttribute("aria-label")||el.name||"").trim().slice(0,30),Math.round(rect.width*10)/10,Math.round(rect.height*10)/10]);
-    }
-    return found;
-  });
-}
+
 // WCAG contrast of visible text against the first opaque ancestor background (opacity folded in).
-const CONTRAST_SCOPE="#app-main *,.app-header *,.mobile-nav *,.app-sidebar *,dialog *,.feedback-item *";
-async function auditContrast(page,scope=CONTRAST_SCOPE){
-  return page.evaluate(scope=>{
-    const parse=value=>{
-      let match=/^rgba?\(([^)]+)\)$/.exec(value);
-      if(match){const parts=match[1].split(/[ ,/]+/).filter(Boolean).map(Number);return [parts[0],parts[1],parts[2],parts.length>3?parts[3]:1];}
-      match=/^color\(srgb ([^)]+)\)$/.exec(value);
-      if(match){const parts=match[1].split(/[ /]+/).filter(Boolean).map(Number);return [parts[0]*255,parts[1]*255,parts[2]*255,parts.length>3?parts[3]:1];}
-      return null;
-    };
-    const luminance=([r,g,b])=>[r,g,b].map(channel=>{const v=channel/255;return v<=.03928?v/12.92:((v+.055)/1.055)**2.4;}).reduce((sum,v,index)=>sum+v*[.2126,.7152,.0722][index],0);
-    const blend=(top,bottom,alpha)=>top.slice(0,3).map((v,index)=>v*alpha+bottom[index]*(1-alpha));
-    const background=el=>{for(let node=el;node;node=node.parentElement){const color=parse(getComputedStyle(node).backgroundColor);if(color&&color[3]>.5)return color.slice(0,3);}return [255,255,255];};
-    const describe=el=>el.tagName.toLowerCase()+[...el.classList].map(name=>"."+name).join("");
-    const found=[];let checked=0;
-    for(const el of document.querySelectorAll(scope)){
-      if(el.closest("svg,[aria-hidden=true]")||el.closest(":disabled,[aria-disabled=true]"))continue;
-      if(![...el.childNodes].some(node=>node.nodeType===3&&node.textContent.trim()))continue;
-      if(!el.checkVisibility()||!el.getBoundingClientRect().width)continue;
-      const style=getComputedStyle(el),color=parse(style.color);
-      if(!color)continue;
-      checked++;
-      let opacity=1;
-      for(let node=el;node;node=node.parentElement)opacity*=Number(getComputedStyle(node).opacity);
-      const base=background(el),foreground=blend(color,base,color[3]*opacity);
-      const light=Math.max(luminance(foreground),luminance(base)),dark=Math.min(luminance(foreground),luminance(base));
-      const ratio=(light+.05)/(dark+.05),size=parseFloat(style.fontSize),large=size>=24||(size>=18.66&&Number(style.fontWeight)>=700);
-      if(ratio<(large?3:4.5))found.push([describe(el),el.textContent.trim().slice(0,30),Math.round(ratio*100)/100]);
-    }
-    window.__contrastChecked=checked;
-    return found;
-  },scope);
-}
-// The sign-in page (ui.APP_V2_LOGIN) in its own page, served from disk with a rejecting /api/session.
+
+
+// The sign-in page (ui.sign_in_page('Rover <7>')) in its own page, served from disk with a rejecting /api/session.
 async function openLoginPage(browser,{lang="en",theme=null,scheme="light",viewport={width:390,height:800}}={}){
-  const loginHtml=require("child_process").execFileSync("python3",["-c","import ui,sys;sys.stdout.write(ui.APP_V2_LOGIN)"],{cwd:root,encoding:"utf8"});
+  const loginHtml=require("child_process").execFileSync("python3",["-c","import ui,sys;sys.stdout.write(ui.sign_in_page('Rover <7>'))"],{cwd:root,encoding:"utf8"});
   const login=await browser.newPage({viewport}),errors=[];
   login.on("pageerror",error=>errors.push(error.message));
   await login.addInitScript(([language,name])=>{localStorage.setItem("rtk-language",language);if(name)localStorage.setItem("rtk-theme",name);},[lang,theme]);
@@ -2181,20 +1181,7 @@ async function openLoginPage(browser,{lang="en",theme=null,scheme="light",viewpo
   return {login,errors};
 }
 // Elements that show no outline of at least 2 px after Tab, for `count` presses from the page top.
-async function auditFocus(page,count){
-  await page.evaluate(()=>{window.scrollTo(0,0);if(document.activeElement)document.activeElement.blur();});
-  const found=[];
-  for(let index=0;index<count;index++){
-    await page.keyboard.press("Tab");
-    const result=await page.evaluate(()=>{
-      const el=document.activeElement;if(!el||el===document.body)return null;
-      const style=getComputedStyle(el),visible=style.outlineStyle!=="none"&&parseFloat(style.outlineWidth)>=2;
-      return visible?null:[el.tagName.toLowerCase()+[...el.classList].map(name=>"."+name).join(""),(el.textContent||"").trim().slice(0,30)];
-    });
-    if(result)found.push(result);
-  }
-  return found;
-}
+
 // Map hit areas (#17): screen geometry of every point (shape centre) and every line (hit polyline in screen pixels).
 async function mapGeometry(page){
   return page.evaluate(()=>{
@@ -2205,7 +1192,9 @@ async function mapGeometry(page){
       for(let index=0;index<poly.points.numberOfItems;index++){const item=poly.points.getItem(index),mapped=new DOMPoint(item.x,item.y).matrixTransform(matrix);vertices.push([mapped.x,mapped.y]);}
       return {label:node.getAttribute("aria-label"),vertices};
     });
-    return {points,lines,view:{x:view.x,y:view.y,width:view.width,height:view.height},viewport:{width:innerWidth,height:innerHeight}};
+    // The retained Stakeout action deliberately overlays the map; hit tests sample the exposed geometry.
+    const overlays=[...document.querySelectorAll(".map-canvas>.map-stakeout")].filter(node=>node.checkVisibility()).map(node=>{const rect=node.getBoundingClientRect();return{x:rect.x,y:rect.y,width:rect.width,height:rect.height};});
+    return {points,lines,overlays,view:{x:view.x,y:view.y,width:view.width,height:view.height},viewport:{width:innerWidth,height:innerHeight}};
   });
 }
 // Topmost map target (point or line aria-label) at a screen position; "other" for anything else, null outside the page.
@@ -2218,7 +1207,7 @@ const mapTargetAt=(page,x,y)=>page.evaluate(([px,py])=>{
 // Every visible point hits itself in the centre and ±20 px away from the other points; every line hits itself
 // on and ±20 px beside a stretch that is 48 px away from every point.
 async function auditMapHits(page,context){
-  const geometry=await mapGeometry(page),margin=4,inside=(x,y)=>x>=geometry.view.x+margin&&y>=geometry.view.y+margin&&x<=geometry.view.x+geometry.view.width-margin&&y<=geometry.view.y+geometry.view.height-margin&&x>=0&&y>=0&&x<=geometry.viewport.width&&y<=geometry.viewport.height;
+  const geometry=await mapGeometry(page),margin=4,inside=(x,y)=>x>=geometry.view.x+margin&&y>=geometry.view.y+margin&&x<=geometry.view.x+geometry.view.width-margin&&y<=geometry.view.y+geometry.view.height-margin&&x>=0&&y>=0&&x<=geometry.viewport.width&&y<=geometry.viewport.height&&geometry.overlays.every(rect=>x<rect.x-margin||x>rect.x+rect.width+margin||y<rect.y-margin||y>rect.y+rect.height+margin);
   const visible=geometry.points.filter(point=>inside(point.x,point.y));
   assert(visible.length>=1,`${context}: no map point visible`);
   for(const point of visible){
@@ -2248,7 +1237,9 @@ const intersects=(a,b)=>a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<
 const paintProblems=(page,selector)=>page.evaluate(selector=>{
   const node=document.querySelector(selector);
   if(!node||!node.checkVisibility())return["missing "+selector];
+  // R-214: the measurement page (its readiness hero) always has its action bar; elsewhere the bar is optional.
   const nav=document.querySelector(".mobile-nav"),bar=document.querySelector(".field-actions"),r=node.getBoundingClientRect();
+  if(!bar&&document.querySelector(".readiness-hero"))return["missing .field-actions on the measurement page"];
   const navTop=nav&&nav!==node&&getComputedStyle(nav).display!=="none"?nav.getBoundingClientRect().top:innerHeight;
   const barTop=bar&&bar.getBoundingClientRect().top>r.top?bar.getBoundingClientRect().top:innerHeight;
   const x0=Math.max(r.left,0),x1=Math.min(r.right,innerWidth),y0=Math.max(r.top,0),y1=Math.min(r.bottom,navTop,barTop);
@@ -2260,23 +1251,52 @@ const paintProblems=(page,selector)=>page.evaluate(selector=>{
   }
   return problems;
 },selector);
-// Header sign-out button (#24-UI E10): 48 px target inside the viewport, header and page without sideways overflow,
-// no overlap with the title or the live pill, and the pill keeps its whole word (#21b).
-async function assertHeaderSignOut(page,label){
+// Shell sign-out (#110): the pill is on every page and keeps its whole word; exactly one visible sign-out: the sidebar
+// foot from 900 x 500, below only the bridge row at the end of #device; 48 px target; header and page without overflow.
+async function assertShellSignOut(page,label){
   const found=await page.evaluate(()=>{
-    const button=document.querySelector("#sign-out"),header=document.querySelector(".app-header"),pill=document.querySelector("#live-state"),word=pill.querySelector("b"),
-      b=button.getBoundingClientRect(),p=pill.getBoundingClientRect(),h=document.querySelector("#view-title").getBoundingClientRect(),t=button.querySelector(".header-action-label").getBoundingClientRect(),
-      overlaps=(a,c)=>a.left<c.right-.5&&c.left<a.right-.5&&a.top<c.bottom-.5&&c.top<a.bottom-.5;
-    return{width:b.width,height:b.height,left:b.left,right:b.right,viewport:innerWidth,headerFits:header.scrollWidth<=header.clientWidth,pageFits:document.documentElement.scrollWidth<=innerWidth,
-      wordFits:word.scrollWidth<=word.clientWidth,word:word.textContent.trim(),pillOverlap:overlaps(b,p),titleOverlap:overlaps(b,h),labelVisible:t.width>2&&t.height>2};});
-  assert(found.width>=47.5&&found.height>=47.5,`sign-out target ${label}: ${found.width}x${found.height}`);
-  assert(found.left>=0&&found.right<=found.viewport+.5,`sign-out inside the viewport ${label}: ${found.left}..${found.right} of ${found.viewport}`);
-  assert(found.headerFits&&found.pageFits,`header without sideways overflow ${label}: ${JSON.stringify(found)}`);
+    const header=document.querySelector(".app-header"),pill=document.querySelector("#live-state"),word=pill.querySelector("b"),
+      visible=[...document.querySelectorAll("#sign-out,[data-shell-signout]")].filter(node=>node.checkVisibility()),b=pill.getBoundingClientRect(),
+      h=document.querySelector("#view-title").getBoundingClientRect(),overlaps=(a,c)=>a.left<c.right-.5&&c.left<a.right-.5&&a.top<c.bottom-.5&&c.top<a.bottom-.5,
+      wide=innerWidth>=900&&innerHeight>=500,device=Boolean(document.querySelector(".device-page"));
+    return{signOut:visible.map(node=>node.id||"bridge"),expected:wide?["sign-out"]:device?["bridge"]:[],targets:visible.map(node=>{const r=node.getBoundingClientRect();return Math.min(r.width,r.height);}),
+      pill:pill.checkVisibility(),pillHeight:b.height,left:b.left,right:b.right,viewport:innerWidth,headerFits:header.scrollWidth<=header.clientWidth,
+      pageFits:document.documentElement.scrollWidth<=innerWidth,wordFits:word.scrollWidth<=word.clientWidth,word:word.textContent.trim(),titleOverlap:overlaps(b,h)};});
+  assert.deepStrictEqual(found.signOut,found.expected,`one visible sign-out ${label}`);
+  assert(found.targets.every(size=>size>=47.5),`sign-out target ${label}: ${found.targets}`);
+  assert(found.pill&&found.pillHeight>=47.5,`status pill ${label}`);
+  assert(found.left>=0&&found.right<=found.viewport+.5,`pill inside viewport ${label}`);
+  assert(found.headerFits&&found.pageFits&&!found.titleOverlap,`header fits ${label}: ${JSON.stringify(found)}`);
   assert(found.word.length>0&&found.wordFits,`live pill keeps its word ${label}: ${JSON.stringify(found)}`);
-  assert(!found.pillOverlap&&!found.titleOverlap,`sign-out overlaps the pill or the title ${label}`);
-  assert.strictEqual(found.labelVisible,found.viewport>=600,`sign-out text is visible from 600 px only ${label}`);
 }
+// The visible sign-out control: the sidebar button from 900 x 500, else the Device bridge row.
+async function signOutControl(page){
+  const sidebar=page.locator("#sign-out");
+  return await sidebar.isVisible()?sidebar:page.locator("[data-shell-signout]");
+}
+async function clickMeasureAction(page,name){
+  const labels={"Object point":"object-point","Measure point":"object-point","Start line":"start-line","Add line point":"add-vertex","Pause":"line-state","Resume":"line-state","Finish line":"finish-line","Undo last point":"undo-last","Choose project":"choose-project"},dictionary=require(root+"/i18n.js"),id=Object.keys(labels).find(label=>name===label||name===dictionary.v2de[label]);
+  const action=id?labels[id]:name===dictionary.dictionaries.de["measure.point"]?"object-point":null;
+  // #112 B3: Undo moved from the bar to the last point card.
+  const button=action==="undo-last"?page.locator("[data-field-last] button[data-feedback-write]"):action?page.locator('.field-actions [data-action="'+action+'"]'):page.locator(".field-actions").getByRole("button",{name,exact:true});
+  await button.scrollIntoViewIfNeeded();
+  // A physical attempt on a disabled action must not wait until the lock is released.
+  await button.click({force:await button.isDisabled()});
+}
+
+async function clickRoot(page,area){
+  const nav=page.locator(page.viewportSize().width>=900?"#desktop-nav":"#mobile-nav");
+  while(!await nav.isVisible()){
+    const previous=await page.evaluate(()=>({hash:location.hash,parent:document.querySelector("#view-back").getAttribute("href")}));
+    await page.locator("#view-back").click();
+    await page.waitForFunction(previous=>location.hash!==previous.hash&&(!document.querySelector("#mobile-nav").hidden||document.querySelector("#view-back").getAttribute("href")!==previous.parent),previous);
+  }
+  await nav.locator('a[data-route="'+area+'"]').click();
+}
+async function discardFieldDraft(page){await page.evaluate(()=>window.__rtkFieldSetupTest?.guard()?.discard());}
+async function invokeFieldRules(page,name){await page.evaluate(name=>{const fn=window.__rtkFieldSetupTest?.[name];if(typeof fn!=="function")throw Error("missing field rule action");fn();},name);}
 async function go(page, hash, selector) {
+  await discardFieldDraft(page);
   await page.evaluate((value) => (location.hash = value), hash);
   await page.waitForSelector(selector);
   await page.waitForFunction(
@@ -2285,6 +1305,7 @@ async function go(page, hash, selector) {
   );
 }
 async function setLanguage(page,lang){
+  await discardFieldDraft(page);
   await page.evaluate(value=>{localStorage["rtk-language"]=value;location.hash="measure";},lang);
   await page.reload();
   await page.waitForSelector(".readiness-hero");
@@ -2292,31 +1313,8 @@ async function setLanguage(page,lang){
 // Layout audit of #app-main. Allowed: the pannable map world (.map-world, svg content) and the children of the
 // legend and of the log filter chips (both scroll sideways on purpose) the decorative ring of the readiness hero (its own scroll width only; the content inside stays checked) and the visually hidden text (clipped to 1 px on purpose).
 // Everything else, panels and overflow:hidden boxes included, is checked.
-async function layoutAudit(page){
-  return page.evaluate(()=>{
-    const main=document.querySelector("#app-main"),name=el=>el.tagName.toLowerCase()+[...el.classList].map(c=>"."+c).join("");
-    const result={width:innerWidth,scrollWidth:document.documentElement.scrollWidth,outside:[],clipped:[],spill:[]};
-    const add=(list,entry)=>{if(!list.includes(entry))list.push(entry);};
-    for(const el of main.querySelectorAll("*")){
-      if(el.closest(".map-world")||el.closest("svg")||el.closest(".visually-hidden")||(el.parentElement&&el.parentElement.closest(".map-legend, .filter-chips")))continue;
-      const rect=el.getBoundingClientRect();
-      if(rect.width>0&&rect.height>0){
-        if(rect.left<-1||rect.right>innerWidth+1)add(result.outside,name(el));
-        for(let box=el.parentElement;box&&box!==main;box=box.parentElement){
-          if(box.matches(".map-legend, .filter-chips")||getComputedStyle(box).overflowX==="visible")continue;
-          const outer=box.getBoundingClientRect();
-          if(rect.left<outer.left-1||rect.right>outer.right+1)add(result.clipped,name(el)+" in "+name(box));
-        }
-      }
-      if(el.clientWidth>0&&el.scrollWidth>el.clientWidth+1&&!el.matches(".map-legend, .filter-chips, .readiness-hero"))add(result.spill,name(el)+" "+el.clientWidth+"/"+el.scrollWidth);
-    }
-    return result;
-  });
-}
-function assertLayout(audit,label){
-  assert(audit.scrollWidth<=audit.width+1&&!audit.outside.length&&!audit.clipped.length&&!audit.spill.length,
-    `${label}: width ${audit.width}, scrollWidth ${audit.scrollWidth}, outside ${JSON.stringify(audit.outside)}, clipped ${JSON.stringify(audit.clipped)}, spill ${JSON.stringify(audit.spill)}`);
-}
+
+
 // The action sheet sits in the overlay, outside #app-main: nothing of it may leave the viewport or scroll sideways.
 async function assertSheetLayout(page,label){
   const found=await page.evaluate(()=>{
@@ -2333,43 +1331,47 @@ async function assertSheetLayout(page,label){
   assert(!found.missing,label+": no open dialog");
   assert(found.scrollWidth<=found.width+1&&!found.out.length,`${label}: ${JSON.stringify(found)}`);
 }
+// Plan #116 E4 (S08-1/3/5): one kit row per archive (title = name, meta with the point and line counts, no "schema"); below
+// 900 px the row is the one control (it opens the sheet with all actions), from 900 px Reactivate and "…" sit beside it.
 async function assertArchiveCards(page,label){
   const cards=await page.evaluate(()=>{
-    const box=el=>{const r=el.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right};};
+    const box=el=>{const r=el.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right};},shown=el=>Boolean(el&&el.getClientRects().length);
     return[...document.querySelectorAll(".archive-library .archive-card")].map(card=>{
-      const info=card.querySelector(".archive-info"),b=info.querySelector("b"),small=info.querySelector("small");
-      return{label:card.getAttribute("aria-label"),clientWidth:card.clientWidth,box:box(card),info:box(info),name:b.innerText,meta:small.innerText,
+      const row=card.querySelector(".kit-list-row"),b=row.querySelector("b"),small=row.querySelector("small");
+      return{label:card.getAttribute("aria-label"),box:box(card),name:b.innerText,meta:small.innerText,rows:card.querySelectorAll(".kit-list-row-main").length,
         bFits:b.scrollWidth<=b.clientWidth+1,smallFits:small.scrollWidth<=small.clientWidth+1,innerWidth,
-        actions:[...card.querySelectorAll(".archive-actions>*")].map(el=>({tag:el.tagName,cls:el.className,href:el.getAttribute("href"),...box(el)}))};
+        controls:[card.querySelector(".kit-list-row-main"),card.querySelector('[data-archive-action="reactivate"]'),card.querySelector(".kit-list-row-menu")].filter(shown).map(box)};
     });
   });
-  assert.strictEqual(cards.length,mobileArchives.length,`${label}: archive cards`);
+  assert.strictEqual(cards.length,mobileArchives.length,`${label}: archive rows`);
   cards.forEach((card,i)=>{
     const item=mobileArchives[i],where=`${label}: archive ${item.id}`;
     assert.strictEqual(card.label,item.name,where+" aria-label");
     assert.strictEqual(card.name,item.name,where+" name");
-    assert(card.meta.includes(String(item.point_count))&&card.meta.includes(String(item.line_count))&&card.meta.endsWith(String(item.schema_version)),`${where} details "${card.meta}"`);
-    assert(card.box.x>=0&&card.box.right<=card.innerWidth,where+" card inside the viewport");
-    assert(card.info.width>=card.clientWidth-40,`${where} info ${card.info.width} of ${card.clientWidth}`);
+    assert.strictEqual(card.rows,1,where+" one row");
+    const parts=card.meta.split(" · ");
+    assert(parts.length===4&&parts[0].startsWith(String(item.point_count)+" ")&&parts[1].startsWith(String(item.line_count)+" ")&&!/schema/i.test(card.meta),`${where} details "${card.meta}"`);
+    assert(card.box.x>=0&&card.box.right<=card.innerWidth,where+" row inside the viewport");
     assert(card.bFits&&card.smallFits,where+" name and details fit");
-    assert.strictEqual(card.actions.length,3,where+" actions");
-    assert.deepStrictEqual(card.actions.map(a=>a.tag),["A","BUTTON","BUTTON"],where+" action kinds");
-    card.actions.forEach((a,k)=>{
-      assert(a.width>=48&&a.height>=48,`${where} action ${k} size ${a.width}x${a.height}`);
-      assert(a.x>=card.box.x&&a.right<=card.box.right&&a.y>=card.box.y&&a.bottom<=card.box.bottom,`${where} action ${k} inside its card`);
-      assert(a.y>=card.info.bottom-0.5&&!intersects(a,card.info),`${where} action ${k} below the information`);
-      for(let j=k+1;j<card.actions.length;j++)assert(!intersects(a,card.actions[j]),`${where} actions ${k}/${j} overlap`);
+    assert.strictEqual(card.controls.length,card.innerWidth>=900?3:1,where+" controls");
+    card.controls.forEach((a,k)=>{
+      assert(a.width>=48&&a.height>=48,`${where} control ${k} size ${a.width}x${a.height}`);
+      assert(a.x>=card.box.x-0.5&&a.right<=card.box.right+0.5,`${where} control ${k} inside its row`);
+      for(let j=k+1;j<card.controls.length;j++)assert(!intersects(a,card.controls[j]),`${where} controls ${k}/${j} overlap`);
     });
-    assert.strictEqual(card.actions[0].href,`/api/tracking/export?format=archive&archive_id=${encodeURIComponent(item.id)}`,where+" download href");
   });
 }
-// #24-UI Task 7: the library links to the archive view and labels the survey data backup; the actions are real touch targets.
-async function assertLibraryEntryAndDataManagement(page,ui,v2de,lang,label){
-  const entry=page.locator("a.archive-entry");
+// #24-UI Task 7, plan #116 E1: the library links to the archive view through its tab (label and count of the kit tab).
+async function assertLibraryEntry(page,ui,lang,label,count=mobileArchives.length){
+  const entry=page.locator(".project-library-tabs a[role=tab]:last-child");
   assert.strictEqual(await entry.count(),1,`${label}: one archive entry`);
-  assert.strictEqual(await entry.innerText(),ui.dictionaries[lang]["ui.archive_entry"].replace("{count}",String(mobileArchives.length)),`${label}: archive entry text`);
+  assert.strictEqual(await entry.locator("span:first-child").innerText(),ui.dictionaries[lang]["projects.tab_archive"],`${label}: archive entry label`);
+  assert.strictEqual(await entry.locator(".kit-count").innerText(),String(count),`${label}: archive entry count`);
   assert.strictEqual(await entry.getAttribute("href"),"/#archive",`${label}: archive entry target`);
   assert((await entry.boundingBox()).height>=47.5,`${label}: archive entry is a touch target`);
+}
+// #24-UI Task 7: the library labels the survey data backup; the actions are real touch targets (the bridge; #118 removes it).
+async function assertLibraryDataManagement(page,ui,v2de,lang,label){
   await page.evaluate(()=>{document.querySelector("details.data-management").open=true;});
   const found=await page.evaluate(()=>{
     const d=document.querySelector("details.data-management"),box=el=>{const r=el.getBoundingClientRect();return{h:r.height,left:r.left,right:r.right};};
@@ -2393,31 +1395,31 @@ async function assertLibraryEntryAndDataManagement(page,ui,v2de,lang,label){
 }
 // Library -> archive entry -> archive view (navigation state, cards, back link) -> browser back.
 async function assertArchiveRoute(page,ui,lang,size,label){
-  await page.locator("a.archive-entry").click();
+  await page.locator(".project-library-tabs a:last-child").click();
   await page.waitForSelector(".archive-library .archive-card");
   await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
   assert.strictEqual(await page.evaluate(()=>location.hash),"#archive",`${label}: entry opens #archive`);
   const projectsCurrent=await page.evaluate(()=>[...document.querySelectorAll('[data-route="projects"]')].filter(el=>el.getAttribute("aria-current")==="page").length);
   assert(projectsCurrent>=1,`${label}: Projects stays the current area`);
   assert.strictEqual(await page.evaluate(()=>[...document.querySelectorAll('[data-route]')].filter(el=>el.getAttribute("aria-current")==="page").map(el=>el.dataset.route).filter((route,index,all)=>all.indexOf(route)===index).join()),"projects",`${label}: only Projects is current`);
-  if(size.width>=1000){
-    const current=await page.locator("#desktop-context-nav a[aria-current='page']").allInnerTexts();
-    assert.deepStrictEqual(current,[ui.dictionaries[lang]["ui.route_archive"]],`${label}: the context navigation marks the archive`);
-  }
-  assert.strictEqual(await page.locator("#view-title").innerText(),ui.dictionaries[lang]["ui.route_archive"],`${label}: archive title`);
+  // #110: no context navigation; the archive is a root of the Projects area under the area title.
+  assert.strictEqual(await page.locator("#desktop-context-nav").count(),0,`${label}: no context navigation`);
+  assert.strictEqual(await page.locator("#view-title").innerText(),ui.dictionaries[lang]["app.projects"],`${label}: archive title`);
   assertLayout(await layoutAudit(page),`${label}: archive view`);
   await assertArchiveCards(page,`${label}: archive view`);
-  const back=page.locator(".text-link[href='/#projects']");
+  const back=page.locator(".project-library-tabs a:first-child");
   assert.strictEqual(await back.count(),1,`${label}: one way back`);
   assert((await back.boundingBox()).height>=47.5,`${label}: back link is a touch target`);
   await back.click();
   await page.waitForSelector(".project-list");
   assert.strictEqual(await page.evaluate(()=>location.hash),"#projects",`${label}: the back link returns to #projects`);
-  await page.locator("a.archive-entry").click();
+  // Plan #116 E1 (R-S07-02): link tabs replace the entry, so Back leaves the projects area for the route before #projects.
+  await go(page,"device",'.device-page[data-ready="true"]');await go(page,"projects",".project-list");
+  await page.locator(".project-library-tabs a:last-child").click();
   await page.waitForSelector(".archive-library .archive-card");
   await page.goBack();
-  await page.waitForSelector(".project-list");
-  assert.strictEqual(await page.evaluate(()=>location.hash),"#projects",`${label}: browser back returns to #projects`);
+  await page.waitForSelector('.device-page[data-ready="true"]');
+  assert.strictEqual(await page.evaluate(()=>location.hash),"#device",`${label}: Back leaves the projects area`);
 }
 // Parses the map world transform "translate(Xpx, Ypx) scale(Z)".
 const mapTransform=async page=>{
@@ -2426,41 +1428,39 @@ const mapTransform=async page=>{
   assert(match,"map world transform: "+text);
   return{text,x:Number(match[1]),y:Number(match[2]),scale:Number(match[3])};
 };
-// #24-UI Task 9: visible map height at 360 x 780 (bottom of .map-tools to bottom of .map-canvas) before the tool row was cut down.
-const MAP_VIEW_BEFORE_360=353.33;
-// The tool row keeps four buttons and the zoom display; layers and full screen live in the menu (summary shows "{on}/3").
+// The tool row keeps four buttons; the layers live in the "Layers" menu (#117 unit 3: no zoom display, no full screen, no count).
 async function assertMapMenu(page,label,{measure=false}={}){
   await page.waitForSelector(".map-tools");
   assert.strictEqual(await page.locator(".map-tools > .btn").count(),4,label+": direct tool buttons");
-  assert.strictEqual(await page.locator(".map-tools > output.map-zoom").count(),1,label+": zoom display");
-  assert.strictEqual(await page.locator(".map-tools > details.map-menu").count(),1,label+": one menu");
+  assert.strictEqual(await page.locator(".map-canvas > output.map-zoom,.map-zoom").count(),0,label+": no zoom display");
+  assert.strictEqual(await page.locator(".map-canvas > details.map-menu").count(),1,label+": one menu");
   assert.strictEqual(await page.locator(".map-menu .map-layers .btn").count(),3,label+": layer switches in the menu");
-  assert.strictEqual(await page.locator(".map-menu > .btn").count(),1,label+": full screen in the menu");
+  assert.strictEqual(await page.locator(".map-menu > .btn").count(),0,label+": no full screen in the menu");
   assert.strictEqual(await page.locator(".map-tools > .map-layers").count(),0,label+": no layer switches beside the buttons");
   const order=await page.locator(".map-tools > *").evaluateAll(nodes=>nodes.map(node=>node.matches(".btn")?"button":node.tagName.toLowerCase()+(node.className?"."+node.className.split(" ")[0]:"")));
-  assert.deepStrictEqual(order,["button","output.map-zoom","button","button","button","details.map-menu"],label+": tool order");
-  assert.deepStrictEqual(await page.locator(".map-tools > .btn").evaluateAll(nodes=>nodes.slice(0,2).map(node=>node.textContent)),["−","+"],label+": zoom buttons around the display");
-  assert(/^\d\/3$/.test((await page.locator(".map-menu-state").innerText()).trim()),label+": menu state text");
+  assert.deepStrictEqual(order,["button","button","button","button"],label+": tool order");
+  assert.deepStrictEqual(await page.locator(".map-tools > .btn").evaluateAll(nodes=>nodes.slice(0,2).map(node=>node.querySelector("span:not(.kit-mark)").textContent)),["+","−"],label+": zoom edge buttons");
+  assert.strictEqual(await page.locator(".map-menu-state").count(),0,label+": no layer count");
   const found=await page.evaluate(()=>{
     const box=el=>{const r=el.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom};};
-    return{innerWidth,controls:[...document.querySelectorAll(".map-tools > .btn,.map-tools > output,.map-tools > .map-menu > summary")].map(node=>({name:node.className||node.tagName,...box(node)})),
+    return{innerWidth,controls:[...document.querySelectorAll(".map-tools > .btn,.map-canvas > .map-menu > summary")].map(node=>({name:node.className||node.tagName,...box(node)})),
       tools:box(document.querySelector(".map-tools")),canvas:box(document.querySelector(".map-canvas"))};
   });
-  assert.strictEqual(found.controls.length,6,label+": six visible controls");
+  assert.strictEqual(found.controls.length,5,label+": five visible controls");
   for(const c of found.controls){
     assert(c.width>=48&&c.height>=48,`${label}: ${c.name} ${c.width}x${c.height}`);
     assert(c.x>=0&&c.right<=found.innerWidth,label+": "+c.name+" inside the viewport");
   }
-  return found.canvas.bottom-found.tools.bottom;
+  return found.canvas.height;
 }
 async function assertProjectView(page,id,label){
   await go(page,"projects/"+id,".map-workspace");
-  await page.waitForFunction(()=>{const chip=document.querySelector(".quality-chip");return chip&&!chip.classList.contains("warn");});
+  await page.waitForSelector(".map-canvas > .survey-map,.map-canvas > .map-empty");
   assertLayout(await layoutAudit(page),label);
   const found=await page.evaluate(()=>{
     const box=el=>{const r=el.getBoundingClientRect();return{x:r.x,right:r.right,width:r.width,height:r.height};},panel=document.querySelector(".map-panel");
     return{innerWidth,panel:{scrollWidth:panel.scrollWidth,clientWidth:panel.clientWidth},
-      actions:[...document.querySelectorAll(".project-activation .btn,.project-actions .btn,.project-danger .btn")].map(box),tools:[...document.querySelectorAll(".map-tools .btn")].map(box)};
+      actions:[...document.querySelectorAll("#header-extra .btn,#shell-action-bar .btn,.project-activation a")].map(box),tools:[...document.querySelectorAll(".map-tools .btn")].map(box)};
   });
   assert(found.panel.scrollWidth<=found.panel.clientWidth+1,`${label}: panel scrolls sideways ${JSON.stringify(found.panel)}`);
   assert(found.actions.length>0,label+": project actions");
@@ -2472,31 +1472,35 @@ async function assertProjectView(page,id,label){
 }
 // Opens the first line and the first object point of the project and checks the layout with each detail open.
 async function assertDetailsOpen(page,expectedLineName,expectedLineId,label){
+  await page.locator('[data-project-tab="lines"]').click();
   const row=page.locator(".line-row").first();
   if(expectedLineId)assert.strictEqual(await row.getAttribute("data-line-id"),expectedLineId,label+": first line row");
   await row.click();
-  await page.waitForSelector(".line-quality h3");
-  assert.strictEqual(await page.locator(".line-quality h3").innerText(),expectedLineName,label+": line detail name");
-  assertLayout(await layoutAudit(page),label+" line detail");
-  await page.locator(".point-row").first().click();
+  await page.waitForSelector("dialog.project-line-sheet[open] .kit-card");
+  assert.strictEqual(await page.locator("dialog.project-line-sheet[open] h2").innerText(),expectedLineName,label+": line sheet name");
+  assertLayout(await layoutAudit(page),label+" line sheet");
+  await page.keyboard.press("Escape");await page.waitForSelector("dialog.project-line-sheet",{state:"detached"});
+  await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").first().click();
   await page.waitForSelector(".point-card");
   assertLayout(await layoutAudit(page),label+" point detail");
 }
 // Zoom, then drag the map from a free point: the moved map must stay inside its canvas and the page width must not change.
 async function assertMapPanStaysInside(page,label){
-  await page.locator(".map-tools button").nth(2).click();
+  await page.locator(".map-tools button").nth(3).click();
   assert.strictEqual((await mapTransform(page)).text,"translate(0px, 0px) scale(1)",label+": fit project resets the view");
-  await page.locator(".map-tools button").nth(1).click();
-  await page.locator(".map-tools button").nth(1).click();
+  await page.locator(".map-tools button").nth(0).click();
+  await page.locator(".map-tools button").nth(0).click();
   const zoomed=await mapTransform(page);
   assert(zoomed.text.includes("scale(2)"),`${label}: zoom ${zoomed.text}`);
+  // Hit-test the rendered zoom: the inline transform changes before its CSS transition finishes.
+  await page.locator(".map-canvas .map-world").evaluate(node=>Promise.all(node.getAnimations().map(animation=>animation.finished)));
   await page.locator(".map-canvas").scrollIntoViewIfNeeded();
   const spot=await page.evaluate(()=>{
     const svg=document.querySelector(".map-canvas svg"),r=svg.getBoundingClientRect();
+    const clear=(x,y)=>{if(x<0||y<0||x>=innerWidth||y>=innerHeight)return false;const hit=document.elementFromPoint(x,y);return hit&&svg.contains(hit)&&!hit.closest(".map-line,.map-point,.stakeout-target,.map-position,.map-tools,.map-legend");};
     for(let y=r.top+20;y<Math.min(r.bottom-20,innerHeight);y+=12)for(let x=r.right-20;x>r.left+20;x-=12){
-      if(x<0||x>=innerWidth)continue;
-      const hit=document.elementFromPoint(x,y);
-      if(hit&&svg.contains(hit)&&!hit.closest(".map-line,.map-point,.map-position,.map-tools,.quality-chip,.map-legend"))return[x,y];
+      const centre=[Math.round(x),Math.round(y)];
+      if([[0,0],[4,0],[-4,0],[0,4],[0,-4]].every(([dx,dy])=>clear(centre[0]+dx,centre[1]+dy)))return centre;
     }
     return null;
   });
@@ -2526,19 +1530,33 @@ async function assertMapPanStaysInside(page,label){
   });
   assert(!outside,label+": the panned map paints over the panel below");
 }
-async function assertEmptyProjectCard(page,label){
+// #91 E1: every project card sits in its tile next to exactly one ⋯ menu button: a full touch target inside the tile and the
+// viewport, beside the card without overlapping it, the card keeping all but 64 px of the tile; the empty-project delete is gone.
+// menuLabel: the "ui.project_menu" template of the page's language; each button's aria-label names its project.
+async function assertProjectCardMenus(page,label,menuLabel){
   const found=await page.evaluate(()=>{
-    const box=el=>{const r=el.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right};},
-      wraps=[...document.querySelectorAll(".project-card-wrap")];
-    return{count:wraps.length,innerWidth,wrap:wraps[0]&&box(wraps[0]),card:wraps[0]&&box(wraps[0].querySelector(".project-card")),button:wraps[0]&&box(wraps[0].querySelector(".btn"))};
+    const box=el=>{if(!el)return null;const r=el.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right};};
+    return{innerWidth,cards:document.querySelectorAll(".project-list .project-card").length,
+      danger:document.querySelectorAll(".project-card-wrap>.btn.danger").length,
+      emptyDelete:[...document.querySelectorAll("#app-main button")].filter(node=>node.textContent.trim()==="Delete empty project").length,
+      wraps:[...document.querySelectorAll(".project-list>.project-card-wrap")].map(wrap=>({name:wrap.querySelector(".project-card b").textContent,
+        menus:wrap.querySelectorAll("[data-project-menu]").length,cards:wrap.querySelectorAll(".project-card").length,
+        aria:wrap.querySelector("[data-project-menu]")?.getAttribute("aria-label"),
+        wrap:box(wrap),card:box(wrap.querySelector(".project-card")),menu:box(wrap.querySelector("[data-project-menu]"))}))};
   });
-  assert.strictEqual(found.count,1,label+": one empty project card");
-  const {wrap,card,button}=found;
-  assert(card.width>=0.55*wrap.width,`${label}: card ${card.width} of ${wrap.width}`);
-  assert(button.width>=48&&button.height>=48,`${label}: button ${button.width}x${button.height}`);
-  assert(!intersects(card,button),label+": card and button overlap");
-  for(const part of[card,button])assert(part.x>=0&&part.right<=found.innerWidth,label+": inside the viewport");
-  assert(button.y<card.bottom&&card.y<button.bottom,label+": button beside the card, not below it");
+  assert(found.wraps.length>0,label+": project tiles");
+  assert.strictEqual(found.wraps.length,found.cards,label+": every project card in a tile");
+  assert.strictEqual(found.danger+found.emptyDelete,0,label+": no empty-project delete button");
+  for(const tile of found.wraps){
+    const where=`${label}: ${tile.name}`,{wrap,card,menu}=tile;
+    assert.deepStrictEqual([tile.menus,tile.cards],[1,1],where+": one card and one menu button");
+    assert(menu.width>=47.5&&menu.height>=47.5,`${where}: menu ${menu.width}x${menu.height}`);
+    assert(menu.x>=wrap.x-.5&&menu.right<=wrap.right+.5&&menu.y>=wrap.y-.5&&menu.bottom<=wrap.bottom+.5,where+": menu inside its tile");
+    for(const part of[card,menu])assert(part.x>=0&&part.right<=found.innerWidth+.5,where+": inside the viewport");
+    assert(!intersects(card,menu),where+": card and menu overlap");
+    assert(card.width>=wrap.width-64,`${where}: card ${card.width} of ${wrap.width}`);
+    if(menuLabel)assert.strictEqual(tile.aria,menuLabel.replace("{name}",tile.name),where+": menu label");
+  }
 }
 // Negative test: a name clipped by overflow:hidden must make the detector fail, whatever the page state.
 async function assertDetectorCatchesClipping(page,containerSelector,label){
@@ -2560,17 +1578,18 @@ async function assertDetectorCatchesClipping(page,containerSelector,label){
 async function testStakeoutActions(page,browser){
   assert(STAKEOUT_SET_DOC&&STAKEOUT_SET_DOC.set_id==="so-3a4739b9","the sample set document comes from stakeout.validate_import");
   const errors=[];page.on("pageerror",error=>errors.push(error.message));
-  const T=require(root+"/i18n.js").dictionaries,m=stakeoutMock,SET="so-3a4739b9",P2="so-3a4739b9/2/1",P2_PATH="projects/p1/stakeout/target/so-3a4739b9%2F2%2F1";
+  // #113 B1 (Q14): the actions are the bar of the stakeout mode on the field page (Record | Skip; "…" holds Found on site).
+  const T=require(root+"/i18n.js").dictionaries,m=stakeoutMock,SET="so-3a4739b9",P2="so-3a4739b9/2/1",P2_PATH="measure/stakeout/so-3a4739b9%2F2%2F1";
   const go=hash=>page.evaluate(value=>{location.hash=value;},hash);
   const posts=action=>m.posts.filter(post=>post.action===action);
   const progressGets=()=>requestLog.filter(entry=>entry.path==="/api/stakeout/progress").length;
   const reset=()=>{stakeoutReset();Object.assign(m,{wp4a:true,progressLive:true});tracking.active_project_id="p1";};
   const clearDock=()=>page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
   const dockShows=(kind,text,timeout)=>page.waitForFunction(([k,t])=>[...document.querySelectorAll("#feedback-dock .feedback-item."+k+" .feedback-text")].some(node=>node.textContent===t),[kind,text],{timeout:timeout||10000});
-  const button=action=>page.locator('.stakeout-actions [data-stakeout-actions] [data-action="'+action+'"]');
-  const buttons=()=>page.evaluate(()=>[...document.querySelectorAll(".stakeout-actions [data-stakeout-actions] button")].map(node=>[node.dataset.action,node.disabled,node.textContent]));
-  const enabled=action=>page.waitForSelector('.stakeout-actions [data-stakeout-actions] [data-action="'+action+'"]:not([disabled])');
-  const openTarget=async(path=P2_PATH)=>{await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go(path);await page.waitForSelector(".stakeout-guide .guide-name");};
+  const button=action=>page.locator('#shell-action-bar [data-action="'+action+'"]');
+  const buttons=()=>page.evaluate(()=>[...document.querySelectorAll("#shell-action-bar button[data-action]")].map(node=>[node.dataset.action,node.disabled,node.querySelector("span:not(.kit-mark)")?.textContent||node.textContent]));
+  const enabled=action=>page.waitForSelector('#shell-action-bar [data-action="'+action+'"]:not([disabled])');
+  const openTarget=async(path=P2_PATH)=>{await go("projects");await page.waitForSelector(".project-list");await go(path);await page.waitForSelector(".field-lead .stakeout-guide .guide-name");};
   const openReady=async()=>{await openTarget();await enabled("confirm");};
   for(const lang of ["en","de"]){
     const D=T[lang],label="stakeout actions "+lang;
@@ -2579,51 +1598,25 @@ async function testStakeoutActions(page,browser){
     // map alone (min-height 460 px) ends at about 571 px and the mobile navigation covers the rest, so the button cannot be in view
     // without scrolling; it is the first thing below the map, and one short scroll shows it uncovered.
     // (j) uses the same visit: the map of p1 carries a stakeout point.
-    extraMapPoints=[{id:"s1",type:"stakeout",name:"Point 2",note:"",coordinate:[999999943,5100000027,412345],chainage_m:null,
+    mockBoard.extraMapPoints=[{id:"s1",type:"stakeout",name:"Point 2",note:"",coordinate:[999999943,5100000027,412345],chainage_m:null,
       measurement:{precision:"e8",fix_quality:4,fix_status:"RTK_FIXED",satellites:20,hdop:.6,quality:{accepted:true,reasons:[]},source:"stakeout_verified"}}];
     await page.setViewportSize({width:360,height:640});await go("projects/p1");
     await page.waitForSelector(".map-canvas .survey-map");
-    // User decision 30.10.: a "Stakeout" overlay in a free corner of the map as well: at 360 x 640 in view without scrolling,
-    // not under the navigation, 48 px, no map tool, chip, legend, scale or cache stamp covered; 320 px without overflow; after a partial
-    // (delta) and a full map update exactly one overlay.
-    const overlay=()=>page.evaluate(()=>{const link=document.querySelector(".map-canvas .map-stakeout"),b=link.getBoundingClientRect(),hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2),
-      boxes=[...document.querySelectorAll(".map-canvas .map-tools .btn,.map-canvas .map-tools .map-zoom,.map-canvas .map-menu>summary,.map-canvas .quality-chip,.map-canvas .map-legend,.map-canvas .map-label,.map-canvas>.stale-stamp")].filter(el=>el.getClientRects().length&&getComputedStyle(el).visibility!=="hidden").map(el=>Object.assign(el.getBoundingClientRect().toJSON(),{name:el.className.baseVal??el.className})),
-      canvas=document.querySelector(".map-canvas").getBoundingClientRect();
-      return{count:document.querySelectorAll(".map-stakeout").length,top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height,viewport:innerHeight,scroll:scrollY,
-        hit:Boolean(hit&&(hit===link||link.contains(hit))),overlap:boxes.filter(r=>!(r.right<=b.left+.5||r.left>=b.right-.5||r.bottom<=b.top+.5||r.top>=b.bottom-.5)).map(r=>r.name),
-        inCanvas:b.left>=canvas.left&&b.right<=canvas.right&&b.top>=canvas.top&&b.bottom<=canvas.bottom,href:link.getAttribute("href"),text:link.textContent.trim(),scrollWidth:document.documentElement.scrollWidth,width0:innerWidth};});
-    const overlayOk=(o,at)=>{assert(o.count===1&&o.scroll===0&&o.top>=0&&o.bottom<=o.viewport&&o.hit&&o.overlap.length===0&&o.inCanvas&&o.width>=47.5&&o.height>=47.5&&o.scrollWidth<=o.width0+1,label+": stakeout overlay "+at+" "+JSON.stringify(o));
-      assert.strictEqual(o.href,"/#projects/p1/stakeout",label+": overlay link");assert(o.text.endsWith(D["stakeout.entry"]),label+": overlay text "+o.text);};
-    await page.evaluate(()=>scrollTo(0,0));overlayOk(await overlay(),"360 x 640");
-    await page.setViewportSize({width:320,height:640});await page.evaluate(()=>scrollTo(0,0));await page.waitForTimeout(200);
-    overlayOk(await overlay(),"320 x 640");assertLayout(await layoutAudit(page),label+": project map with overlay 320");
-    const pointsBefore=await page.locator(".map-point").count();mapRevision=2;live.revision=2;
-    await page.waitForFunction(n=>document.querySelectorAll(".map-point").length>n,pointsBefore,{timeout:8000});
-    assert.strictEqual(await page.locator(".map-stakeout").count(),1,label+": one overlay after a delta");
-    mapRevision=1;live.revision=1;
-    await page.waitForFunction(n=>document.querySelectorAll(".map-point").length===n,pointsBefore,{timeout:8000});
-    assert.strictEqual(await page.locator(".map-stakeout").count(),1,label+": one overlay after a full redraw");
-    if(lang==="en"){for(const theme of ["light","dark","high-contrast"]){
-      await page.evaluate(value=>localStorage.setItem("rtk-theme",value),theme);await page.reload();
-      await page.waitForSelector(`html[data-theme="${theme}"]`);await page.waitForSelector(".map-canvas .map-stakeout");
-      assert.deepStrictEqual(await auditContrast(page,".map-stakeout,.map-stakeout *"),[],label+": overlay contrast in "+theme);
-      assert(await page.evaluate(()=>window.__contrastChecked)>0,label+": overlay text checked in "+theme);}
-      await page.evaluate(()=>localStorage.removeItem("rtk-theme"));await page.reload();await page.waitForSelector(".map-canvas .map-stakeout");}
-    await page.setViewportSize({width:360,height:640});await page.evaluate(()=>scrollTo(0,0));
-    const entry=await page.evaluate(()=>{const link=document.querySelector('[data-slot="project-tools"] .stakeout-entry a'),b=link.getBoundingClientRect(),
-      hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2),map=document.querySelector(".map-canvas").getBoundingClientRect(),
-      lists=document.querySelector(".map-panel details").getBoundingClientRect();
-      return{top:b.top,bottom:b.bottom,viewport:innerHeight,scroll:scrollY,hit:Boolean(hit&&(hit===link||link.contains(hit))),mapBottom:map.bottom,listsTop:lists.top,text:link.textContent};});
-    assert(entry.mapBottom<=entry.top+1&&entry.top-entry.mapBottom<=48&&entry.bottom<=entry.listsTop,label+": map, then right below it the stakeout entry, then the lists "+JSON.stringify(entry));
-    const shown=await page.evaluate(()=>{const link=document.querySelector('[data-slot="project-tools"] .stakeout-entry a');link.scrollIntoView({block:"center"});
-      const b=link.getBoundingClientRect(),hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);return{scroll:scrollY,hit:Boolean(hit&&(hit===link||link.contains(hit))),top:b.top,bottom:b.bottom,viewport:innerHeight};});
-    assert(shown.hit&&shown.top>=0&&shown.bottom<=shown.viewport&&shown.scroll<=entry.bottom-entry.viewport+shown.viewport/2+1,label+": one short scroll shows the entry uncovered "+JSON.stringify(shown));
-    assert.strictEqual(entry.text,D["stakeout.entry"],label+": entry label");
+    await page.locator('[data-project-tab="stakeout"]').click();
+    // #113 A1: the tab holds the target list; its lead is a full touch target.
+    const entry=page.locator('#project-stakeout [data-action="guide"]');await entry.waitFor();
+    assert.strictEqual(await page.locator('#project-stakeout [data-bridge]').count(),0,label+": no bridge row");
+    await entry.scrollIntoViewIfNeeded();const box=await entry.boundingBox();assert(box.width>=48&&box.height>=48,label+": stakeout lead target");
+    const overlay=page.locator(".map-canvas .map-stakeout");assert.strictEqual(await overlay.count(),0,label+": no stakeout entry on the map");
+    const pointsBefore=await page.locator(".map-point").count();mockBoard.mapRevision=2;live.revision=2;
+    await page.waitForFunction(n=>document.querySelectorAll(".map-point").length>n,pointsBefore,{timeout:8000});assert.strictEqual(await overlay.count(),0,label+": no map entry after a delta");
+    mockBoard.mapRevision=1;live.revision=1;await page.waitForFunction(n=>document.querySelectorAll(".map-point").length===n,pointsBefore,{timeout:8000});assert.strictEqual(await overlay.count(),0,label+": no map entry after a full redraw");
+    assertLayout(await layoutAudit(page),label+": project map and action bar");
     await page.setViewportSize({width:390,height:844});
     // (j) the project view names a stakeout point by its type text.
     await page.waitForFunction(text=>[...document.querySelectorAll("#app-main .point-row")].some(row=>row.textContent.includes(text)),D["asset.stakeout"]);
-    extraMapPoints=[];
-    // (a) Confirm: "Saving…" while the device answers, "Saved" only after the 200; expect_gen comes from the progress list.
+    mockBoard.extraMapPoints=[];
+    // (a) Record: "Saving…" while the device answers, "Saved" only after the 200; expect_gen comes from the progress list.
     m.floors[SET]=2;m.targets[P2]={status:"open",gen:3,mode:null,point_id:null};
     await openReady();
     m.actionAnswers.confirm=[{delay:1500}];await clearDock();
@@ -2635,7 +1628,6 @@ async function testStakeoutActions(page,browser){
     assert.strictEqual(await page.locator("#feedback-dock .feedback-item.ok").count(),0,label+": no success before the answer");
     await dockShows("ok",D["stakeout.saved"]);
     assert.deepStrictEqual(posts("confirm").map(post=>[post.tid,post.expect_gen,post.mode,/^[0-9a-f]{16}$/.test(post.cmd)]),[[P2,3,"verified",true]],label+": one confirm with expect_gen 3");
-    await enabled("reopen");
     assert.strictEqual(m.targets[P2].status,"confirmed",label+": confirmed on the device");
     // (b) two lost connections (the first after the device saved) and then the repeat: saved, three equal bodies.
     reset();await openReady();await clearDock();
@@ -2654,18 +1646,18 @@ async function testStakeoutActions(page,browser){
     assert.strictEqual(posts("confirm").length,3,label+": three attempts");
     for(let i=0;i<30&&progressGets()<=listsBefore;i++)await page.waitForTimeout(100);
     assert(progressGets()>listsBefore,label+": the progress list is loaded again");
-    // (i) layout with a dock message: 5 widths, buttons 48 px, inside the viewport, no overlap, "Next target" stays.
+    // (i) layout with a dock message: 5 widths, the bar's buttons 48 px, inside the viewport, no message over them.
     for(const width of [320,360,390,480,1280]){
       await page.setViewportSize({width,height:width>=1280?900:640});await page.waitForTimeout(300);
-      const view=await page.evaluate(()=>{const r=el=>{const b=el.getBoundingClientRect();return{top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height};},dock=document.querySelector(".stakeout-actions");dock.scrollIntoView({block:"nearest"});
-        return{dock:r(dock),buttons:[...dock.querySelectorAll("button")].filter(b=>b.checkVisibility()).map(b=>[b.dataset.action,r(b)]),items:[...document.querySelectorAll("#feedback-dock .feedback-item")].map(r),
+      const view=await page.evaluate(()=>{const r=el=>{const b=el.getBoundingClientRect();return{top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height};},bar=document.querySelector("#shell-action-bar");
+        return{bar:r(bar),buttons:[...bar.querySelectorAll("button[data-action]")].filter(b=>b.checkVisibility()).map(b=>[b.dataset.action,r(b)]),items:[...document.querySelectorAll("#feedback-dock .feedback-item")].map(r),
           width:innerWidth,height:innerHeight,scroll:document.documentElement.scrollWidth};});
       const at=label+" "+width+" px";
       assert(view.scroll<=view.width+1,at+": no horizontal scroll");
-      assert.deepStrictEqual(view.buttons.map(row=>row[0]),["confirm","found","skip","next"],at+": the action bar and Next target");
+      assert.deepStrictEqual(view.buttons.map(row=>row[0]),["skip","confirm"],at+": Skip | Record");
       for(const [action,b] of view.buttons){assert(b.width>=47.5&&b.height>=47.5,at+": "+action+" 48 px "+JSON.stringify(b));assert(b.left>=-1&&b.right<=view.width+1&&b.top>=-1&&b.bottom<=view.height+1,at+": "+action+" in the viewport "+JSON.stringify(b));}
       assert(view.items.length,at+": the dock message is there");
-      assert(view.items.every(b=>b.bottom<=view.dock.top||b.top>=view.dock.bottom||b.right<=view.dock.left||b.left>=view.dock.right),at+": no message over the actions "+JSON.stringify(view));
+      assert(view.items.every(b=>b.bottom<=view.bar.top||b.top>=view.bar.bottom||b.right<=view.bar.left||b.left>=view.bar.right),at+": no message over the actions "+JSON.stringify(view));
       assertLayout(await layoutAudit(page),at);
     }
     await page.setViewportSize({width:390,height:844});
@@ -2678,91 +1670,67 @@ async function testStakeoutActions(page,browser){
     for(let i=0;i<30&&progressGets()<=listsChanged;i++)await page.waitForTimeout(100);
     assert(progressGets()>listsChanged,label+": list loaded again after target_changed");
     assert.strictEqual(posts("confirm").length,1,label+": no repeat after target_changed");
-    // (e) settling or an old frame: Confirm locked, no request.
+    // (e) settling or an old frame: Record locked, no request.
     reset();await openReady();
     m.packet={...m.packet,guidance:{...STAKEOUT_PACKET.guidance,state:"settling"}};
-    await page.waitForSelector('.stakeout-actions [data-action="confirm"][disabled]');
+    await page.waitForSelector('#shell-action-bar [data-action="confirm"][disabled]');
     m.packet={...m.packet,guidance:{...STAKEOUT_PACKET.guidance}};await enabled("confirm");
     const hold=stakeoutLiveHold();
-    await page.waitForSelector('.stakeout-actions [data-action="confirm"][disabled]',{timeout:6000});
-    assert.strictEqual(await button("found").isDisabled(),true,label+": no found on site with an old frame");
+    await page.waitForSelector('#shell-action-bar [data-action="confirm"][disabled]',{timeout:6000});
     await button("confirm").click({force:true}).catch(()=>{});await page.waitForTimeout(300);
     assert.strictEqual(posts("confirm").length,0,label+": no confirm request with an old frame");
     hold.release();await enabled("confirm");
-    // (f) found on site with a note: mode manual, the note in the body.
-    await clearDock();await button("found").click();
-    const sheet=page.locator("dialog[open]");await sheet.waitFor();
+    // (f) "…" → found on site with a note: mode manual, the note in the body.
+    await clearDock();await page.locator('.stakeout-guide button[aria-label="'+D["stakeout.guide.more"]+'"]').click();
+    await page.locator("dialog[open] .kit-list-row",{hasText:D["stakeout.action.found"]}).click();
+    const sheet=page.locator('dialog[open]:has(input[name="note"])');await sheet.waitFor();
     assert.strictEqual(await sheet.locator('input[name="note"]').getAttribute("maxlength"),"500",label+": note up to 500");
     await sheet.locator('input[name="note"]').fill("By the fence");
     await sheet.locator('button[type="submit"]').click();
     await dockShows("ok",D["stakeout.saved"]);
     assert.deepStrictEqual(posts("confirm").map(post=>[post.mode,post.note,post.expect_gen]),[["manual","By the fence",0]],label+": found on site body");
-    await enabled("reopen");
-    // (g) Skip, then the list shows the status; Reopen opens it again with the next generation.
+    // (g) Skip: the project tab's list shows the status.
     reset();await openReady();await clearDock();
-    await button("skip").click();await enabled("reopen");
-    assert.deepStrictEqual(posts("skip").map(post=>post.expect_gen),[0],label+": one skip");
-    await go("projects/p1/stakeout/targets");
-    await page.waitForFunction(([tid,text])=>{const row=document.querySelector('a.target-row[data-tid="'+tid+'"]');return row&&row.textContent.includes(text);},[P2,D["stakeout.status.skipped"]]);
-    await openTarget();await enabled("reopen");await button("reopen").click();await enabled("confirm");
-    assert.deepStrictEqual(posts("reopen").map(post=>post.expect_gen),[0],label+": reopen with the skipped generation");
-    assert.deepStrictEqual(m.targets[P2],{status:"open",gen:1,mode:null,point_id:null},label+": open at generation 1");
-    // (h) leaving the page during a slow answer: only a dock message, no change on the next page, no further request.
-    await clearDock();m.actionAnswers.skip=[{delay:2500}];
+    await button("skip").click();await dockShows("ok",D["stakeout.saved"]);
+    assert.deepStrictEqual(posts("skip").map(post=>[post.tid,post.expect_gen]),[[P2,0]],label+": one skip");
+    await go("projects/p1/stakeout");
+    await page.waitForFunction(([tid,text])=>{const row=document.querySelector('#project-stakeout [data-target-list] [data-tid="'+tid+'"]');return row&&row.textContent.includes(text);},[P2,D["stakeout.status.skipped"]]);
+    // (h) leaving during a slow answer: the ended mode reports nothing and changes nothing on the next page, no further request.
+    reset();await openReady();await clearDock();m.actionAnswers.skip=[{delay:2500}];
     await button("skip").click();await page.waitForTimeout(200);
-    await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));
+    await go("projects");await page.waitForSelector(".project-list");
     await page.evaluate(()=>{document.querySelector("#app-main").dataset.testMark="kept";});
-    await dockShows("ok",D["stakeout.saved"]);await page.waitForTimeout(1500);
-    assert.strictEqual(posts("skip").length,2,label+": no further request after leaving");
-    assert.strictEqual(await page.locator("#app-main .stakeout-page").count(),0,label+": the next page stays");
-    // (k) live status unknown: WP3's mark, no action buttons.
-    reset();await openReady();
-    m.packet={...m.packet,target:{...m.packet.target,status:"unknown"}};
-    await page.waitForFunction(()=>!document.querySelector(".stakeout-actions [data-stakeout-actions] button"));
-    await page.waitForFunction(tid=>{const mark=document.querySelector('.stakeout-map .stakeout-target[data-tid="'+tid+'"]');return mark&&mark.dataset.status==="unknown";},P2);
-    // (l) 503 stakeout_write_uncertain: its text, exactly one request; the live reason locks every button and is shown.
+    await page.waitForTimeout(3500);
+    assert.strictEqual(posts("skip").length,1,label+": no further request after leaving");
+    assert.strictEqual(await page.locator("#feedback-dock .feedback-item.ok").count(),0,label+": no success of an ended mode");
+    assert.strictEqual(await page.evaluate(()=>document.querySelector("#app-main").dataset.testMark),"kept",label+": the next page stays");
+    // (l) 503 stakeout_write_uncertain: its text, exactly one request; the live reason locks the bar and is shown.
     reset();await openReady();await clearDock();
     m.actionAnswers.skip=[{status:503,body:{error:"stakeout_write_uncertain",message:"A stakeout change may not be stored; restart the device."}}];
     await button("skip").click();
     await dockShows("critical",D["stakeout.error.stakeout_write_uncertain"]);await page.waitForTimeout(2500);
     assert.strictEqual(posts("skip").length,1,label+": write_uncertain is never repeated");
     m.packet={...m.packet,guidance:{...STAKEOUT_PACKET.guidance,reasons:["write_uncertain"]}};
-    await page.waitForFunction(text=>document.querySelector(".stakeout-guide").textContent.includes(text),D["stakeout.reason.write_uncertain"]);
-    await page.waitForFunction(()=>{const list=[...document.querySelectorAll(".stakeout-actions [data-stakeout-actions] button")];return list.length&&list.every(node=>node.disabled);});
-    // (m) Codex review P2: a progress list that fails (503, lost connection) leaves no action but a notice with "Load again";
-    // while it fails at most one reload per 10 s on live packets; a tap (live held, so no packet helps) or the next packets
-    // after recovery bring the actions back; also when the reload after Confirm fails; the same notice in the overview.
-    reset();m.progressFail="busy";
-    await openTarget();
-    await page.waitForSelector('.stakeout-actions [data-notice="stakeout-progress"] [data-action="reload-progress"]');
-    assert((await page.textContent('.stakeout-actions [data-notice="stakeout-progress"]')).includes(D["stakeout.progress_failed"]),label+": progress notice text");
-    const failFrom=progressGets();await page.waitForTimeout(12500);
-    const failing=progressGets()-failFrom;
-    assert(failing>=1&&failing<=2,label+": at most one automatic reload per 10 s while failing ("+failing+")");
-    assert.strictEqual(await page.locator('.stakeout-actions [data-stakeout-actions] button:not([data-action="reload-progress"])').count(),0,label+": no action while the progress is unknown");
-    const heldProgress=stakeoutLiveHold();m.progressFail=null;
-    await page.click('[data-action="reload-progress"]');
-    await enabled("skip");
-    heldProgress.release();await enabled("confirm");
-    await clearDock();m.progressFail="abort";
-    await button("confirm").click();await dockShows("ok",D["stakeout.saved"]);
-    await page.waitForSelector('.stakeout-actions [data-notice="stakeout-progress"]');
-    m.progressFail=null;
-    await page.waitForSelector('.stakeout-actions [data-stakeout-actions] [data-action="reopen"]:not([disabled])',{timeout:15000});
-    m.progressFail="abort";
-    await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go("projects/p1/stakeout");
-    await page.waitForSelector('.stakeout-overview [data-notice="stakeout-progress"] [data-action="reload-progress"]');
+    // One reason line: the device's latch (calm text) or the packet's reason, whichever the mode holds.
+    await page.waitForFunction(texts=>texts.some(text=>document.querySelector(".stakeout-guide .guide-reason").textContent===text),[D["stakeout.reason.write_uncertain"],D["stakeout.calm.stakeout_write_uncertain"]]);
+    // Review F7: the latch locks every action of the bar and the "…" sheet's entry.
+    await page.waitForFunction(more=>{const list=[...document.querySelectorAll("#shell-action-bar button[data-action]"),document.querySelector('.stakeout-guide button[aria-label="'+more+'"]')];return list.length===3&&list.every(node=>node&&node.disabled);},D["stakeout.guide.more"]);
+    // (m) Codex review P2: a progress list that fails leaves a notice with "Load again" on the project's stakeout tab.
+    reset();m.progressFail="abort";
+    await go("projects");await page.waitForSelector(".project-list");await go("projects/p1/stakeout");
+    await page.waitForSelector('#project-stakeout [data-notice="stakeout-progress"] [data-action="reload-progress"]');
+    assert((await page.textContent('#project-stakeout [data-notice="stakeout-progress"]')).includes(D["stakeout.progress_failed"]),label+": progress notice text");
     const heldOverview=stakeoutLiveHold();m.progressFail=null;
-    await page.click('.stakeout-overview [data-action="reload-progress"]');
-    await page.waitForSelector('.stakeout-overview [data-notice="stakeout-progress"]',{state:"detached"});
+    await page.click('#project-stakeout [data-action="reload-progress"]');
+    await page.waitForSelector('#project-stakeout [data-notice="stakeout-progress"]',{state:"detached"});
     heldOverview.release();
     // B3 (plan change B-5): one project-wide export entry in the overview, a sheet with GeoJSON and CSV, no set_id.
     reset();m.sets.p1.push({...structuredClone(STAKEOUT_SET_DOC),set_id:"so-0000abcd"});
     await page.setViewportSize({width:320,height:640});
     await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go("projects/p1/stakeout");
-    await page.waitForSelector('.stakeout-overview [data-set-id="so-0000abcd"]');
-    assert.strictEqual(await page.locator('.stakeout-overview [data-slot="stakeout-export"] [data-action="stakeout-export"]').count(),1,label+": one export entry");
-    assert.strictEqual(await page.locator('[data-set-id] [data-action*="export"], [data-set-id] a[href*="export"]').count(),0,label+": no export per set");
+    await page.waitForSelector('#project-stakeout [data-set-id="so-0000abcd"]');
+    assert.strictEqual(await page.locator('#project-stakeout [data-action="stakeout-export"]').count(),1,label+": one export entry");
+    assert.strictEqual(await page.locator('[data-set-id] [data-action*="export"], [data-set-id] a[href*="export"]').count(),2*(await page.locator("#project-stakeout [data-set-id]").count()),label+": two exports per set");
     const exportButton=page.locator('[data-action="stakeout-export"]');
     assert.strictEqual((await exportButton.textContent()).trim(),D["stakeout.export"],label+": export label");
     const exportBox=await exportButton.boundingBox();assert(exportBox.height>=47.5&&exportBox.width>=47.5,label+": export button 48 px");
@@ -2810,52 +1778,44 @@ async function testStakeout(page,browser){
   const mark=selector=>page.evaluate(value=>{const node=document.querySelector(value);node.dataset.testMark="kept";},selector);
   const marked=selector=>page.evaluate(value=>{const node=document.querySelector(value);return Boolean(node&&node.dataset.testMark==="kept");},selector);
   // Touch targets inside the page (and an open sheet); a text link only needs the height.
-  const smallTargets=()=>page.evaluate(()=>{const found=[];for(const el of document.querySelectorAll("#app-main button,#app-main a,#app-main summary,#app-main input[type=checkbox],#app-main input[type=file],dialog[open] button,dialog[open] input")){
+  const smallTargets=()=>page.evaluate(()=>{const found=[];for(const el of document.querySelectorAll("#app-main button,#app-main a,#app-main summary,#app-main input[type=checkbox],#app-main input[type=file],#shell-action-bar button,#shell-capture button,dialog[open] button,dialog[open] input")){
     if(el.closest("svg"))continue;const rect=el.getBoundingClientRect();if(!rect.width||!rect.height||!el.checkVisibility())continue;
     const link=el.matches("a.text-link");if(rect.height<47.5||!link&&rect.width<47.5)found.push([el.tagName.toLowerCase()+"."+[...el.classList].join("."),(el.textContent||"").trim().slice(0,30),Math.round(rect.width),Math.round(rect.height)]);}return found;});
   const liveGaps=list=>{let worst=0;for(let i=1;i<list.length;i++)worst=Math.max(worst,list[i].at-list[i-1].at);return worst;};
-  // A fresh overview mount: leave the route first, so the next hash mounts the page again.
-  const openOverview=async(id="p1")=>{await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go("projects/"+id+"/stakeout");await page.waitForSelector('.stakeout-overview [data-set-id], .stakeout-calm, .stakeout-overview [data-part="sets"] li');};
+  // #113 A1: the overview and the target list are the project's stakeout tab (mountProjectTargets).
+  const TAB="#project-stakeout",ROW=TAB+" [data-target-list] [data-tid]",row=tid=>TAB+' [data-target-list] [data-tid="'+tid+'"]';
+  const settingsButton=TAB+" .targets-controls > .kit-button",importButton=TAB+" .targets-filled > .inline-actions > .kit-button:last-child",progressBar=TAB+" .kit-progress";
+  const openSet=async id=>{const card=page.locator(TAB+' [data-set-id="'+id+'"]');if(!await card.evaluate(node=>node.open))await card.locator("summary").click();return card;};
+  const deleteSet=async id=>{await (await openSet(id)).locator(".danger").click();};
+  // A fresh tab mount: leave the route first, so the next hash mounts the page again.
+  const openOverview=async(id="p1")=>{await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go("projects/"+id+"/stakeout");await page.waitForSelector(TAB+' [data-set-id], '+TAB+' [data-notice="stakeout-calm"], '+TAB+' .targets-empty:not([hidden])');};
   stakeoutReset();
   for(const lang of ["en","de"]){
     const D=T[lang],label="stakeout "+lang;
     stakeoutReset();tracking.active_project_id="p1";await setLanguage(lang);
-    // (a) the entry in the project panel opens the overview inside the project.
+    // (a) the project's third tab is the target list (#113 A1); the page keeps the project's title.
     await go("projects/p1");
-    const entry=page.locator('[data-slot="project-tools"] .stakeout-entry a');
-    await entry.waitFor();
-    assert.strictEqual((await entry.textContent()).trim(),D["stakeout.entry"],label+": entry label");
-    await entry.click();
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout");
-    await page.waitForSelector(".stakeout-overview [data-set-id]");
-    assert.strictEqual(await page.textContent("#view-title"),"Project",label+": the title is the project name");
-    assert.strictEqual(await page.getAttribute('#mobile-nav [data-route="projects"]',"aria-current"),"page",label+": Projects stays current");
-    const row=page.locator('[data-set-id="so-3a4739b9"]');
+    await page.locator('[data-project-tab="stakeout"]').click();
+    await page.waitForSelector(TAB+" [data-set-id]");
+    assert.strictEqual(await page.textContent("#view-title"),tracking.projects.find(project=>project.id==="p1").name,label+": the title is the project");
+    assert.strictEqual(await page.getAttribute('#mobile-nav [data-route="projects"]',"aria-current"),"page",label+": Projects is current");
+    const row=page.locator(TAB+' [data-set-id="so-3a4739b9"]');
     assert((await row.textContent()).includes("stakeout_sample.geojson"),label+": file name");
     assert((await row.textContent()).includes(fill(D["stakeout.set_targets"],{count:12})),label+": 12 targets");
-    await page.waitForFunction(text=>document.querySelector('[data-part="counts"]').textContent.startsWith(text),fill(D["stakeout.counts"],{targets:12,open:12,confirmed:0,skipped:0}));
-    // (k) the export slot holds WP4 B3's one project-wide entry (plan change B-5); no export button per set.
-    assert.strictEqual(await page.locator('.stakeout-overview [data-slot="stakeout-export"]').count(),1,label+": one export slot");
-    assert.strictEqual(await page.locator('[data-slot="stakeout-export"] > [data-action="stakeout-export"]').count(),1,label+": one project-wide export entry");
-    assert.strictEqual(await page.locator('[data-set-id] [data-action*="export"], [data-set-id] a[href*="export"]').count(),0,label+": no export per set");
-    // (b) an inactive project: a hint, no silent activation; the explicit tap refreshes the sections only.
-    const posts=since(trackingPostLog),gets=requestLog.length;
+    await page.waitForFunction(([selector,text])=>document.querySelector(selector).textContent.startsWith(text),[progressBar,fill(D["stakeout.list.confirmed_count"],{done:0,total:12})]);
+    // (k) one project-wide export entry (WP4 B3, plan change B-5); two exports per set inside its disclosure.
+    assert.strictEqual(await page.locator(TAB+' [data-action="stakeout-export"]').count(),1,label+": one project-wide export entry");
+    assert.strictEqual(await page.locator('[data-set-id] [data-action*="export"], [data-set-id] a[href*="export"]').count(),2*(await page.locator(TAB+" [data-set-id]").count()),label+": two exports per set");
+    // (b) an inactive project: the lead says why and the rows are no links; the tab activates nothing (the project page does).
+    const posts=since(trackingPostLog);
     await openOverview("p2");
-    await page.waitForSelector('[data-notice="stakeout-inactive"]');
-    assert.strictEqual(posts().filter(post=>post.action==="select_project").length,0,label+": no select_project without a tap");
-    await mark('[data-part="sets"]');
-    const trackingGets=requests("/api/tracking",gets).filter(entry=>entry.method==="GET"&&!entry.search).length,liveFrom=m.liveRequests.length;
-    await page.click('[data-notice="stakeout-inactive"] button');
-    await page.waitForSelector('[data-notice="stakeout-inactive"]',{state:"detached"});
-    assert.deepStrictEqual(posts().filter(post=>post.action==="select_project").map(post=>post.project_id),["p2"],label+": one select_project for p2");
-    assert.strictEqual(requests("/api/tracking",gets).filter(entry=>entry.method==="GET"&&!entry.search).length,trackingGets,label+": no page rebuild");
-    assert(await marked('[data-part="sets"]'),label+": the set list node stays");
-    await page.waitForTimeout(1500);
-    assert(liveGaps(m.liveRequests.slice(liveFrom-1))<=1600,label+": the live poll runs on without a gap");
+    await page.waitForFunction(text=>{const lead=document.querySelector('#project-stakeout [data-action="guide"]');return lead&&lead.disabled&&document.querySelector("#project-stakeout .targets-head").textContent.includes(text);},D["stakeout.list.lead_inactive"]);
+    assert.strictEqual(posts().filter(post=>post.action==="select_project").length,0,label+": no select_project from the tab");
+    assert.strictEqual(await page.locator(TAB+" [data-target-list] a[href]").count(),0,label+": rows are no links in an inactive project");
     tracking.active_project_id="p1";
     // (c) the settings sheet stays open and locked while the device answers, and shows a refusal inside.
     await openOverview("p1");
-    await page.click('[data-card="stakeout-settings"] button');
+    await page.click(settingsButton);
     const sheet=page.locator("dialog.stakeout-settings[open]");
     await sheet.waitFor();
     await sheet.locator('input[name="tolerance_m"]').fill("0.05");
@@ -2876,10 +1836,10 @@ async function testStakeout(page,browser){
     await sheet.locator('[data-action="save-settings"]').click();
     await page.waitForSelector("dialog.stakeout-settings",{state:"detached"});
     assert.deepStrictEqual(m.settingsPuts,[{tolerance_m:0.05,fine_radius_m:5},{tolerance_m:0.05,fine_radius_m:5}],label+": the PUT bodies");
-    assert.strictEqual(await page.textContent('[data-part="settings-line"]'),fill(D["stakeout.settings_line"],{tolerance:number(lang,0.05,2),fine:number(lang,5,1)}),label+": the card shows the answer");
+    assert((await page.textContent(settingsButton)).includes(fill(D["stakeout.settings_line"],{tolerance:number(lang,0.05,2),fine:number(lang,5,1)})),label+": the line shows the answer");
     // (d) removing a set sends the confirmed count the device must still have.
     m.actionAnswers.delete_set=[{status:409,body:{error:"storage_busy",message:"busy"}}];
-    await page.click('[data-set-id="so-3a4739b9"] [data-action="delete-set"]');
+    await deleteSet("so-3a4739b9");
     await page.locator("dialog[open] button.danger").click();
     await page.waitForFunction(()=>{const node=document.querySelector('[data-set-id="so-3a4739b9"] [data-set-error]');return node&&!node.hidden;});
     assert.strictEqual(await page.textContent('[data-set-id="so-3a4739b9"] [data-set-error]'),D["stakeout.error.storage_busy"],label+": busy refusal at the set");
@@ -2888,65 +1848,71 @@ async function testStakeout(page,browser){
     m.wp4a=true;m.progressEntry["so-3a4739b9"]={confirmed:2,verified:1,manual:1,skipped:0};
     await openOverview("p1");
     m.actionAnswers.delete_set=[{status:409,body:{error:"storage_busy",message:"busy"}}];
-    await page.click('[data-set-id="so-3a4739b9"] [data-action="delete-set"]');
+    await deleteSet("so-3a4739b9");
     await page.locator("dialog[open] button.danger").click();
     await page.waitForFunction(()=>{const node=document.querySelector('[data-set-id="so-3a4739b9"] [data-set-error]');return node&&!node.hidden;});
     assert.strictEqual(m.posts.pop().expected_confirmed,2,label+": WP4 A count");
     m.progressEntry["so-3a4739b9"]=null;
     await openOverview("p1");
-    assert(await page.locator('[data-set-id="so-3a4739b9"] [data-action="delete-set"]').isDisabled(),label+": removal locked while the progress is unknown");
-    assert.strictEqual(await page.textContent('[data-set-id="so-3a4739b9"] [data-blocked="delete"]'),D["stakeout.delete_blocked_unknown"],label+": the reason");
+    assert(await (await openSet("so-3a4739b9")).locator(".danger").isDisabled(),label+": removal locked while the progress is unknown");
+    assert.strictEqual(await page.textContent('[data-set-id="so-3a4739b9"] button.danger .kit-reason'),D["stakeout.delete_blocked_unknown"],label+": the reason");
     m.wp4a=false;m.progressEntry={};
     await openOverview("p1");
     const setsBefore=m.setRequests.length;
-    await page.click('[data-set-id="so-3a4739b9"] [data-action="delete-set"]');
+    await deleteSet("so-3a4739b9");
     await page.locator("dialog[open] button.danger").click();
     await page.waitForSelector('[data-set-id="so-3a4739b9"]',{state:"detached"});
     assert.strictEqual(m.setRequests.length,setsBefore,label+": no set download after the removal");
     m.sets.p1=[structuredClone(STAKEOUT_SET_DOC)];
-    // (e) four sets lock the import with a reason.
+    // (e) four sets lock the import with a reason (#113 A2: in the import sheet above the tab).
     m.extraSummaries.p1=[1,2,3].map(n=>({set_id:"so-0000000"+n,state:"damaged"}));
-    await openOverview("p1");
-    assert(await page.locator('[data-action="import"]').isDisabled(),label+": import locked at four sets");
-    assert.strictEqual(await page.textContent('[data-blocked="import"]'),D["stakeout.import_blocked_sets"],label+": the reason");
+    // A closed sheet takes its own entry back (asynchronously; it stays a forward entry), so (f) counts from before the sheet
+    // and waits until the sheet's history has settled.
+    await openOverview("p1");const length=await page.evaluate(()=>history.length);
+    await page.click(importButton);await page.waitForSelector("dialog.stakeout-import-sheet[open] .kit-drop");
+    await page.waitForFunction(text=>document.querySelector("dialog.stakeout-import-sheet[open]").textContent.includes(text),D["stakeout.import_blocked_sets"]);
+    await page.keyboard.press("Escape");await page.waitForSelector("dialog.stakeout-import-sheet[open]",{state:"detached"});
+    await page.waitForFunction(()=>!(history.state&&history.state.rtkSheet));
     m.extraSummaries={};
     // (f) an unknown sub-path becomes the overview without a new history entry.
-    const length=await page.evaluate(()=>history.length);
+    // #110: an unknown stakeout sub-path falls back to its project (prefix fallback of the route model).
     await go("projects/p1/stakeout/bogus");
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout");
-    await page.waitForSelector(".stakeout-overview");
+    await page.waitForFunction(()=>location.hash==="#projects/p1");
+    await page.waitForSelector(".map-workspace");
     assert.strictEqual(await page.evaluate(()=>history.length),length+1,label+": the bogus hash itself is the only new entry");
   }
   await setLanguage("en");
-  // (g) device load: one live request per second, no other poll, the pill stays Live; a 503 shows, the next packet heals.
+  // (g) device load (#113 A1, R-195): the tab reads /api/stakeout/live every 2 s and the project page /api/ui/live every
+  // 2 s (#117 refreshMap), never two live requests at once; the pill stays Live; a 503 shows, the next packet heals.
   stakeoutReset();await openOverview("p1");
   const from=requestLog.length,liveFrom=m.liveRequests.length;
   await page.waitForTimeout(10000);
-  const liveCount=m.liveRequests.length-liveFrom;
-  assert(liveCount>=9&&liveCount<=11,"stakeout: 9 to 11 live requests in 10 s, got "+liveCount);
-  assert.strictEqual(requests("/api/ui/live",from).length,0,"stakeout: no /api/ui/live");
+  const liveCount=m.liveRequests.length-liveFrom,uiLive=requests("/api/ui/live",from).length;
+  assert(liveCount>=4&&liveCount<=6,"stakeout: 4 to 6 stakeout live requests in 10 s, got "+liveCount);
+  assert(uiLive>=4&&uiLive<=6&&liveCount+uiLive<=12,"stakeout: 4 to 6 page live requests in 10 s, got "+uiLive);
   assert.strictEqual(requests("/api/tracking/map",from).length,0,"stakeout: no map poll");
   assert.strictEqual(m.liveMaxOpen,1,"stakeout: never two live requests at once");
   await page.waitForTimeout(2000);
   assert.strictEqual(await pill(),"live","stakeout: the header pill is Live after 12 s");
+  // R-63: one failed live answer changes nothing at once; only frame age (held from 3 s, disconnected from 10 s) does.
   m.liveQueue.push({status:503,body:{error:"unavailable",message:"Temporarily unavailable"}});
-  await page.waitForFunction(()=>document.getElementById("live-state").dataset.link==="error");
+  for(let i=0;i<4;i++){await page.waitForTimeout(500);assert.notStrictEqual(await pill(),"error","stakeout: one failed answer never disconnects");}
   await page.waitForFunction(()=>document.getElementById("live-state").dataset.link==="live");
   // (h) layouts and touch targets.
   for(const width of [320,360,390,480,1280]){
     await page.setViewportSize({width,height:800});await page.waitForTimeout(200);
-    assertLayout(await layoutAudit(page),"stakeout overview "+width);
-    assert.deepStrictEqual(await smallTargets(),[],"stakeout overview "+width+": touch targets");
+    assertLayout(await layoutAudit(page),"stakeout tab "+width);
+    assert.deepStrictEqual(await smallTargets(),[],"stakeout tab "+width+": touch targets");
   }
   await page.setViewportSize({width:320,height:640});
-  await page.click('[data-card="stakeout-settings"] button');await page.waitForSelector("dialog.stakeout-settings[open]");
+  await page.click(settingsButton);await page.waitForSelector("dialog.stakeout-settings[open]");
   await assertSheetLayout(page,"stakeout settings 320");
   await page.keyboard.press("Escape");await page.waitForSelector("dialog.stakeout-settings",{state:"detached"});
   await page.setViewportSize({width:360,height:900});
   for(const lang of ["en","de"]){
     const D=T[lang],label="stakeout calm "+lang;
     await setLanguage(lang);
-    // (i) a calm first overview: one notice, no error, no automatic retry; the tap loads again.
+    // (i) a calm first overview: one notice, no error, no automatic retry; the tap loads again (the tab's callout).
     await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await page.waitForTimeout(500);
     stakeoutReset();m.overviewAnswers.push({status:503,body:{error:"stakeout_busy",message:"busy"}});
     const overviewFrom=m.overviewRequests.length;
@@ -2958,26 +1924,27 @@ async function testStakeout(page,browser){
     await page.waitForTimeout(5000);
     assert.strictEqual(m.overviewRequests.length-overviewFrom,1,label+": no automatic retry");
     const calmLive=m.liveRequests.length-liveStart;
-    assert(calmLive>=4&&calmLive<=6,label+": the live poll keeps its pace, got "+calmLive);
+    assert(calmLive>=2&&calmLive<=3,label+": the live poll keeps its pace (2 s), got "+calmLive);
     assert.strictEqual(await dockErrors(),0,label+": no error in the dock");
-    await page.click('[data-action="retry-overview"]');
-    await page.waitForSelector(".stakeout-overview [data-set-id]");
+    await page.click(TAB+" .kit-callout button");
+    await page.waitForSelector(TAB+" [data-set-id]");
     assert.strictEqual(m.overviewRequests.length-overviewFrom,2,label+": one more overview per tap");
     assert.strictEqual(await page.locator('[data-notice="stakeout-calm"]').count(),0,label+": the notice is gone");
-    // (j) a calm refresh keeps the page; a calm live answer never turns the pill into an error.
-    await openOverview("p2");
-    await mark('[data-part="sets"]');
+    // (j) a calm refresh (the tab's return reads the overview again) keeps the page; a calm live answer never turns the
+    // pill into an error.
+    await openOverview("p1");
+    await mark(TAB+' [data-part="sets"]');
     m.overviewAnswers.push({status:503,body:{error:"stakeout_write_uncertain",message:"locked"}});
-    await page.click('[data-notice="stakeout-inactive"] button');
-    await page.waitForSelector('[data-notice="stakeout-calm"][data-code="stakeout_write_uncertain"]');
-    assert(await marked('[data-part="sets"]'),label+": the set list stays");
+    await page.locator('[data-project-tab="lines"]').click();await page.locator('[data-project-tab="stakeout"]').click();
+    await page.waitForSelector(TAB+' [data-notice="stakeout-calm"][data-code="stakeout_write_uncertain"]');
+    assert(await marked(TAB+' [data-part="sets"]'),label+": the set list stays");
     assert((await page.textContent('[data-notice="stakeout-calm"]')).includes(D["stakeout.calm.stakeout_write_uncertain"]),label+": write latch text");
     assert.strictEqual(await dockErrors(),0,label+": no dock error on a calm refresh");
     for(let i=0;i<4;i++)m.liveQueue.push({status:503,body:{error:"stakeout_write_uncertain",message:"locked"}});
     for(let i=0;i<6;i++){await page.waitForTimeout(500);assert.notStrictEqual(await pill(),"error",label+": the pill never shows unreachable");}
     assert.strictEqual(await page.locator('[data-notice="stakeout-calm"]').count(),1,label+": still one notice");
     m.actionAnswers.delete_set=[{status:503,body:{error:"stakeout_write_uncertain",message:"locked"}}];
-    await page.click('[data-set-id="so-3a4739b9"] [data-action="delete-set"]');
+    await deleteSet("so-3a4739b9");
     await page.locator("dialog[open] button.danger").click();
     await page.waitForFunction(()=>{const node=document.querySelector('[data-set-id="so-3a4739b9"] [data-set-error]');return node&&!node.hidden;});
     assert.strictEqual(await page.textContent('[data-set-id="so-3a4739b9"] [data-set-error]'),D["stakeout.error.stakeout_write_uncertain"],label+": the latch at the set");
@@ -2993,31 +1960,43 @@ async function testStakeout(page,browser){
     assert.strictEqual(await pill(),"live",label+": the pill stays Live with the latch");
     m.packet.guidance={...m.packet.guidance,reasons:[]};
   }
-  // Task 5: the import page, in English and German.
+  // Task 5: the import sheet above the stakeout tab (#113 A2), in English and German.
   const golden=JSON.parse(fs.readFileSync(root+"/tests/fixtures/stakeout_sample_package.json","utf8"));
-  const fileInput=".stakeout-import input[type=file]";
-  const openImport=async()=>{await openOverview("p1");await page.click('[data-action="import"]');await page.waitForSelector(fileInput);};
+  const SHEET_OPEN="dialog.stakeout-import-sheet[open]",fileInput=SHEET_OPEN+" input[type=file]",submitButton=SHEET_OPEN+' [data-action="submit"]';
+  const openImport=async()=>{await openOverview("p1");await page.click(importButton);await page.waitForSelector(fileInput,{state:"attached"});};
+  // A closed sheet takes its history entry back asynchronously; the next navigation waits for it (no entry left behind).
+  const sheetGone=async()=>{await page.waitForSelector(SHEET_OPEN,{state:"detached",timeout:8000});await page.waitForFunction(()=>!(history.state&&history.state.rtkSheet));},closeImport=async()=>{await page.keyboard.press("Escape");await sheetGone();};
+  const submitLabel=()=>page.locator(submitButton).evaluate(node=>node.kitModel().label);
   const pick=(name,text)=>page.setInputFiles(fileInput,text===undefined?root+"/tests/fixtures/"+name:{name,mimeType:"application/geo+json",buffer:Buffer.from(text)});
-  const importError=()=>page.waitForFunction(()=>{const node=document.querySelector("[data-import-error]");return node&&!node.hidden;});
+  const importError=()=>page.waitForFunction(()=>{const node=document.querySelector("dialog.stakeout-import-sheet[open] [data-import-error]");return node&&!node.hidden;});
   const pointCollection=coordinates=>JSON.stringify({type:"FeatureCollection",features:[{type:"Feature",properties:{name:"P"},geometry:{type:"Point",coordinates}}]});
   for(const lang of ["en","de"]){
     const D=T[lang],label="stakeout import "+lang;
     stakeoutReset();tracking.active_project_id="p1";await setLanguage(lang);
     // (a) sample file: preview, the selection and the request body of the language's package.
     await openImport();
-    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1/stakeout/import",label+": route");
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1/stakeout",label+": the sheet lies above the tab");
     await pick("stakeout_sample.geojson");
     await page.waitForSelector(".import-preview .import-part");
     const names=await page.$$eval(".import-part .import-part-name",nodes=>nodes.map(node=>node.textContent));
-    assert.deepStrictEqual(names,["Line A",fill(D["stakeout.default_point"],{n:2}),"Manhole","Route B (1)","Route B (2)"],label+": parts");
+    assert.deepStrictEqual(names,["Line A",fill(D["stakeout.default_point"],{n:2}),"Manhole","Route B (1)","Route B (2)","Area (1)"],label+": parts");
     assert.strictEqual(await page.locator('.import-part[data-part="0"] input[data-coord]:checked').count(),4,label+": Line A all four vertices chosen");
-    const skipped=await page.textContent(".import-skipped");
-    assert(skipped.includes("Polygon")&&skipped.includes(D["stakeout.skip_unsupported_geometry"]),label+": the polygon is listed as not imported");
-    assert.strictEqual(await page.textContent('[data-part="counter"]'),fill(D["stakeout.import_counter"],{count:12}),label+": counter");
-    assert.strictEqual(await page.textContent('[data-action="submit"]'),fill(D["stakeout.import_submit"],{count:12}),label+": submit label");
-    await page.click('[data-action="submit"]');
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout");
+    assert.strictEqual(await page.locator('.import-part[data-part="5"] input[data-coord]:checked').count(),3,label+": polygon selects each distinct ring vertex once");
+    assert.strictEqual(await page.locator(".import-skipped li").count(),0,label+": polygon ring is supported");
+    assert((await page.textContent(SHEET_OPEN+" .kit-drop-result")).includes(fill(D["stakeout.import_checked"],{count:15,parts:6})),label+": count in the zone");
+    assert.strictEqual(await submitLabel(),fill(D["stakeout.import_submit"],{count:15}),label+": submit label");
+    await page.click(submitButton);await sheetGone();
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1/stakeout",label+": back on the tab");
     const expected=structuredClone(golden);expected.project_id="p1";
+    expected.source.skipped=[];expected.source.skipped_total=0;
+    // Explicit #99 ring expectation from feature 4 of the unchanged synthetic file.
+    // The package retains the closing coordinate for line geometry, but creates only three targets.
+    expected.parts.push({kind:"line",name:"Area (1)",feature_index:4,geometry_index:0,coords_total:4,coords_thinned:false,
+      coords_e8:[[1000000000,5100000000,null],[1000100000,5100000000,null],[1000100000,5100100000,null],[1000000000,5100000000,null]]});
+    expected.targets.push(
+      {part_index:5,coord_index:0,name:"Area (1) / P001",lat_e8:5100000000,lon_e8:1000000000,alt_import:null,props:{}},
+      {part_index:5,coord_index:1,name:"Area (1) / P002",lat_e8:5100000000,lon_e8:1000100000,alt_import:null,props:{}},
+      {part_index:5,coord_index:2,name:"Area (1) / P003",lat_e8:5100100000,lon_e8:1000100000,alt_import:null,props:{}});
     for(const item of expected.parts.concat(expected.targets))if(item.name==="Point 2")item.name=fill(D["stakeout.default_point"],{n:2});
     assert.deepStrictEqual(m.imports[0],expected,label+": the request body is the package of this language");
     // (b) the mixed file: every skip and hint, the overlap with both names, the every-n help.
@@ -3025,21 +2004,23 @@ async function testStakeout(page,browser){
     await pick("stakeout_mixed.geojson");
     await page.waitForSelector(".import-preview .import-part");
     assert.strictEqual(await page.locator(".import-skipped li").count(),4,label+": four skipped features");
+    const unsupported=await page.textContent(".import-skipped");
+    assert(unsupported.includes("GeometryCollection")&&unsupported.includes(D["stakeout.skip_unsupported_geometry"]),label+": unsupported geometry remains explained");
     for(const code of ["closed_line","zero_segments","extra_position_elements","props_trimmed","long_line","overlap","extent"])
       assert(await page.locator('.import-hints [data-hint="'+code+'"]').count()>=1,label+": hint "+code);
     const overlap=await page.textContent('.import-hints [data-hint="overlap"]');
     assert(overlap.includes("Overlap A")&&overlap.includes("Overlap B"),label+": both names of the overlap");
-    assert.strictEqual(await page.textContent('[data-part="counter"]'),fill(D["stakeout.import_counter"],{count:141}),label+": all 141 chosen");
+    assert.strictEqual(await submitLabel(),fill(D["stakeout.import_submit"],{count:141}),label+": all 141 chosen");
     const track=page.locator('.import-part[data-part="11"]');
     await track.locator("summary").click();
     await track.locator("[data-every]").fill("7");
     await track.locator('[data-action="every"]').click();
-    assert.strictEqual(await page.textContent('[data-part="counter"]'),fill(D["stakeout.import_counter"],{count:141-120+18}),label+": every 7th of the 120");
+    assert.strictEqual(await submitLabel(),fill(D["stakeout.import_submit"],{count:141-120+18}),label+": every 7th of the 120");
     // (c) blocking files never send; a device refusal names its path.
     const posts=m.imports.length;
     await pick("broken.geojson",'{"type":"FeatureCollection","features":[');
     await page.waitForSelector('[data-import-block="invalid_json"]');
-    assert(await page.locator('[data-action="submit"]').isDisabled(),label+": broken file blocks");
+    assert(await page.locator(submitButton).isDisabled(),label+": broken file blocks");
     await pick("mercator.geojson",JSON.stringify({type:"FeatureCollection",crs:{type:"name",properties:{name:"urn:ogc:def:crs:EPSG::3857"}},features:[]}));
     await page.waitForSelector('[data-import-block="crs_not_wgs84"]');
     assert((await page.textContent('[data-import-block="crs_not_wgs84"]')).includes(D["import.crs_not_wgs84"]),label+": CRS text");
@@ -3050,44 +2031,36 @@ async function testStakeout(page,browser){
     await pick("stakeout_sample.geojson");
     await page.waitForSelector(".import-preview .import-part");
     m.importAnswers.push({status:400,body:{error:"coordinate_out_of_range",message:"Out of range",path:"targets[3].lat_e8"}});
-    await page.click('[data-action="submit"]');
+    await page.click(submitButton);
     await importError();
-    const refusal=await page.textContent("[data-import-error]");
+    const refusal=await page.textContent(SHEET_OPEN+" [data-import-error]");
     assert(refusal.includes(D["import.coordinate_out_of_range"])&&refusal.includes("targets[3].lat_e8"),label+": the device path "+refusal);
-    // (d) a recording line: pause, then the same import again; already imported: a way to the overview.
-    m.importAnswers.push({status:409,body:{error:"recording_active",message:"Recording"}});
-    await page.click('[data-action="submit"]');
-    await importError();
+    // (d) a recording line and an import already done: the refusal is named in the sheet (pausing lives with the mode switch
+    // of the field, #113 A2), nothing pauses here, the same import can be sent again.
     const pauses=trackingPostLog.length;
-    await page.click(".import-extra button");
-    await page.waitForFunction(()=>!document.querySelector(".import-extra button"));
-    assert.deepStrictEqual(trackingPostLog.slice(pauses).map(post=>post.action),["pause"],label+": one pause");
-    assert(!(await page.locator('[data-action="submit"]').isDisabled()),label+": send again possible");
-    m.importAnswers.push({status:409,body:{error:"already_imported",message:"Imported",set_id:"so-3a4739b9"}});
-    await page.click('[data-action="submit"]');
+    m.importAnswers.push({status:409,body:{error:"recording_active",message:"Recording"}});
+    await page.click(submitButton);
     await importError();
-    assert.strictEqual(await page.getAttribute('.import-extra [data-action="overview"]',"href"),"/#projects/p1/stakeout",label+": link to the overview");
-    // (e) leaving during a slow import: nothing lands on the next page, the result goes to the dock.
-    m.importAnswers.push({delay:3000});
-    await page.click('[data-action="submit"]');
-    await page.waitForTimeout(300);
-    await go("projects/p1/stakeout/targets");
-    await page.waitForSelector(".stakeout-targets",{state:"attached"});
-    await mark(".stakeout-targets");
-    await page.waitForSelector(".feedback-dock .feedback-item.ok",{timeout:8000});
-    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1/stakeout/targets",label+": the late success does not navigate");
-    assert(await marked(".stakeout-targets"),label+": the next page is untouched");
-    // (review, finding 2) a running import keeps the button, the checkboxes and the file choice locked; one import only.
+    assert(!(await page.locator(submitButton).isDisabled()),label+": send again possible");
+    m.importAnswers.push({status:409,body:{error:"already_imported",message:"Imported",set_id:"so-3a4739b9"}});
+    await page.click(submitButton);
+    await importError();
+    assert.deepStrictEqual(trackingPostLog.slice(pauses).map(post=>post.action),[],label+": the sheet never pauses");
+    await closeImport();
+    // (e, review finding 2) a slow import keeps the sheet (no close), the button, the checkboxes and the zone locked; one
+    // import only; its own answer closes the sheet and reports once on the tab.
     await openImport();await pick("stakeout_sample.geojson");await page.waitForSelector(".import-preview .import-part");
     const sent=m.imports.length;m.importAnswers.push({delay:2500});
-    await page.click('[data-action="submit"]');
+    await page.click(submitButton);
     await page.waitForTimeout(300);
-    await page.evaluate(()=>document.querySelector('.import-part[data-part="0"] input[data-coord="1"]').click());
-    assert(await page.locator('[data-action="submit"]').isDisabled(),label+": the button stays locked after a checkbox change");
-    assert(await page.locator(fileInput).isDisabled(),label+": no new file during the import");
+    await page.evaluate(()=>document.querySelector('dialog.stakeout-import-sheet[open] .import-part[data-part="0"] input[data-coord="1"]').click());
+    assert(await page.locator(submitButton).isDisabled(),label+": the button stays locked after a checkbox change");
+    assert(await page.locator(SHEET_OPEN+" .kit-drop-target").isDisabled(),label+": no new file during the import");
     assert(await page.locator('.import-part[data-part="0"] input[data-coord="1"]').isDisabled(),label+": the selection is locked during the import");
-    await page.evaluate(()=>document.querySelector('[data-action="submit"]').click());
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout");
+    await page.keyboard.press("Escape");await page.waitForTimeout(100);assert.strictEqual(await page.locator(SHEET_OPEN).count(),1,label+": the sheet stays while sending");
+    await page.evaluate(()=>document.querySelector('dialog.stakeout-import-sheet[open] [data-action="submit"]').click());
+    await sheetGone();await page.waitForSelector(".feedback-dock .feedback-item.ok",{timeout:8000});
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1/stakeout",label+": the success stays on the tab");
     assert.strictEqual(m.imports.length-sent,1,label+": one import only");
     // (f) narrow layout with a long part name.
     await page.setViewportSize({width:320,height:700});
@@ -3096,53 +2069,56 @@ async function testStakeout(page,browser){
     await page.waitForSelector(".import-preview .import-part");
     assertLayout(await layoutAudit(page),label+": import 320");
     assert.deepStrictEqual(await smallTargets(),[],label+": import 320 touch targets");
+    await closeImport();
     await page.setViewportSize({width:360,height:900});
   }
   // Task 6: the target list in walking order.
-  const openList=async(id="p1")=>{await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go("projects/"+id+"/stakeout/targets");await page.waitForSelector(".stakeout-targets a.target-row");};
-  const rowStatus=tid=>page.getAttribute('a.target-row[data-tid="'+tid+'"]',"data-status");
+  const openList=async(id="p1")=>{await openOverview(id);await page.waitForSelector(ROW);};
+  const rowStatus=tid=>page.getAttribute(row(tid),"data-status");
   const roverAtReference=()=>{m.packet={...m.packet,position:{...m.packet.position,lat_e8:5100000000,lon_e8:1000000000}};};
   for(const lang of ["en","de"]){
     const D=T[lang],label="stakeout list "+lang;
     stakeoutReset();tracking.active_project_id="p1";await setLanguage(lang);roverAtReference();
     // (a) twelve rows in file order, all open, the distance of Point 2 from the rover; "—" without a usable frame.
     await openList();
-    const tids=await page.$$eval("a.target-row",rows=>rows.map(row=>row.dataset.tid));
+    const tids=await page.$$eval(ROW,rows=>rows.map(row=>row.dataset.tid));
     assert.deepStrictEqual(tids,STAKEOUT_SET_DOC.targets.map(target=>target.tid),label+": file order");
-    const open=await page.$$eval("a.target-row",rows=>rows.map(row=>row.dataset.status));
+    const open=await page.$$eval(ROW,rows=>rows.map(row=>row.dataset.status));
     assert.deepStrictEqual([...new Set(open)],["open"],label+": every target open without WP4");
-    assert((await page.textContent('a.target-row[data-tid="so-3a4739b9/1/1"]')).includes(D["stakeout.status.open"]),label+": status text");
-    await page.waitForFunction(text=>{const node=document.querySelector('a.target-row[data-tid="so-3a4739b9/2/1"] .target-distance');return node&&node.textContent===text;},number(lang,0.05,2)+" m");
-    assert.strictEqual(await page.getAttribute('a.target-row[data-tid="so-3a4739b9/2/1"]',"href"),"/#projects/p1/stakeout/target/so-3a4739b9%2F2%2F1",label+": row link");
+    assert((await page.textContent(row("so-3a4739b9/1/1"))).includes(D["stakeout.status.open"]),label+": status text");
+    await page.waitForFunction(([selector,text])=>{const node=document.querySelector(selector);return node&&node.textContent.includes(text);},[row("so-3a4739b9/2/1"),number(lang,0.05,2)+" m"]);
+    assert.strictEqual(await page.getAttribute(row("so-3a4739b9/2/1"),"href"),"/#measure/stakeout/so-3a4739b9%2F2%2F1",label+": row link to the guide");
     m.packet={...m.packet,stale:true};
-    await page.waitForFunction(()=>document.querySelector('a.target-row[data-tid="so-3a4739b9/2/1"] .target-distance').textContent==="—");
+    await page.waitForFunction(selector=>document.querySelector(selector).textContent.includes("—"),row("so-3a4739b9/2/1"));
     m.packet={...m.packet,stale:false};
     // (b) reversing Line A: one set_order, the rows turn round, the switch is pressed.
-    await page.click('.target-part[data-part-id="so-3a4739b9/1"] [data-action="reverse"]');
-    await page.waitForFunction(()=>document.querySelector('.target-part[data-part-id="so-3a4739b9/1"] [data-action="reverse"]').getAttribute("aria-pressed")==="true");
+    await (await openSet("so-3a4739b9")).locator('[data-part-id="so-3a4739b9/1"]').click();
+    await page.waitForFunction(()=>document.querySelector('#project-stakeout [data-part-id="so-3a4739b9/1"]').getAttribute("aria-checked")==="true");
     const post=m.posts.pop();
     assert.deepStrictEqual({action:post.action,part_id:post.part_id,reversed:post.reversed},{action:"set_order",part_id:"so-3a4739b9/1",reversed:true},label+": set_order");
-    const lineA=await page.$$eval('.target-part[data-part-id="so-3a4739b9/1"] a.target-row',rows=>rows.map(row=>row.dataset.tid));
+    await page.waitForFunction(()=>document.querySelector('#project-stakeout [data-target-list] [data-tid^="so-3a4739b9/1/"]').dataset.tid==="so-3a4739b9/1/4");
+    const lineA=await page.$$eval('#project-stakeout [data-target-list] [data-tid^="so-3a4739b9/1/"]',rows=>rows.map(row=>row.dataset.tid));
     assert.deepStrictEqual(lineA,["so-3a4739b9/1/4","so-3a4739b9/1/3","so-3a4739b9/1/2","so-3a4739b9/1/1"],label+": P004 to P001");
     m.actionAnswers.set_order=[{status:409,body:{error:"project_not_active",message:"Not active"}}];
-    await page.click('.target-part[data-part-id="so-3a4739b9/4"] [data-action="reverse"]');
-    await page.waitForSelector('.stakeout-targets [data-notice="stakeout-inactive"]');
-    assert.strictEqual(await page.getAttribute('.target-part[data-part-id="so-3a4739b9/4"] [data-action="reverse"]',"aria-pressed"),"false",label+": order unchanged on a refusal");
+    await (await openSet("so-3a4739b9")).locator('[data-part-id="so-3a4739b9/4"]').click();
+    await page.waitForSelector(TAB+' [data-set-id="so-3a4739b9"] [data-set-error]:not([hidden])');
+    assert.strictEqual(await page.getAttribute(TAB+' [data-part-id="so-3a4739b9/4"]',"aria-checked"),"false",label+": order unchanged on a refusal");
     // (c) a slow set download and leaving: no list on the next page.
     stakeoutReset();m.setDelay=2500;
     await go("projects/p1/stakeout/targets");
-    await page.waitForSelector(".stakeout-targets");
+    await page.waitForSelector(TAB+" .stakeout-page");
+    await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));
     await go("projects/p1/stakeout");
-    await page.waitForSelector(".stakeout-overview");
+    await page.waitForSelector(TAB+" .stakeout-page");
     await page.waitForTimeout(3000);
-    assert.strictEqual(await page.locator("a.target-row").count(),0,label+": the late set does not render on the overview");
+    assert.strictEqual(await page.locator(ROW).count(),12,label+": the current tab owns the unified list after the old request is aborted");
     m.setDelay=0;
     // (d) the packet's status of the selected target wins over the model.
     stakeoutReset();
     await openList();
     m.packet={...m.packet,target:{tid:"so-3a4739b9/2/1",lat_e8:5100000027,lon_e8:999999943,status:"confirmed"}};
-    await page.waitForFunction(()=>document.querySelector('a.target-row[data-tid="so-3a4739b9/2/1"]').dataset.status==="confirmed");
-    assert((await page.textContent('a.target-row[data-tid="so-3a4739b9/2/1"]')).includes("● "+D["stakeout.status.confirmed"]),label+": confirmed mark");
+    await page.waitForFunction(selector=>document.querySelector(selector).dataset.status==="confirmed",row("so-3a4739b9/2/1"));
+    assert((await page.textContent(row("so-3a4739b9/2/1"))).includes(D["stakeout.status.confirmed"]),label+": confirmed mark");
     assert.strictEqual(await rowStatus("so-3a4739b9/1/1"),"open",label+": the others stay");
     // (e) narrow layout.
     await page.setViewportSize({width:320,height:700});await page.waitForTimeout(200);
@@ -3152,319 +2128,38 @@ async function testStakeout(page,browser){
     // (f) WP4 A without the list: every row unknown, no next open target; later a packet marks one row unknown.
     stakeoutReset();m.wp4a=true;
     await openList();
-    const statuses=await page.$$eval("a.target-row",rows=>rows.map(row=>row.dataset.status));
+    const statuses=await page.$$eval(ROW,rows=>rows.map(row=>row.dataset.status));
     assert.deepStrictEqual([...new Set(statuses)],["unknown"],label+": all unknown with WP4 A");
-    assert((await page.textContent('a.target-row[data-tid="so-3a4739b9/1/1"]')).includes("? "+D["stakeout.status.unknown"]),label+": unknown mark");
+    assert((await page.textContent(row("so-3a4739b9/1/1"))).includes(D["stakeout.status.unknown"]),label+": unknown mark");
     await openOverview("p1");
-    await page.waitForFunction(()=>document.querySelector('[data-part="counts"]').textContent.length>0);
+    await page.waitForFunction(selector=>document.querySelector(selector).textContent.length>0,progressBar);
     await page.waitForTimeout(500);
-    assert(await page.locator('[data-action="next"]').isDisabled(),label+": no next open target while unknown");
+    assert(await page.locator(TAB+' [data-action="guide"]').isDisabled(),label+": no next open target while unknown");
     stakeoutReset();
     m.packet={...m.packet,target:{tid:"so-3a4739b9/2/1",lat_e8:5100000027,lon_e8:999999943,status:"unknown"}};
     await openList();
-    await page.waitForFunction(()=>document.querySelector('a.target-row[data-tid="so-3a4739b9/2/1"]').dataset.status==="unknown");
-    const others=await page.$$eval("a.target-row",rows=>rows.filter(row=>row.dataset.status==="unknown").map(row=>row.dataset.tid));
+    await page.waitForFunction(selector=>document.querySelector(selector).dataset.status==="unknown",row("so-3a4739b9/2/1"));
+    const others=await page.$$eval(ROW,rows=>rows.filter(row=>row.dataset.status==="unknown").map(row=>row.dataset.tid));
     assert.deepStrictEqual(others,["so-3a4739b9/2/1"],label+": only Point 2 unknown");
   }
-  // Task 8: search and fine guidance with the map, the dial, the quality bar and the action dock.
-  const P2="so-3a4739b9/2/1",P2_PATH="projects/p1/stakeout/target/so-3a4739b9%2F2%2F1";
-  const openTarget=async(path=P2_PATH)=>{await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await go(path);await page.waitForSelector(".stakeout-guide .guide-name, .stakeout-guide [data-problem]");};
+  // Task 8 (#113 B1, Q14): the guidance is the stakeout mode of the field page; its view, owner rules, result card and
+  // context column are covered by 93-stakeout-guide (browser) and test_ui_stakeout_guide (host). Kept here: the bookmark
+  // of a target selects that target, and a target of a thinned line beyond 2000 (Task 2 package) can be chosen and guided.
+  const openTarget=async tid=>{await go("projects");await page.waitForSelector(".project-list");await go("measure/stakeout/"+encodeURIComponent(tid));await page.waitForSelector(".field-lead .stakeout-guide .guide-name");};
   const selects=()=>m.posts.filter(post=>post.action==="select_target");
-  const guidance=(values,extra)=>{m.packet={...m.packet,...(extra||{}),guidance:{...STAKEOUT_PACKET.guidance,...values}};};
-  const readyAt=()=>{m.packet={...STAKEOUT_PACKET,target:{...STAKEOUT_PACKET.target}};};
   const waitSelects=async count=>{for(let i=0;i<50&&selects().length<count;i++)await page.waitForTimeout(100);};
-  const modeIs=value=>page.waitForFunction(v=>document.querySelector(".stakeout-guide").dataset.mode===v,value);
+  const named=name=>page.waitForFunction(text=>document.querySelector(".stakeout-guide .guide-name").textContent===text,name);
   for(const lang of ["en","de"]){
-    const D=T[lang],label="stakeout guide "+lang;
+    const label="stakeout guide "+lang;
     stakeoutReset();tracking.active_project_id="p1";await setLanguage(lang);
-    // (a) check case 6: one select_target, fine view with the walking text, marker at (7.2, 5.4), state Ready.
-    await openTarget();await waitSelects(1);
-    assert.deepStrictEqual(selects().map(post=>post.tid),[P2],label+": one select_target");
-    readyAt();
-    await modeIs("fine");
-    await page.waitForFunction(text=>document.querySelector(".guide-direction").textContent===text,
-      fill(D["stakeout.go_north"],{value:number(lang,0.03,2)})+" / "+fill(D["stakeout.go_west"],{value:number(lang,0.04,2)}));
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+D["stakeout.state_ready"]);
-    await page.waitForTimeout(500);
-    // Screenshots for the documentation (English), only with RTK_SHOT_DIR.
-    if(lang==="en"&&process.env.RTK_SHOT_DIR){
-      const shots=process.env.RTK_SHOT_DIR,size=page.viewportSize();fs.mkdirSync(shots,{recursive:true});
-      for(const [suffix,view] of [["phone",{width:360,height:780}],["desktop",{width:1280,height:800}]]){
-        await page.setViewportSize(view);await page.waitForTimeout(600);await page.screenshot({path:`${shots}/stakeout-${suffix}.png`});}
-      await page.setViewportSize(size);await page.waitForTimeout(200);
-    }
-    const marker=await page.evaluate(()=>{const dial=document.querySelector(".target-dial").getBoundingClientRect(),dot=document.querySelector(".dial-rover circle").getBoundingClientRect();
-      return[(dot.left+dot.width/2-dial.left)/dial.width*200-100,(dot.top+dot.height/2-dial.top)/dial.height*200-100];});
-    assert(Math.abs(marker[0]-7.2)<=0.5&&Math.abs(marker[1]-5.4)<=0.5,label+": marker at "+marker);
-    guidance({state:"coarse",dist_m:23.4,bearing_deg:316,dn_m:16.8,de_m:-16.2});
-    await modeIs("search");
-    await page.waitForFunction(text=>document.querySelector(".stakeout-distance").textContent===text,number(lang,23.4,1)+" m");
-    assert.strictEqual(await page.textContent(".guide-bearing"),"316° ("+D["stakeout.cardinal_nw"]+")",label+": bearing");
-    for(const [dist,mode] of [[2.9,"fine"],[4,"fine"],[5.01,"search"]]){guidance({state:"coarse",dist_m:dist,bearing_deg:316,dn_m:dist*0.7,de_m:-dist*0.7});await modeIs(mode);}
-    guidance({state:"fine",dist_m:1,bearing_deg:316,dn_m:0.7,de_m:-0.7});
-    await modeIs("fine");
-    await page.click('[data-tool="mode"]');
-    await modeIs("search");
-    await page.waitForTimeout(1500);
-    assert.strictEqual(await page.evaluate(()=>document.querySelector(".stakeout-guide").dataset.mode),"search",label+": the search button holds the search at 1 m");
-    await page.click('[data-tool="mode"]');await modeIs("fine");
-    // (b) check case 7: the movement arrow only with a valid motion, labelled, turned by the course.
-    readyAt();m.packet.motion={speed_mps:0.1,course_deg:null,valid:false};
-    await page.waitForTimeout(1300);
-    assert.strictEqual(await page.locator(".dial-motion:visible").count(),0,label+": no arrow without motion");
-    m.packet.motion={speed_mps:0.8,course_deg:90,valid:true};
-    await page.waitForSelector(".dial-motion:visible");
-    assert.strictEqual(await page.getAttribute(".dial-motion","transform"),"rotate(90)",label+": arrow turned by 90°");
-    assert.strictEqual(await page.textContent(".dial-motion text"),D["stakeout.motion_direction"],label+": arrow label");
-    // (c) the target is gone under the view: a notice and "Select again", no automatic selection.
-    m.packet={...m.packet,target:null};
-    await page.waitForSelector('[data-notice="target-lost"]');
-    assert.strictEqual(await page.textContent('[data-notice="target-lost"]'),D["stakeout.target_lost"],label+": lost text");
-    const count=selects().length;
-    await page.waitForTimeout(2500);
-    assert.strictEqual(selects().length,count,label+": no selection without a tap");
-    await page.click('[data-action="reselect"]');
-    await page.waitForSelector('[data-notice="target-lost"]',{state:"detached"});
-    assert.strictEqual(selects().length,count+1,label+": one select_target per tap");
-    // (review, finding 4) the map mark of the target follows its status: shape, geometry and label.
-    m.packet={...m.packet,target:{tid:P2,lat_e8:5100000027,lon_e8:999999943,status:"skipped"}};
-    await page.waitForFunction(()=>{const mark=document.querySelector('.stakeout-map .stakeout-target[data-tid="so-3a4739b9/2/1"]');return mark&&mark.dataset.shape==="diamond";});
-    const markState=await page.evaluate(()=>{const mark=document.querySelector('.stakeout-map .stakeout-target[data-tid="so-3a4739b9/2/1"]');return{label:mark.getAttribute("aria-label"),geometry:mark.firstElementChild.localName,status:mark.dataset.status};});
-    assert.deepStrictEqual(markState,{label:"Point 2: "+D["stakeout.status.skipped"],geometry:"path",status:"skipped"},label+": the mark follows the status");
-    // (d) refusals of the selection.
-    stakeoutReset();m.actionAnswers.select_target=[{status:409,body:{error:"recording_active",message:"Recording"}}];
-    await openTarget();
-    await page.waitForSelector('.guide-status .notice.critical');
-    assert.strictEqual(await page.textContent(".guide-status .notice.critical"),D["stakeout.error.recording_active"],label+": recording text");
-    const pauses=trackingPostLog.length;
-    await page.click(".guide-status button");
-    await page.waitForFunction(()=>!document.querySelector(".guide-status .notice.critical"));await waitSelects(2);
-    assert.deepStrictEqual(trackingPostLog.slice(pauses).map(post=>post.action),["pause"],label+": pause");
-    assert.strictEqual(selects().length,2,label+": select again after the pause");
-    stakeoutReset();m.actionAnswers.select_target=[{status:409,body:{error:"project_changed",message:"Changed"}}];
-    await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await page.waitForTimeout(800);
-    const overviews=m.overviewRequests.length,trackingFrom=requestLog.length;
-    await go(P2_PATH);await page.waitForSelector(".stakeout-guide .guide-name");await waitSelects(2);await page.waitForTimeout(500);
-    assert.strictEqual(selects().length,2,label+": a second select_target after project_changed");
-    assert.strictEqual(m.overviewRequests.length-overviews,2,label+": the mount's overview and one refresh");
-    assert.strictEqual(requests("/api/tracking",trackingFrom).filter(entry=>entry.method==="GET"&&!entry.search).length,1,label+": no page rebuild");
-    stakeoutReset();m.actionAnswers.select_target=[{status:404,body:{error:"target_not_found",message:"Gone"}}];
-    await openTarget();
-    await page.waitForSelector('.guide-status .notice.critical');
-    assert.strictEqual(await page.textContent(".guide-status .notice.critical"),D["stakeout.error.target_not_found"],label+": not found text");
-    assert.strictEqual(await page.locator('.guide-status [data-action="overview"]').count(),1,label+": link to the overview");
-    stakeoutReset();m.actionAnswers.select_target=[{status:503,body:{error:"stakeout_busy",message:"Busy"}}];
-    await openTarget();
-    await page.waitForSelector('[data-notice="stakeout-calm"][data-code="stakeout_busy"]');
-    assert.strictEqual(await page.locator('.guide-status [data-action="reselect"]').count(),1,label+": select again offered");
-    await page.waitForTimeout(5000);
-    assert.strictEqual(selects().length,1,label+": no automatic selection after busy");
-    assert.strictEqual(await dockErrors(),0,label+": no dock error for busy");
-    // (e) follow: the position in the middle of the map at 100, 150 and 400 %, also 2 km outside the set; dragging stops it.
-    stakeoutReset();
-    await openTarget();
-    guidance({state:"coarse",dist_m:23.4,bearing_deg:316,dn_m:16.8,de_m:-16.2});
-    await modeIs("search");
-    const centre=()=>page.evaluate(()=>{const map=document.querySelector(".stakeout-map").getBoundingClientRect(),dot=document.querySelector(".stakeout-map .map-position").getBoundingClientRect();return[dot.left+dot.width/2-(map.left+map.width/2),dot.top+dot.height/2-(map.top+map.height/2),dot.width>0];});
-    const zoomTo=async percent=>{for(let i=0;i<8;i++){if(await page.locator('[data-tool="zoom-out"]').isDisabled())break;await page.click('[data-tool="zoom-out"]');}for(let i=0;i<{100:1,150:2,400:7}[percent];i++)await page.click('[data-tool="zoom-in"]');};
-    let scaleAtOne=null;
-    for(const width of [360,320]){
-      await page.setViewportSize({width,height:800});
-      for(const percent of [100,150,400]){
-        await zoomTo(percent);
-        const scale=await page.evaluate(()=>document.querySelector(".stakeout-map .map-label").textContent);
-        if(percent===100)scaleAtOne=parseFloat(scale);
-        else assert.strictEqual(scale,Number((scaleAtOne/(percent/100)).toPrecision(2))+" m",label+": scale label at "+percent+" % (review, finding 5)");
-        await page.waitForTimeout(1300);
-        const [dx,dy,shown]=await centre();
-        assert(shown&&Math.abs(dx)<=2&&Math.abs(dy)<=2,label+": centred at "+percent+" % / "+width+" px: "+dx+","+dy);
-      }
-    }
-    m.packet={...m.packet,position:{...m.packet.position,lat_e8:5101800000,lon_e8:1000000000}};
-    await page.waitForTimeout(1300);
-    {const [dx,dy,shown]=await centre();assert(shown&&Math.abs(dx)<=2&&Math.abs(dy)<=2,label+": centred 2 km outside the set");}
-    const box=await page.locator(".stakeout-map").boundingBox();
-    await page.mouse.move(box.x+box.width/2+30,box.y+box.height/2+30);await page.mouse.down();await page.mouse.move(box.x+box.width/2+90,box.y+box.height/2+60,{steps:4});await page.mouse.up();
-    assert.strictEqual(await page.getAttribute('[data-tool="follow"]',"aria-pressed"),"false",label+": dragging stops following");
-    await page.click('[data-tool="follow"]');
-    await zoomTo(150);
-    await go("projects/p1/stakeout/targets");await page.waitForSelector(".stakeout-targets a.target-row");
-    await page.goBack();await page.waitForSelector(".stakeout-map");
-    await page.waitForFunction(()=>/scale\(1\.5\)/.test(document.querySelector(".stakeout-map .map-world").style.transform));
-    await page.setViewportSize({width:360,height:900});
-    // The stakeout map draws the set without survey geometry: 12 targets, no empty map.
-    assert.strictEqual(await page.locator(".stakeout-map g.stakeout-target").count(),12,label+": 12 targets on the map");
-    assert.strictEqual(await page.locator(".stakeout-guide .map-empty").count(),0,label+": no empty map");
-    // (f) "Next target" on Line A / P002 goes to P003; Back returns.
-    stakeoutReset();
-    await openTarget("projects/p1/stakeout/target/so-3a4739b9%2F1%2F2");
-    await page.click('.stakeout-actions [data-action="next"]');
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout/target/so-3a4739b9%2F1%2F3");
-    await page.goBack();
-    await page.waitForFunction(()=>location.hash==="#projects/p1/stakeout/target/so-3a4739b9%2F1%2F2");
-    // (g) the dock at 320 x 640 above the mobile navigation, the slot is there, a late dock message never covers it; 80-character name.
-    stakeoutReset();m.sets.p1[0].targets[4].name="L".repeat(80);m.sets.p1[0].imported_at+=1; // another import time: the page cache must not answer
-    await page.setViewportSize({width:320,height:640});
-    await openImport();await pick("stakeout_sample.geojson");await page.waitForSelector(".import-preview .import-part");
-    m.importAnswers.push({delay:1500});await page.click('[data-action="submit"]');
-    await go(P2_PATH);await page.waitForSelector(".stakeout-guide .guide-name");
-    await page.waitForSelector(".stakeout-actions [data-stakeout-actions]",{state:"attached"});
-    await page.waitForSelector(".feedback-dock .feedback-item.ok",{timeout:8000});
-    const rects=await page.evaluate(()=>{const r=el=>{const b=el.getBoundingClientRect();return{top:b.top,bottom:b.bottom,left:b.left,right:b.right,height:b.height};},dock=document.querySelector(".stakeout-actions"),nav=document.querySelector(".mobile-nav");
-      return{dock:r(dock),nav:r(nav),buttons:[...dock.querySelectorAll("button")].map(r),items:[...document.querySelectorAll(".feedback-dock .feedback-item")].map(r)};});
-    assert(rects.dock.bottom<=rects.nav.top+1&&rects.dock.top>=0,label+": dock above the navigation "+JSON.stringify(rects));
-    assert(rects.buttons.every(b=>b.height>=47.5),label+": dock buttons 48 px");
-    assert(rects.items.length&&rects.items.every(b=>b.bottom<=rects.dock.top||b.top>=rects.dock.bottom||b.right<=rects.dock.left||b.left>=rects.dock.right),label+": a dock message does not cover the actions "+JSON.stringify(rects));
-    assert.strictEqual(await page.textContent(".stakeout-guide .guide-name"),"L".repeat(80),label+": long name");
-    assert.deepStrictEqual(await smallTargets(),[],label+": guide 320 touch targets");
-    assertLayout(await layoutAudit(page),label+": guide 320");
-    await page.setViewportSize({width:360,height:900});
-    // (h) a target of a thinned line beyond 2000 (Task 2 package) can be chosen and guided.
+    await openTarget("so-3a4739b9/2/1");await waitSelects(1);await named("Point 2");
+    assert.deepStrictEqual(selects().map(post=>post.tid),["so-3a4739b9/2/1"],label+": one select_target of the bookmarked target");
     stakeoutReset();
     const thinned=structuredClone(STAKEOUT_SET_DOC);thinned.set_id="so-0000abcd";thinned.targets=[{...thinned.targets[4],tid:"so-0000abcd/1/3000",part_id:"so-0000abcd/1",seq:3000,coord_index:2999,name:"Recorded / P3000"}];
     thinned.parts=[{...thinned.parts[0],part_id:"so-0000abcd/1",coords_total:3000,coords_thinned:true}];
     m.sets.p1.push(thinned);
-    await openTarget("projects/p1/stakeout/target/so-0000abcd%2F1%2F3000");await waitSelects(1);
+    await openTarget("so-0000abcd/1/3000");await waitSelects(1);await named("Recorded / P3000");
     assert.deepStrictEqual(selects().map(post=>post.tid),["so-0000abcd/1/3000"],label+": select_target of the thinned endpoint");
-    await page.waitForFunction(()=>document.querySelector(".stakeout-guide .guide-name").textContent==="Recorded / P3000");
-  }
-  // Task 9: freshness, connection, hidden tab, fast navigation, offline maps, device load, restart, layouts, language, calm.
-  const liveStats=()=>page.evaluate(()=>({...window.__stakeoutLive}));
-  const resetLiveStats=()=>page.evaluate(()=>{window.__stakeoutLive.max=window.__stakeoutLive.open;window.__stakeoutLive.count=0;});
-  const linkText=()=>page.textContent('.stakeout-quality [data-field="link"] [data-value]');
-  const stateText=()=>page.evaluate(()=>document.querySelector(".guide-state").textContent.trim());
-  const roverShown=()=>page.evaluate(()=>{const g=document.querySelector(".dial-rover");return Boolean(g)&&g.style.display!=="none"&&g.getBoundingClientRect().width>0;});
-  const openFine=async()=>{stakeoutReset();readyAt();await openTarget();await modeIs("fine");await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+T[await page.evaluate(()=>RtkI18n.getLanguage())]["stakeout.state_ready"]);};
-  for(const lang of ["en","de"]){
-    const D=T[lang],label="stakeout acceptance "+lang;
-    await setLanguage(lang);
-    // (a) check case 9: no answer at all – the frame turns stale from the ticker alone.
-    await openFine();
-    await resetLiveStats();
-    const hold=stakeoutLiveHold(),heldAt=Date.now();
-    await page.waitForFunction(text=>document.querySelector('.stakeout-quality [data-field="link"] [data-value]').textContent.includes(text),fill(D["stakeout.no_data_since"],{seconds:4}),{timeout:5500});
-    assert(Date.now()-heldAt<=5600,label+": no data shown within 4.5 s of the last packet");
-    assert.strictEqual(await page.getAttribute(".stakeout-guide","data-stale"),"true",label+": numbers grey");
-    assert.notStrictEqual(await stateText(),"✓ "+D["stakeout.state_ready"],label+": not ready");
-    assert.strictEqual(await page.getAttribute(".stakeout-actions","data-stale"),"true",label+": the dock is locked");
-    assert.strictEqual(await roverShown(),false,label+": no rover marker");
-    await page.waitForTimeout(Math.max(0,10500-(Date.now()-heldAt)));
-    assert.notStrictEqual(await pill(),"live",label+": the header pill no longer says Live after 10 s");
-    assert((await liveStats()).max<=1,label+": never two live requests open while hanging");
-    m.autoSeq=false;m.packet={...m.packet,fix_seq:m.seq};hold.release();
-    await page.waitForTimeout(2500);
-    assert.notStrictEqual(await stateText(),"✓ "+D["stakeout.state_ready"],label+": the same fix_seq stays stale");
-    m.autoSeq=true;
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+D["stakeout.state_ready"]);
-    await page.waitForFunction(()=>document.getElementById("live-state").dataset.link==="live");
-    // (b) an outdated position.
-    m.packet={...m.packet,stale:true,fix_age_ms:5200,guidance:{...m.packet.guidance,state:"no_position"}};
-    await page.waitForFunction(text=>document.querySelector(".guide-remaining").textContent===text,fill(D["stakeout.stale_since"],{seconds:5}));
-    await page.waitForFunction(()=>document.querySelector(".stakeout-map .map-position").classList.contains("stale"));
-    assert.strictEqual(await roverShown(),false,label+": no rover marker for an outdated position");
-    // (c) hidden tab: no request at all; visible again: one overview, the poll in pace.
-    await openOverview("p1");
-    const before=requestLog.length,overviewsBefore=m.overviewRequests.length;
-    await page.evaluate(()=>window.__setHidden(true));
-    await page.waitForTimeout(5000);
-    assert.deepStrictEqual(requestLog.slice(before).map(entry=>entry.path),[],label+": no request while hidden");
-    await page.evaluate(()=>window.__setHidden(false));
-    await page.waitForSelector(".stakeout-overview [data-set-id]");
-    const liveAfter=m.liveRequests.length;await page.waitForTimeout(3200);
-    assert.strictEqual(m.overviewRequests.length-overviewsBefore,1,label+": one overview after the return");
-    assert(m.liveRequests.length-liveAfter>=2,label+": the live poll runs again");
-    // (d) fast navigation: no guidance on the list, at most one live request, no error.
-    stakeoutReset();m.setDelay=1200;m.actionAnswers.select_target=[{delay:1500}];
-    await openList();
-    await resetLiveStats();const docksBefore=await dockErrors();
-    await page.click('a.target-row[data-tid="so-3a4739b9/2/1"]');
-    await page.waitForTimeout(200);
-    await page.goBack();
-    await page.waitForSelector(".stakeout-targets a.target-row");
-    await page.waitForTimeout(3000);
-    assert.strictEqual(await page.locator(".stakeout-guide").count(),0,label+": no guidance on the list");
-    assert((await liveStats()).max<=1,label+": at most one live request open");
-    assert.strictEqual(await dockErrors(),docksBefore,label+": no error message");
-    m.setDelay=0;
-    // (e) check case 13: no request leaves the device's origin; missing corrections are named.
-    const foreign=[],outside=url=>!/^http:\/\/local\.test\//.test(url.href)&&!/^(data|blob|about):/.test(url.href),refuse=route=>{foreign.push(route.request().url());return route.abort();};
-    await page.route(outside,refuse);
-    stakeoutReset();await openOverview("p1");await openImport();await pick("stakeout_sample.geojson");await page.waitForSelector(".import-preview .import-part");
-    await openList();await openTarget();
-    guidance({state:"coarse",dist_m:23.4,bearing_deg:316,dn_m:16.8,de_m:-16.2});await modeIs("search");
-    m.packet={...m.packet,corrections:{ntrip_state:"disabled",rtcm_age_sec:null,link:"missing"},gate:{accepted:false,reasons:["corrections_missing"]},
-      guidance:{...STAKEOUT_PACKET.guidance,reasons:[]}};
-    await modeIs("fine");
-    await page.waitForFunction(text=>document.querySelector('.stakeout-quality [data-field="correction"] [data-value]').textContent===text,"⚠ "+D["stakeout.quality_corrections_missing"]);
-    await page.waitForFunction(text=>document.querySelector("#live-state small").textContent.includes(text),D["ui.cause_unavailable_short"]);
-    assert.deepStrictEqual(foreign,[],label+": no foreign URL");
-    await page.unroute(outside,refuse);
-    // (f) device load over all pages: one live request per second, nothing else periodic, sets once per page visit.
-    if(lang==="en")for(const [name,path,ready] of [["overview","projects/p1/stakeout",".stakeout-overview [data-set-id]"],["import","projects/p1/stakeout/import",".stakeout-import input[type=file]"],
-      ["list","projects/p1/stakeout/targets",".stakeout-targets a.target-row"],["search",P2_PATH,".stakeout-guide .guide-name"]]){
-      stakeoutReset();if(name==="search")guidance({state:"coarse",dist_m:23.4,bearing_deg:316,dn_m:16.8,de_m:-16.2});
-      await go("projects");await page.waitForFunction(()=>!document.querySelector(".stakeout-page"));await page.waitForTimeout(300);
-      const from=requestLog.length,liveFrom=m.liveRequests.length,setFrom=m.setRequests.length,overviewFrom=m.overviewRequests.length;
-      await go(path);await page.waitForSelector(ready);
-      await page.waitForTimeout(10000);
-      const lives=m.liveRequests.length-liveFrom;
-      assert(lives>=9&&lives<=12,"stakeout load "+name+": live requests "+lives);
-      assert.strictEqual(requests("/api/ui/live",from).length,0,"stakeout load "+name+": no /api/ui/live");
-      assert.strictEqual(requests("/api/tracking/map",from).length,0,"stakeout load "+name+": no map request");
-      assert.strictEqual(m.overviewRequests.length-overviewFrom,1,"stakeout load "+name+": one overview");
-      const sets=m.setRequests.slice(setFrom);assert.strictEqual(sets.length,new Set(sets).size,"stakeout load "+name+": each set at most once");
-    }
-    // (g) restart and invalid packets.
-    await openFine();
-    m.autoSeq=false;m.packet={...m.packet,fix_seq:200,stale:true};
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()!==text,"✓ "+D["stakeout.state_ready"]);
-    m.packet={...m.packet,fix_seq:3,stale:false};
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+D["stakeout.state_ready"]);
-    await page.waitForTimeout(1200);
-    assert.strictEqual(await page.evaluate(()=>document.getElementById("live-state").className.includes("error")),false,label+": the pill does not stay outdated after a restart");
-    m.autoSeq=true;
-    await page.waitForTimeout(1200);
-    m.liveQueue.push(...Array.from({length:5},()=>({packet:{...m.packet,schema:2,fix_seq:999}})));
-    await page.waitForFunction(text=>document.querySelector('.stakeout-quality [data-field="link"] [data-value]').textContent.includes(text),D["stakeout.unexpected_data"]);
-    assert.notStrictEqual(await stateText(),"✓ "+D["stakeout.state_ready"],label+": not ready after schema 2");
-    await page.waitForFunction(()=>document.getElementById("live-state").dataset.link!=="live",null,{timeout:8000});
-    // (i) a language change on the fine view keeps the target and the mode, without a second selection.
-    await openFine();
-    const selected=selects().length,other=lang==="en"?"de":"en";
-    await setLanguage(other);
-    await page.waitForSelector(".stakeout-guide .guide-name");
-    await modeIs("fine");
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+T[other]["stakeout.state_ready"]);
-    await page.waitForTimeout(800);
-    assert.strictEqual(selects().length,selected,label+": no second select_target after the language change");
-    assert.strictEqual(await page.evaluate(()=>location.hash),"#"+P2_PATH,label+": same target");
-    await setLanguage(lang);
-    // (j) calm live answers: one notice, no error, the pace stays; the marker goes, the guidance comes back with the next packet.
-    await openFine();
-    await resetLiveStats();
-    const calmFrom=m.liveRequests.length,docks=await dockErrors();
-    m.liveQueue.push(...Array.from({length:6},()=>({status:503,body:{error:"stakeout_write_uncertain",message:"locked"}})));
-    let worst="";const started=Date.now();
-    while(Date.now()-started<6000){const link=await pill();if(link==="error")worst=link;await page.waitForTimeout(250);}
-    assert.strictEqual(worst,"",label+": the pill never shows unreachable");
-    assert.strictEqual(await page.locator('[data-notice="stakeout-calm"][data-code="stakeout_write_uncertain"]').count(),1,label+": one calm notice");
-    assert.strictEqual(await dockErrors(),docks,label+": no error message");
-    const calmLives=m.liveRequests.length-calmFrom;assert(calmLives>=5&&calmLives<=7,label+": 5 to 7 live requests in 6 s, got "+calmLives);
-    assert((await liveStats()).max<=1,label+": never two open");
-    assert.strictEqual(await roverShown(),false,label+": no rover marker after 4.5 s");
-    assert((await linkText()).includes(D["stakeout.calm.stakeout_write_uncertain"]),label+": the link field shows the calm text");
-    assert.notStrictEqual(await stateText(),"✓ "+D["stakeout.state_ready"],label+": not ready during the latch");
-    await page.waitForSelector('[data-notice="stakeout-calm"]',{state:"detached"});
-    await page.waitForFunction(text=>document.querySelector(".guide-state").textContent.trim()===text,"✓ "+D["stakeout.state_ready"]);
-    m.liveQueue.push(...Array.from({length:2},()=>({status:503,body:{error:"stakeout_busy",message:"busy"}})));
-    await page.waitForSelector('[data-notice="stakeout-calm"][data-code="stakeout_busy"]');
-    assert((await page.textContent('[data-notice="stakeout-calm"]')).includes(D["stakeout.calm.stakeout_busy"]),label+": busy text");
-    await page.waitForSelector('[data-notice="stakeout-calm"]',{state:"detached"});
-    m.liveFail=true;
-    await page.waitForFunction(()=>document.getElementById("live-state").dataset.link==="error");
-    assert.strictEqual(await page.locator('[data-notice="stakeout-calm"]').count(),0,label+": a lost connection is no calm notice");
-    m.liveFail=false;
-    await page.waitForFunction(()=>document.getElementById("live-state").dataset.link==="live");
   }
   // (h) layout matrix: every stakeout page and the sheet at five widths in both languages.
   for(const lang of ["en","de"]){
@@ -3475,14 +2170,11 @@ async function testStakeout(page,browser){
       stakeoutReset();
       const audit=async name=>{await page.waitForTimeout(250);assertLayout(await layoutAudit(page),label+" "+name);assert.deepStrictEqual(await smallTargets(),[],label+" "+name+": touch targets");};
       await openOverview("p1");await audit("overview");
-      await page.click('[data-card="stakeout-settings"] button');await page.waitForSelector("dialog.stakeout-settings[open]");
+      await page.click(settingsButton);await page.waitForSelector("dialog.stakeout-settings[open]");
       await assertSheetLayout(page,label+" settings");await page.keyboard.press("Escape");await page.waitForSelector("dialog.stakeout-settings",{state:"detached"});
-      await openImport();await pick("stakeout_sample.geojson");await page.waitForSelector(".import-preview .import-part");await audit("import");
+      await openImport();await pick("stakeout_sample.geojson");await page.waitForSelector(".import-preview .import-part");await audit("import");await closeImport();
       await openList();await audit("list");
-      await openTarget();guidance({state:"coarse",dist_m:23.4,bearing_deg:316,dn_m:16.8,de_m:-16.2});await modeIs("search");await audit("search");
-      readyAt();await modeIs("fine");await audit("fine");
-      const states=await page.$$eval(".stakeout-guide .guide-state, a.target-row .target-status, .stakeout-state",nodes=>nodes.map(node=>node.querySelector(".stakeout-symbol")&&node.textContent.trim().length>2));
-      assert(states.every(Boolean),label+": states with symbol and text");
+      await openTarget("so-3a4739b9/2/1");await audit("guide");
     }
   }
   await page.setViewportSize({width:360,height:900});
@@ -3490,12 +2182,249 @@ async function testStakeout(page,browser){
   stakeoutReset();tracking.active_project_id="p1";
   assert.deepStrictEqual(errors,[],"stakeout: page errors");
 }
+
+
+// #96: local synthetic images stand in for the public service; no Internet needed.
+async function testImagery(page){
+  const errors=[];page.on("pageerror",error=>errors.push(error.message));
+  const I=require(root+"/i18n.js").dictionaries,network={mode:"ok",calls:[],releases:[]};
+  const pixels=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><path fill="#19384e" d="M0 0h256v256H0z"/><path fill="#e7edc5" d="M0 0h128v128H0z"/><path fill="#53812c" d="M128 128h128v128H128z"/></svg>');
+  await page.context().addCookies([{name:"provider_private",value:"must-not-be-sent",url:"https://tiles.maps.eox.at"}]);
+  await page.route("https://**/*",async route=>{
+    const request=route.request();network.calls.push({url:request.url(),headers:request.headers()});
+    const mode=network.mode;if(mode==="hold")await new Promise(resolve=>network.releases.push(resolve));
+    if(mode==="fail")return route.abort("internetdisconnected").catch(()=>{});
+    return route.fulfill({status:200,contentType:"image/svg+xml",headers:{"Access-Control-Allow-Origin":request.headers().origin||"*","Cache-Control":"no-store"},body:pixels}).catch(()=>{});
+  });
+  const toggle=()=>page.locator('[data-imagery-toggle]'),ready=()=>page.waitForFunction(()=>[...document.querySelectorAll('.imagery-piece img')].some(img=>img.complete&&img.naturalWidth&&getComputedStyle(img.parentElement).visibility==="visible"));
+  const drift=()=>page.evaluate(()=>{
+    const svg=document.querySelector('.survey-map'),world=svg.mapWorld.getScreenCTM();let worst=0;
+    for(const node of document.querySelectorAll('.imagery-piece')){if(getComputedStyle(node).visibility!=="visible")continue;
+      const box=node.dataset.imageryBbox.split(',').map(Number),rect=node.querySelector('img').getBoundingClientRect();
+      for(const [x,y]of[[.1,.2],[.5,.5],[.85,.8]]){const lon=box[0]+x*(box[2]-box[0]),lat=box[3]-y*(box[3]-box[1]),point=svg.project([lon*1e8,lat*1e8]),screen=new DOMPoint(...point).matrixTransform(world);
+        worst=Math.max(worst,Math.abs(screen.x-(rect.left+x*rect.width)),Math.abs(screen.y-(rect.top+y*rect.height)));}}
+    return worst;
+  });
+  await page.evaluate(()=>localStorage.removeItem("rtk-imagery-devices"));
+  await go(page,"projects/p1",".map-panel");await page.locator('.map-menu > summary').click();await page.waitForTimeout(600);
+  assert.strictEqual(await toggle().getAttribute("aria-pressed"),"false");assert.strictEqual(network.calls.length,0,"default off sends no external request");
+  const originalBox=await page.locator('.map-world').evaluate(node=>{const b=node.getBBox();return[b.x,b.y,b.width,b.height];}),maps=mockBoard.mapRequests,metadata=requestLog.filter(row=>row.path==="/api/tracking"&&row.method==="GET").length;
+  await toggle().click();await ready();
+  assert(network.calls.length>0&&network.calls.length<=2,"at most two initial image pieces");
+  assert.strictEqual(mockBoard.mapRequests,maps,"background does not reload measured map");
+  assert.strictEqual(requestLog.filter(row=>row.path==="/api/tracking"&&row.method==="GET").length,metadata,"background does not reread metadata");
+  assert((await page.locator('.imagery-attribution').innerText()).includes("2016 · 10 m"));
+  assert.strictEqual(await page.locator('.imagery-attribution a[href="https://creativecommons.org/licenses/by/4.0/"]').count(),1);
+  assert.strictEqual(await page.locator('.imagery-attribution a[href="https://cloudless.eox.at"]').count(),1);
+  for(const call of network.calls){assert(!call.headers.referer&&!call.headers.cookie&&!call.headers.authorization,"no referrer or credentials to provider");const query=new URL(call.url).searchParams;assert.strictEqual(query.get("VERSION"),"1.1.1");assert.strictEqual(query.get("SRS"),"EPSG:4326");assert(Number(query.get("WIDTH"))<=1024&&Number(query.get("HEIGHT"))<=1024);}
+  assert.deepStrictEqual(await page.locator('.map-world').evaluate(node=>{const b=node.getBBox();return[b.x,b.y,b.width,b.height];}),originalBox,"raster does not change fill-box transform origin");
+  assert(await drift()<.1,"initial imagery and vectors share exact projector");
+  const beforeZoom=network.calls.length;
+  await page.locator('.map-tools').getByRole('button',{name:'Zoom in',exact:true}).click();
+  await page.waitForTimeout(700);assert(await drift()<.1,"zoom preserves subpixel alignment");
+  assert.strictEqual(network.calls.length,beforeZoom,"small zoom reuses loaded image");
+  const mapBox=await page.locator('.survey-map').boundingBox();
+  await page.mouse.move(mapBox.x+30,mapBox.y+mapBox.height*.6);await page.mouse.down();await page.mouse.move(mapBox.x+105,mapBox.y+mapBox.height*.65,{steps:5});await page.mouse.up();
+  await page.waitForTimeout(800);await ready();assert(await drift()<.1,"pan preserves subpixel alignment");
+  await page.locator('.map-tools').getByRole('button',{name:'Center position',exact:true}).click();await page.waitForTimeout(700);await ready();assert(await drift()<.1,"centre/redraw preserve alignment");
+  const beforeSelection=network.calls.length;
+  await page.locator('[data-project-tab="points"]').click();await page.locator('.point-row').first().click();await page.waitForSelector('.point-card');await page.waitForTimeout(500);
+  assert.strictEqual(network.calls.length,beforeSelection,"graphic replacement does not duplicate image requests");assert(await drift()<.1);
+  const stable=network.calls.length;await page.waitForTimeout(1200);assert.strictEqual(network.calls.length,stable,"no request loop on an unchanged view");
+  const viewport=page.viewportSize();for(const width of[1280,320,viewport.width]){await page.setViewportSize({width,height:viewport.height});await page.waitForTimeout(800);await ready();assert(await drift()<.1,'responsive resize preserves imagery alignment at '+width);assertLayout(await layoutAudit(page),'imagery responsive layout '+width);}
+  for(const theme of["light","dark","high-contrast","auto"]){await page.emulateMedia({colorScheme:theme==="auto"?"dark":"light"});await page.evaluate(value=>RtkI18n.setTheme(value),theme);
+    assert.deepStrictEqual(await auditContrast(page,'.imagery-controls,.imagery-controls *,.imagery-attribution,.imagery-attribution *'),[],theme+": background controls/credit contrast");
+    assertLayout(await layoutAudit(page),theme+": imagery layout");
+    assert(await page.locator('.imagery-outline').count(),theme+": measured/plan vectors have opaque casing over imagery");}
+  await toggle().click();network.mode="fail";await toggle().click();
+  await page.waitForFunction(text=>document.querySelector('.imagery-status')?.textContent===text,I.en["ui.imagery_failed"]);
+  assert(await page.locator('.imagery-attribution').isVisible(),"attribution remains visible on failure");
+  await openProjectActions(page);assert(await page.locator('[data-project-action="rename"]').isEnabled());await closeProjectOptions(page);
+  const failures=network.calls.length;await page.locator('.map-tools').getByRole('button',{name:'Zoom in',exact:true}).click();await page.waitForTimeout(1200);
+  assert.strictEqual(network.calls.length,failures,"offline errors do not retry on every redraw");
+  network.mode="ok";await page.getByRole('button',{name:I.en["ui.imagery_retry"],exact:true}).click();await ready();
+  await toggle().click();network.mode="hold";const held=network.calls.length;await toggle().click();
+  await page.waitForFunction(()=>document.querySelector('.imagery-piece')!==null);await page.waitForTimeout(200);
+  assert(network.calls.length>held);await toggle().click();network.releases.splice(0).forEach(release=>release());network.mode="ok";await page.waitForTimeout(400);
+  assert.strictEqual(await page.locator('.imagery-piece').count(),0,"late image cannot revive a disabled background");
+  assert.strictEqual(await toggle().getAttribute("aria-pressed"),"false");
+  // Source changes stay off; only public, keyless HTTPS source metadata is stored.
+  await page.locator('.imagery-config summary').click();const form=page.locator('.imagery-form');
+  await form.locator('[name="name"]').fill('Unsaved synthetic source draft');await toggle().click();await ready();
+  assert.strictEqual(await form.locator('[name="name"]').inputValue(),'Unsaved synthetic source draft','background phase changes preserve unsaved source edits');await toggle().click();
+  await form.locator('[name="url"]').fill('https://name:password@imagery.example.invalid/wms');await form.locator('button[type="submit"]').click();
+  assert(await form.locator('[role="alert"]').isVisible(),"credential URL is refused locally");
+  const config={url:'https://imagery.example.invalid/wms',layer:'synthetic_ortho',name:'Synthetic & <open> "ortho"',credit:'Project',site:'https://example.invalid/source',license:'https://creativecommons.org/publicdomain/zero/1.0/'};
+  for(const [key,value]of Object.entries(config))await form.locator('[name="'+key+'"]').fill(value);
+  const beforeSave=network.calls.length;await form.locator('button[type="submit"]').click();await page.waitForTimeout(400);assert.strictEqual(network.calls.length,beforeSave,"saving a source never enables it");
+  await toggle().click();await ready();assert(new URL(network.calls.at(-1).url).hostname==="imagery.example.invalid");
+  assert.strictEqual(await page.locator('.imagery-status').textContent(),I.en['ui.imagery_ready'].replace('{source}',config.name),'source name shown verbatim, not HTML-escaped text');
+  const prefs=await page.evaluate(()=>JSON.parse(localStorage.getItem('rtk-imagery-devices')));assert.deepStrictEqual(Object.keys(prefs[0].config).sort(),Object.keys(config).sort());assert.strictEqual(prefs[0].id,'dev-1');
+  const identityBefore=requestLog.filter(row=>row.path==='/api/access').length;
+  await page.reload();await page.waitForSelector('.map-panel');await ready();
+  assert.strictEqual(requestLog.filter(row=>row.path==='/api/access').length,identityBefore+1,'saved enabled background resolves device identity once on cold reload');
+  await page.evaluate(()=>RtkI18n.setLanguage('de'));await page.waitForFunction(label=>document.querySelector('[data-imagery-toggle]')?.textContent===label,I.de['ui.imagery_toggle']);await ready();
+  assert.strictEqual(await page.locator('.imagery-form [name="url"]').inputValue(),config.url,'German route keeps this device source');
+  assert((await page.locator('.imagery-attribution').textContent()).includes(config.credit),'provider attribution remains verbatim in German');
+  assert.strictEqual(await page.locator('.imagery-status').textContent(),I.de['ui.imagery_ready'].replace('{source}',config.name),'German source name remains verbatim');
+  for(const theme of['light','dark','high-contrast','auto']){await page.evaluate(value=>RtkI18n.setTheme(value),theme);assert.deepStrictEqual(await auditContrast(page,'.imagery-controls,.imagery-controls *,.imagery-attribution,.imagery-attribution *'),[],theme+': German imagery contrast');assertLayout(await layoutAudit(page),theme+': German imagery layout');}
+  await page.evaluate(()=>RtkI18n.setLanguage('en'));await page.waitForFunction(label=>document.querySelector('[data-imagery-toggle]')?.textContent===label,I.en['ui.imagery_toggle']);await ready();
+  // Dateline and pole clips use bounded requests and the same exact projector.
+  mapModel.on=true;mapModel.maps.p2={lines:[],points:[{id:'synthetic-edge',type:'valve',name:'Synthetic edge',coordinate:[17999999900,1000000000,0],measurement:{}}]};
+  const edgeStart=network.calls.length;
+  await go(page,'projects/p2','.map-panel');await ready();
+  assert.strictEqual(await page.locator('.imagery-piece').count(),2,'dateline view has exactly two image pieces');
+  assert(await drift()<.1,'dateline pieces remain aligned');
+  for(const call of network.calls.slice(edgeStart)){const box=new URL(call.url).searchParams.get('BBOX').split(',').map(Number);assert(box[0]>=-180&&box[2]<=180&&box[1]>=-90&&box[3]<=90);}
+  mapModel.maps.p2.points[0].coordinate=[1000000000,8999999900,0];mapModel.revision++;mockBoard.mapFullOnDelta=true;
+  await page.waitForFunction(()=>document.querySelector('.survey-map')?.project([1000000000,8999999900])[0]>0&&document.querySelector('.map-point')?.getAttribute('aria-label')?.includes('Synthetic edge'));
+  await page.waitForTimeout(2300);await ready();assert(await drift()<.1,'pole crop remains aligned after map replacement');
+  for(const call of network.calls.slice(edgeStart)){const box=new URL(call.url).searchParams.get('BBOX').split(',').map(Number);assert(box[0]>=-180&&box[2]<=180&&box[1]>=-90&&box[3]<=90);}
+  const beforeInvalid=network.calls.length;
+  mapModel.maps.p2={lines:[{id:'synthetic-world',name:'Synthetic world',coordinates:[[-17900000000,0,0],[17900000000,0,0]]}],points:[]};mapModel.revision++;
+  await page.waitForFunction(text=>document.querySelector('.imagery-status')?.textContent===text,I.en['ui.imagery_unplaced']);
+  assert.strictEqual(await page.locator('.imagery-piece').count(),0,'invalid expanded world extent removes stale rasters');
+  assert.strictEqual(network.calls.length,beforeInvalid,'no unbounded world request');mapModel.on=false;mockBoard.mapFullOnDelta=false;
+  // #113 B1 review F10: the stakeout mode's map keeps the shared background manager (attribution, follow, zoom alignment).
+  stakeoutReset();Object.assign(stakeoutMock,{wp4a:true,progressLive:true});stakeoutMock.packet.guidance={...stakeoutMock.packet.guidance,state:'coarse',dist_m:23.4,dn_m:16.8,de_m:-16.2};
+  await go(page,'measure/stakeout/so-3a4739b9%2F2%2F1','.field-map .stakeout-map');await ready();
+  assert(await page.locator('.field-map .imagery-attribution').isVisible(),"the stakeout map shows the background's attribution");
+  assert.strictEqual(await page.locator('.field-side [data-imagery-toggle]').count(),1,"the background controls of the mode");assert(await drift()<.1,"follow uses exactly the same CTM");
+  await page.locator('[data-tool="follow"]').click();await page.waitForTimeout(700);await ready();assert(await drift()<.1,"leaving follow stays aligned");
+  await page.locator('.field-map .stakeout-map').hover();await page.mouse.wheel(0,-240);await page.waitForTimeout(700);await ready();assert(await drift()<.1,"stakeout zoom stays aligned");
+  // A receiver switch on the same origin cannot inherit the previous image consent.
+  mockBoard.projectTargetDeviceId='imagery-device-2';live.system.boot_id='imagery-boot-2';const switched=network.calls.length;
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')));await page.waitForSelector('.stakeout-guide');await page.waitForTimeout(900);
+  assert.strictEqual(await toggle().getAttribute('aria-pressed'),'false');assert.strictEqual(network.calls.length,switched,"new receiver has no external image request before consent");
+  assert.strictEqual(await page.locator('.imagery-form [name="url"]').inputValue(),'https://tiles.maps.eox.at/map','a new receiver does not inherit another receiver source settings');
+  assert.deepStrictEqual(errors,[]);
+}
+
+// #95: normal project maps opt into the existing plan-set/status readers.
+async function testProjectTargets(page){
+  const errors=[];page.on("pageerror",error=>errors.push(error.message));
+  const I=require(root+"/i18n.js").dictionaries,toggle=page.locator('[data-map-target-toggle]');
+  const count=(since,path)=>requestLog.slice(since).filter(row=>row.method==="GET"&&row.path===path).length;
+  const planCalls=since=>requestLog.slice(since).filter(row=>row.path.startsWith("/api/stakeout"));
+  const open=async id=>{await go(page,"projects/"+id,".map-panel");await page.waitForSelector('[data-map-target-toggle]',{state:"attached"});if(!await page.locator(".map-menu").evaluate(node=>node.open))await page.locator(".map-menu > summary").click();};
+  const ready=()=>page.waitForFunction(()=>document.querySelectorAll('.project-target-layer .stakeout-target').length===24);
+  stakeoutReset();const m=stakeoutMock;
+  m.wp4a=true;m.progressLive=true;
+  const first=m.sets.p1[0],second=JSON.parse(JSON.stringify(first).replaceAll(first.set_id,"so-00000002"));
+  second.imported_at++;second.source.filename="Second synthetic set.json";second.targets.forEach(target=>target.name="Plan B "+target.name);
+  m.sets.p1=[first,second];m.sets.p2=[];
+  m.targets[first.targets[0].tid]={status:"confirmed",gen:1,mode:"manual",point_id:null};
+  m.targets[first.targets[1].tid]={status:"skipped",gen:1,mode:null,point_id:null};
+  m.targets[first.targets[2].tid]={status:"unknown",gen:1,mode:null,point_id:null};
+  await page.evaluate(()=>localStorage.removeItem("rtk-project-target-devices"));
+  let since=requestLog.length;
+  await open("p1");await page.waitForTimeout(2200);
+  assert.strictEqual(await toggle.getAttribute("aria-pressed"),"false","targets default off");
+  assert.strictEqual(planCalls(since).length,0,"off makes no stakeout requests");
+  assert.strictEqual(count(since,"/api/access"),0,"no identity request with no saved preference");
+  const mapsBefore=mockBoard.mapRequests,trackingBefore=count(since,"/api/tracking");
+  await toggle.click();await ready();
+  assert.strictEqual(count(since,"/api/access"),1,"one nonsecret identity lookup");
+  assert.strictEqual(m.overviewRequests.length,1);assert.deepStrictEqual(m.setRequests,[first.set_id,second.set_id]);
+  assert.strictEqual(count(since,"/api/stakeout/progress"),1,"WP4 statuses use the existing progress reader");
+  assert.strictEqual(mockBoard.mapRequests,mapsBefore,"enabling targets does not reload the survey map");
+  assert.strictEqual(count(since,"/api/tracking"),trackingBefore,"enabling targets does not reread project metadata");
+  assert.deepStrictEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("rtk-project-target-devices"))),["dev-1"]);
+  const measured=await page.locator('.map-point').count();
+  assert.strictEqual(measured,2,"plan targets never enter the measured-point list");
+  assert.strictEqual(await page.locator('.map-point text').count(),0,"measured point symbols have no legacy letters");
+  assert.strictEqual(await page.locator('.project-target-layer .stakeout-part').count(),6,"all line parts of both mixed sets");
+  for(const status of["open","confirmed","skipped","unknown"]){
+    const marker=page.locator('.project-target-layer .stakeout-target[data-status="'+status+'"]').first();
+    assert(await marker.count(),"status shape exists: "+status);
+    assert((await marker.getAttribute("aria-label")).includes(I.en["stakeout.status."+status]),"status text accompanies its shape");
+    assert.strictEqual(await marker.locator('.project-target-corners').count(),1,"every status has the plan-only corner symbol");
+  }
+  const target=page.locator('.project-target-layer .stakeout-target').first();
+  await target.focus();await page.keyboard.press("Enter");
+  await page.waitForSelector('.project-target-card');
+  assert.strictEqual(await page.evaluate(()=>document.activeElement?.dataset.tid),first.targets[0].tid,"keyboard selection retains focus after redraw");
+  assert.strictEqual(await page.locator('.project-target-card h3').innerText(),first.targets[0].name);
+  assert((await page.locator('.project-target-card [data-target-status]').innerText()).includes(I.en["stakeout.status.confirmed"]));
+  assert.strictEqual(await page.locator('.project-target-card a').getAttribute("href"),"/#measure/stakeout/"+encodeURIComponent(first.targets[0].tid));
+  // A measured point still opens the ordinary quality details.
+  await page.locator('[data-project-tab="points"]').click();await page.locator('.point-row').first().click();await page.waitForSelector('.point-detail .point-card');
+  assert.strictEqual(await page.locator('.point-detail .point-quality-grid').count(),1);
+  const styles=await target.evaluate(node=>{const set=node.closest('.project-target-set'),line=set.querySelector('.stakeout-part polyline');return{dash:getComputedStyle(line).strokeDasharray,plan:getComputedStyle(node.querySelector('.stakeout-shape')).stroke,survey:getComputedStyle(document.querySelector('.map-stroke')).stroke};});
+  assert.notStrictEqual(styles.dash,"none","plan lines are dashed");assert.notStrictEqual(styles.plan,styles.survey,"plan and survey strokes differ");
+  for(const lang of["en","de"]){
+    await setLanguage(page,lang);await open("p1");await ready();
+    assert.strictEqual((await toggle.innerText()).trim(),I[lang]["ui.map_targets"]);
+    for(const theme of["light","dark","high-contrast","auto"]){
+      await page.emulateMedia({colorScheme:theme==="auto"?"dark":"light"});
+      await page.evaluate(value=>RtkI18n.setTheme(value),theme);
+      assert.deepStrictEqual(await auditContrast(page,".project-target-controls,.project-target-controls *,.project-target-legend *"),[],`${lang}/${theme}: target text contrast`);
+      assertLayout(await layoutAudit(page),`${lang}/${theme}: target layer layout`);
+      const visible=await page.locator('.project-target-layer .stakeout-target').first().evaluate(node=>({stroke:getComputedStyle(node.querySelector('.stakeout-shape')).stroke,bg:getComputedStyle(document.querySelector('.map-canvas')).backgroundColor}));
+      assert.notStrictEqual(visible.stroke,visible.bg,`${lang}/${theme}: target symbol remains visible`);
+    }
+  }
+  await setLanguage(page,"en");await open("p1");await ready();
+  m.progressFail="busy";
+  await page.getByRole("button",{name:I.en["ui.map_targets_refresh"],exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.project-target-layer [data-status="unknown"]').length===24);
+  assert.strictEqual(await page.locator('.project-target-layer [data-status="open"]').count(),0,"failed progress never invents open targets");
+  m.progressFail=null;m.extraSummaries.p1=[{set_id:"so-deadbeef",state:"damaged",targets:3}];
+  await page.getByRole("button",{name:I.en["ui.map_targets_refresh"],exact:true}).click();
+  await page.waitForFunction(text=>document.querySelector('.project-target-status')?.textContent===text,I.en["ui.map_targets_partial"]);
+  assert.strictEqual(await page.locator('.project-target-layer .stakeout-target').count(),24,"a damaged set does not hide the other sets");
+  assert(!m.setRequests.includes("so-deadbeef"),"damaged sets are never requested as valid geometry");
+  m.extraSummaries.p1=[];
+  // Off/on keeps the bounded WP3 immutable-set cache; only overview/status refresh.
+  const beforeSets=m.setRequests.length;await toggle.click();since=requestLog.length;
+  await page.waitForTimeout(2200);assert.strictEqual(planCalls(since).length,0,"off stops all target work");
+  assert.strictEqual(await page.locator('.project-target-layer').count(),0);
+  await toggle.click();await ready();assert.strictEqual(m.setRequests.length,beforeSets,"off/on reuses WP3 set files");
+  const accessCount=requestLog.filter(row=>row.path==="/api/access").length;
+  await open("p2");await page.waitForFunction(text=>document.querySelector('.project-target-status')?.textContent===text,I.en["ui.map_targets_empty"]);
+  assert.strictEqual(await page.locator('.project-target-layer .stakeout-target').count(),0);
+  assert.strictEqual(requestLog.filter(row=>row.path==="/api/access").length,accessCount,"identity is reused across projects within a boot");
+  // An empty survey still renders its plan geometry without manufacturing measurements.
+  m.sets.p2=[first,second];await page.getByRole("button",{name:I.en["ui.map_targets_refresh"],exact:true}).click();await ready();
+  assert.strictEqual(await page.locator('.map-point,.map-line').count(),0);
+  assert.strictEqual(await page.locator('.survey-map').count(),1);
+  // The existing backend bounds are four sets, each 500 targets/2000 vertices.
+  // Exercise that population in the browser without retaining another cache.
+  m.sets.p2=Array.from({length:4},(_,setIndex)=>{
+    const setId="so-"+(100+setIndex).toString(16).padStart(8,"0"),partId=setId+"/1";
+    return{...first,set_id:setId,imported_at:900000000+setIndex,
+      source:{...first.source,filename:"Synthetic maximum "+setIndex+".json"},
+      parts:[{part_id:partId,kind:"line",name:"Synthetic planned line",coords_e8:Array.from({length:2000},(_,i)=>[1000000000+i*100,4000000000+setIndex*100000,null])}],
+      targets:Array.from({length:500},(_,i)=>({tid:partId+"/"+(i+1),part_id:partId,seq:i+1,name:"Synthetic plan "+setIndex+"-"+i,lon_e8:1000000000+i*400,lat_e8:4000000000+setIndex*100000}))};
+  });
+  const maximumStarted=Date.now();
+  await page.getByRole("button",{name:I.en["ui.map_targets_refresh"],exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.project-target-layer .stakeout-target').length===2000);
+  console.log("project-targets: synthetic maximum loaded in "+(Date.now()-maximumStarted)+" ms");
+  assert.strictEqual(await page.locator('.project-target-layer .stakeout-part').count(),4);
+  // Restore the small case for reload and cross-device checks.
+  m.sets.p2=[first,second];
+  // Reload restores the same receiver; a different receiver on the same origin stays off.
+  const reloadStarted=requestLog.length;
+  await page.reload();await ready();
+  assert.strictEqual(count(reloadStarted,"/api/access"),1,"cold reload identifies the receiver once");
+  assert.strictEqual(requestLog.slice(reloadStarted).filter(row=>row.path==="/api/stakeout"&&!new URLSearchParams(row.search).has("set_id")).length,1,"first live boot discovery does not restart target loading");
+  mockBoard.projectTargetDeviceId="dev-2";live.system.boot_id="target-device-2";
+  since=requestLog.length;await page.evaluate(()=>window.dispatchEvent(new Event("online")));await page.waitForSelector('[data-map-target-toggle]',{state:"attached"});await page.waitForTimeout(2300);
+  assert.strictEqual(await toggle.getAttribute("aria-pressed"),"false","another device does not inherit the opt-in");
+  assert.strictEqual(planCalls(since).length,0,"another device makes no target request before its own opt-in");
+  assert.deepStrictEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("rtk-project-target-devices"))),["dev-1"]);
+  assert.deepStrictEqual(errors,[]);
+}
+
 (async () => {
   const browser = await chromium.launch({ headless: true }),
     page = await browser.newPage({
       viewport: { width: 360, height: 900 },
       acceptDownloads: true,
     });
+  await page.context().addInitScript(require("./acceptance/lib/capture-dom").installCaptureDOM);
+  await openFieldConditions(page);
   page.setDefaultTimeout(20000);
   page.on("pageerror",error=>console.error("Browser error:",error));
   // #21b helpers: the page clock is shiftable, announcements and live regions are counted by observers.
@@ -3505,7 +2434,10 @@ async function testStakeout(page,browser){
   const watchHeroCritical=()=>page.evaluate(()=>{window.__heroCritical=0;const hero=document.querySelector(".readiness-hero");new MutationObserver(()=>{if(hero.classList.contains("stale-critical"))window.__heroCritical++;}).observe(hero,{attributes:true,attributeFilter:["class"]});});
   // At least two ticker seconds after a stable hero, then 1.5 s without any announcement; counting starts only afterwards.
   const settleAnnouncements=async()=>{await page.waitForTimeout(2500);await recordAnnouncements();await page.waitForTimeout(1500);assert.deepStrictEqual(await page.evaluate(()=>window.__announced),[],"announcer baseline must be quiet");};
-  const announced=()=>page.evaluate(()=>window.__announced);
+  // #112 B1: the local fix expiry (R-89 Q-C) closes the hero after 3 s without a new fix epoch and announces it ("Position
+  // outdated."); announced() leaves that one out, the measure section asserts it where it happens (announcedAll).
+  const announcedAll=()=>page.evaluate(()=>window.__announced);
+  const announced=()=>page.evaluate(()=>{const texts=["en","de"].map(lang=>RtkI18n.dictionaries[lang]["ui.fix_stale_short"]+". ");return window.__announced.filter(text=>!texts.includes(text));});
   const heroClass=name=>page.waitForFunction(value=>document.querySelector(".readiness-hero").classList.contains(value),name);
   // Shiftable monotonic clock (#21b): the page measures data age with performance.now().
   await page.addInitScript(() => {
@@ -3567,11 +2499,12 @@ async function testStakeout(page,browser){
     window.EventSource=function(url){return real()?new Real(url):new Fake(url);};
   });
   // Layout shifts (#29b E13): window.__cls sums every layout-shift entry without recent input.
-  // Skeletons (#29b Task 5): window.__skeletonSeen turns true once a .screen-skeleton is inserted; the tests reset it.
+  // Loading views (#29b Task 5): window.__skeletonSeen turns true once a page shows that it loads anew instead of from the
+  // cache: a .screen-skeleton, or the project page's map loading view (#117 unit 2); the tests reset it.
   if(process.argv.includes("--router-cache-only"))await page.addInitScript(()=>{
-    window.__cls=0;window.__skeletonSeen=false;
+    window.__cls=0;window.__skeletonSeen=false;const loadingView=".screen-skeleton,[data-project-map-loading]";
     new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes)
-      if(node.nodeType===1&&(node.matches(".screen-skeleton")||node.querySelector(".screen-skeleton")))window.__skeletonSeen=true;}).observe(document,{childList:true,subtree:true});
+      if(node.nodeType===1&&(node.matches(loadingView)||node.querySelector(loadingView)))window.__skeletonSeen=true;}).observe(document,{childList:true,subtree:true});
     new PerformanceObserver(list=>{for(const entry of list.getEntries())if(!entry.hadRecentInput)window.__cls+=entry.value;}).observe({type:"layout-shift",buffered:true});
   });
   // GeoJSON export flow (#46, --export-only): while window.__exportManual is true, the export request of the app is answered by
@@ -3647,6 +2580,106 @@ async function testStakeout(page,browser){
   await page.route("http://local.test/**", fixture);
   await page.goto("http://local.test/");
   await page.waitForSelector(".readiness-hero");
+  if(process.argv.includes("--imagery-only")){
+    await testImagery(page);
+    await browser.close();console.log("imagery-browser=ok");return;
+  }
+  if(process.argv.includes("--session-map-only")){
+    const errors=[];page.on("pageerror",error=>errors.push(error.message));
+    const base=structuredClone(live);base.current_fix={...base.current_fix,lon_e8:800000000,lat_e8:5000000000,fix_seq:1,stale:false};
+    const feed=async(n,extra={})=>{
+      const payload={...base,revision:n,
+        active_line:{id:"session-line",name:"Session line",state:"recording",vertex_count:n,length_m:n},
+        undo_candidate:{kind:"vertex",line_id:"session-line",index:n,record_order:n,inventory_epoch:"session-epoch",coordinate:[800000000+n*100,5000000000+n*100,100000],label:"V-"+n},...extra};
+      Object.assign(live,structuredClone(payload));
+      await page.evaluate(value=>__sessionMapTest.feed(value),payload);
+    };
+    const olderAsset={kind:"asset",feature_id:"older-asset",record_order:0,inventory_epoch:"session-epoch",coordinate:[800000000,5000000000,100000],label:"Earlier object point"};
+    await feed(0,{undo_candidate:olderAsset});await feed(1);await feed(2);await feed(4);
+    const card=page.locator(".session-map");
+    assert.strictEqual(await card.getAttribute("data-field-map"),"session","#112 A5: the map column holds the session map, always open");
+    const initial=requestLog.length;
+    await page.waitForSelector(".session-map svg");
+    assert.strictEqual(await card.locator(".map-line").count(),1,"missing vertex is not joined");
+    assert.strictEqual(await card.locator(".session-map-vertex").count(),3);
+    assert.strictEqual(await card.locator(".map-north").textContent(),"N ↑");
+    assert.match(await card.locator(".map-label").textContent(),/m$/);
+    for(const width of [320,360,390,430]){
+      await page.setViewportSize({width,height:780});
+      for(const lang of ["en","de"]){
+        await page.evaluate(value=>RtkI18n.setLanguage(value),lang);
+        await page.waitForSelector(".session-map svg");
+        const bounds=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth>innerWidth,hero:document.querySelector(".readiness-hero").getBoundingClientRect().bottom,footer:document.querySelector(".mobile-nav").getBoundingClientRect().top}));
+        assert.strictEqual(bounds.overflow,false,`${width}/${lang}: no horizontal overflow`);
+        // The overview follows the gate; opening it cannot move the gate down.
+        await page.evaluate(()=>scrollTo(0,0));
+        const gate=await page.locator(".readiness-hero").boundingBox();assert(gate.y+gate.height<720,`${width}/${lang}: gate visible without scrolling`);
+      }
+    }
+    await page.evaluate(()=>RtkI18n.setLanguage("en"));
+    await feed(5,{current_fix:{...base.current_fix,stale:true,fix_age_ms:7000}});
+    assert.strictEqual(await card.getAttribute("data-stale"),"true");
+    assert.strictEqual(await card.locator(".map-position.stale").count(),1);
+    assert.match(await card.locator(".session-map-state").innerText(),/outdated/);
+    await feed(6,{undo_candidate:{kind:"asset",feature_id:"a",record_order:6,inventory_epoch:"session-epoch",coordinate:[800000300,5000000500,100000],label:"<script>inert</script>"},current_fix:{...base.current_fix,fix_seq:2}});
+    assert.strictEqual(await card.locator(".map-point").count(),2);
+    const before=await card.locator(".map-world").getAttribute("style");
+    await card.locator("svg").hover();await page.mouse.wheel(0,-200);
+    assert.notStrictEqual(await card.locator(".map-world").getAttribute("style"),before,"shared map gestures zoom");
+    await card.getByRole("button",{name:"Fit overview"}).click();
+    assert.match(await card.locator(".map-world").getAttribute("style"),/scale\(1\)/);
+    await feed(7,{undo_candidate:{kind:"vertex",line_id:"session-line",index:5,record_order:5,inventory_epoch:"session-epoch",coordinate:[800000500,5000000500,100000],label:"V-5"}});
+    await feed(8,{active_line:null,undo_candidate:olderAsset});
+    assert.strictEqual(await card.locator(".session-map-vertex").count(),4,"finishing retains received vertices when an older asset becomes undoable");
+    assert.strictEqual(await card.locator(".map-line").count(),0,"finished line is no longer the current line");
+    const previous=await page.evaluate(()=>structuredClone(__sessionMapTest.store.state.live));
+    await page.evaluate(()=>__sessionMapTest.feed({...__sessionMapTest.store.state.live,revision:9,active_project:{id:"other",line_count:0,point_count:0},active_line:null,undo_candidate:null}));
+    assert.strictEqual(await card.locator(".session-map-vertex,.map-point").count(),0,"project switch clears captures");
+    await page.evaluate(value=>__sessionMapTest.feed(value),previous);
+    assert.strictEqual(await card.locator(".session-map-vertex,.map-point").count(),0,"late old-project packet cannot restore discarded captures");
+    const steady=requestLog.length;await page.waitForTimeout(4200);
+    const periodic=requestLog.slice(steady);
+    assert(periodic.filter(r=>r.path==="/api/ui/live").length<=3,"existing poll cadence remains bounded");
+    assert(periodic.every(r=>r.path==="/api/ui/live"||r.path==="/api/events"),"no new periodic endpoint");
+    // Last capture metadata is owned by Measure, once per candidate or language remount.
+    // Nine language remounts, four subsequent capture identities, and one in-flight initial read
+    // bound this exact existing GET; the overview may not introduce any other survey request.
+    const metadata=r=>r.method==="GET"&&r.path==="/api/tracking"&&r.search==="?view=progress";
+    // #112 A3: the field frame reads the stakeout overview of the project once per mode entry for the open target count.
+    const survey=requestLog.slice(initial).filter(r=>r.path.startsWith("/api/tracking")||r.path.startsWith("/api/stakeout")&&!(r.path==="/api/stakeout"&&/^\?project_id=[^&]+$/.test(r.search)));
+    assert(survey.every(metadata),"no overview-specific data request");
+    assert(survey.length<=14,"metadata reads bounded by capture identities and language remounts");
+    // Retired inventory/boot packets are ignored until an actual reconnection.
+    await feed(10,{active_line:null,undo_candidate:{...olderAsset,record_order:10}});
+    const receiverA=structuredClone(live);
+    await feed(1,{active_line:null,undo_candidate:{...olderAsset,record_order:1,inventory_epoch:"restored-epoch"}});
+    const restored=structuredClone(live);
+    await page.evaluate(value=>__sessionMapTest.feed(value),receiverA);
+    assert.strictEqual(await page.evaluate(()=>__sessionMapTest.buffer.view().entries[0].order),1,"late pre-restore epoch is rejected");
+    await feed(1,{system:{...base.system,boot_id:"session-boot-b"},active_line:null,undo_candidate:{...olderAsset,record_order:1,inventory_epoch:"receiver-b-epoch",coordinate:[800000099,5000000999,100000]}});
+    const receiverB=structuredClone(live);
+    await page.evaluate(value=>__sessionMapTest.feed(value),restored);
+    assert.deepStrictEqual(await page.evaluate(()=>__sessionMapTest.buffer.view().entries[0].coordinate),receiverB.undo_candidate.coordinate,"late old boot cannot replace receiver B");
+    const reconnect=async packet=>{Object.assign(live,structuredClone(packet));
+      assert.strictEqual(await page.evaluate(()=>{dispatchEvent(new Event('online'));return __sessionMapTest.buffer.view().entries.length;}),0,"online clears old snapshots before fresh data");
+      await page.waitForFunction(order=>__sessionMapTest.buffer.view().entries[0]?.order===order,packet.undo_candidate.record_order);
+    };
+    await reconnect(receiverA);await reconnect(receiverB);await reconnect(receiverA);
+    assert.deepStrictEqual(errors,[]);
+    await browser.close();console.log("session-map-browser=ok");return;
+  }
+  if(process.argv.includes("--project-map-hits-only")){
+    for(const width of [320,360,390,480,1280]){await page.setViewportSize({width,height:900});await go(page,"projects/p1",".map-workspace");await page.getByRole("button",{name:"Fit project",exact:true}).click();await page.locator(".map-canvas").scrollIntoViewIfNeeded();await auditMapHits(page,"project map "+width);}
+    await browser.close();console.log("project-map-hits=ok");return;
+  }
+  if(process.argv.includes("--project-detail-only")){
+    await testProjectView(page,browser);
+    await browser.close();console.log("project-detail-regression=ok");return;
+  }
+  if(process.argv.includes("--project-targets-only")){
+    await testProjectTargets(page);
+    await browser.close();console.log("project-targets-browser=ok");return;
+  }
   if(process.argv.includes("--stakeout-only")){
     await testStakeout(page,browser);
     await browser.close();console.log("stakeout-browser=ok");return;
@@ -3660,73 +2693,13 @@ async function testStakeout(page,browser){
     const base="http://local.test",errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     const i18nModule=require(root+"/i18n.js");
-    const loginHtml=require("child_process").execFileSync("python3",["-c","import ui,sys;sys.stdout.write(ui.APP_V2_LOGIN)"],{cwd:root,encoding:"utf8"});
+    const loginHtml=require("child_process").execFileSync("python3",["-c","import ui,sys;sys.stdout.write(ui.sign_in_page('Rover <7>'))"],{cwd:root,encoding:"utf8"});
     tracking.archives=mobileArchives;
     const busyDone=p=>p.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
     const hashOf=p=>p.evaluate(()=>location.hash);
-    // The old links are read from the shipped app.js; the node each target shows is the only thing written down here.
-    const shipped=fs.readFileSync(root+"/app.js","utf8").match(/const LEGACY_ROUTES=(\{[^}]*\});/);
-    assert(shipped,"app.js ships LEGACY_ROUTES");
-    const legacy=JSON.parse(shipped[1]);
-    const ARRIVAL={measure:".readiness-hero","device/display":'[data-card="language"]',
-      "device/connections/internet":'[data-group="internet"] .configuration-layout',"device/connections/access":'[data-group="access"] .label-grid',
-      "device/diagnostics/rtcm":".stream-hero","device/diagnostics/log":".log-console","device/diagnostics/console":".command-panel"};
-    assert.deepStrictEqual(Object.keys(legacy).sort(),["device/access","device/configuration","device/label","device/log","device/module","device/rtcm","device/settings","status"],"the eight old links");
-    for(const target of Object.values(legacy))assert(ARRIVAL[target],`arrival node for ${target}`);
-    const arrivalOf=target=>base+"/#"+target;
-
-    // 1. Old links (EN, 390): canonical hash, expected node, and the history stays that of a normal navigation.
-    console.log("navigation: old links");
+    const arrivalOf=target=>base+"/#"+target,landsOn=target=>target;
     await setLanguage(page,"en");
     await page.setViewportSize({width:390,height:844});
-    for(const [alias,target] of Object.entries(legacy)){
-      // (a) inside the app: one entry for the hash navigation, none for the replacement; Back lands on the start, not on the alias.
-      await page.goto(base+"/#measure");
-      await page.waitForSelector(".readiness-hero");
-      await busyDone(page);
-      const before=await page.evaluate(()=>history.length);
-      await page.evaluate(value=>{location.hash=value;},alias);
-      await page.waitForSelector(ARRIVAL[target]);
-      await busyDone(page);
-      assert.strictEqual(await hashOf(page),"#"+target,`${alias}: canonical hash`);
-      assert.strictEqual(await page.evaluate(()=>history.length),before+1,`${alias}: the alias adds no history entry`);
-      if(alias==="device/settings"){
-        assert.strictEqual(await page.locator('[data-card="measure-link"] a').getAttribute("href"),"/#measure/setup","device/settings: measure link");
-      }
-      await page.goBack();
-      await page.waitForFunction(()=>location.hash==="#measure");
-      await page.waitForSelector(".readiness-hero");
-      assert.strictEqual(await hashOf(page),"#measure",`${alias}: Back leaves the alias behind`);
-    }
-    // (b) first visit with a known predecessor: the alias and the canonical link leave the same history.
-    const visitor=await browser.newContext({viewport:{width:390,height:844}});
-    await visitor.addInitScript(()=>{try{localStorage.setItem("rtk-language","en");}catch(error){}});
-    const firstVisit=async(hash,target)=>{
-      const fresh=await visitor.newPage(),seen=[];
-      fresh.on("pageerror",error=>seen.push(error.message));
-      await fresh.route(base+"/**",fixture);
-      await fresh.goto(base+"/__history-start");
-      const start=await fresh.evaluate(()=>history.length);
-      await fresh.goto(base+"/#"+hash);
-      await fresh.waitForSelector(ARRIVAL[target]);
-      await busyDone(fresh);
-      const result={hash:await hashOf(fresh),added:await fresh.evaluate(length=>history.length-length,start)};
-      await fresh.goBack();
-      result.back=fresh.url();result.title=await fresh.title();result.errors=seen;
-      await fresh.close();
-      return result;
-    };
-    for(const [alias,target] of Object.entries(legacy)){
-      const viaAlias=await firstVisit(alias,target),viaTarget=await firstVisit(target,target);
-      assert.strictEqual(viaAlias.hash,"#"+target,`${alias}: first visit lands on the canonical hash`);
-      assert.deepStrictEqual(viaAlias,{...viaTarget,errors:[]},`${alias}: same history as the canonical link`);
-      assert.strictEqual(viaAlias.added,1,`${alias}: the visit adds exactly one entry`);
-      assert.strictEqual(viaAlias.back,base+"/__history-start",`${alias}: Back reaches the predecessor`);
-      assert.strictEqual(viaAlias.title,"history start",`${alias}: predecessor title`);
-    }
-    await visitor.close();
-    console.log("navigation: old links ok");
-
     // 2. Inside the app: Back walks the views in reverse order; a sheet takes Back for itself.
     console.log("navigation: history");
     const noFault=async label=>{
@@ -3736,18 +2709,22 @@ async function testStakeout(page,browser){
     await page.setViewportSize({width:390,height:844});
     await page.goto(base+"/#measure");
     await page.waitForSelector(".readiness-hero");
-    await page.locator('#mobile-nav a[data-route="projects"]').click();
+    await clickRoot(page,"projects");
     await page.waitForSelector(".project-list");
     await page.locator(".project-card").first().click();
     await page.waitForSelector(".map-workspace");
     const projectHash=await hashOf(page);
     assert.strictEqual(projectHash,"#projects/p1","project opened");
+    await page.locator("#view-back").click();
+    await page.waitForSelector(".project-list");
     await page.locator('#mobile-nav a[data-route="device"]').click();
-    await page.waitForSelector(".device-links");
-    await page.locator('#app-main .device-links a[href="/#device/connections"]').click();
-    await page.waitForSelector('[data-group="internet"] .configuration-layout');
-    assert.strictEqual(await hashOf(page),"#device/connections","connections opened");
-    for(const [expected,node] of [["#device",".device-links"],["#projects/p1",".map-workspace"],["#projects",".project-list"]]){
+    await page.waitForSelector(".device-overview");
+    // #118: a section jump writes its hash in place, so Back leaves the device page at once.
+    await page.waitForSelector('.device-page[data-ready="true"]');
+    await page.locator('.kit-jump [data-jump="connections"]').click();
+    await page.waitForFunction(()=>location.hash==="#device/connections");
+    assert.strictEqual(await page.locator('[data-section="connections"] a[href="/#device/connections/edit/ntrip"]').count(),1,"connections shown");
+    for(const [expected,node] of [["#projects",".project-list"],["#projects/p1",".map-workspace"],["#projects",".project-list"]]){
       await page.goBack();
       await page.waitForSelector(node);
       await busyDone(page);
@@ -3757,7 +2734,7 @@ async function testStakeout(page,browser){
     await page.goForward();
     await page.waitForFunction(()=>location.hash==="#projects/p1");
     await page.waitForSelector(".map-workspace");
-    await page.locator("#app-main button",{hasText:"Export"}).first().click();
+    await page.locator(PROJECT_EXPORT).click();
     await page.waitForSelector("dialog[open]");
     await page.goBack();
     await page.waitForFunction(()=>!document.querySelector("dialog[open]"));
@@ -3771,12 +2748,11 @@ async function testStakeout(page,browser){
     const structure={};
     const REACH=[
       ["field setup","measure",'#app-main a[href="/#measure/setup"]','[data-card="method"]',"#measure/setup"],
-      ["connections","device",'#app-main .device-links a[href="/#device/connections"]','[data-group="internet"]',"#device/connections"],
-      ["QR code","device",'#app-main .device-links a[href="/#device/connections"]','.label-grid svg',"#device/connections"],
-      ["diagnostics","device",'#app-main .device-links a[href="/#device/diagnostics"]',".diagnostics-summary","#device/diagnostics"],
-      ["configuration backup","device",'#app-main .device-links a[href="/#device/maintenance"]','[data-card="config-backup"] a[href="/api/config/backup"]',"#device/maintenance"],
-      ["operation and display","device",'#app-main .device-links a[href="/#device/display"]','[data-card="language"]',"#device/display"],
-      ["archive","projects",'#app-main a.archive-entry',".archive-library .archive-card","#archive"]];
+      ["connections","device",'.kit-jump [data-jump="connections"]','[data-section="connections"] a[href="/#device/connections/edit/ntrip"]',"#device/connections"],
+      ["diagnostics","device",'#app-main .device-overview a[href="/#device/diagnostics"]',".diagnostics-summary","#device/diagnostics"],
+      ["configuration backup","device",'.kit-jump [data-jump="maintenance"]','[data-card="config-backup"] .inline-actions >button:first-child',"#device/maintenance"],
+      ["operation and display","device",'.kit-jump [data-jump="display"]','[data-card="language"]',"#device/display"],
+      ["archive","projects",'#app-main .project-library-tabs a:last-child',".archive-library .archive-card","#archive"]];
     for(const lang of["en","de"]){
       await setLanguage(page,lang);
       for(const width of[360,1280]){
@@ -3803,6 +2779,11 @@ async function testStakeout(page,browser){
           assert.strictEqual(await hashOf(page),hash,`${label}: route`);
           assert(taps<=2,`${label}: ${taps} taps`);
         }
+        // QR codes have a scoped access page reached from the access section.
+        await go(page,"device",".device-overview");
+        await page.locator('.kit-jump [data-jump="access"]').click();
+        await openAccessDetails(page,".label-grid svg");
+        assert.strictEqual(await hashOf(page),"#device/access",`QR access ${lang} ${width}`);
       }
     }
     console.log("navigation: reach ok");
@@ -3810,13 +2791,13 @@ async function testStakeout(page,browser){
     // 4. Layout matrix.
     console.log("navigation: layout matrix");
     const PAGES=[["measure",".readiness-hero"],["measure/setup",".field-setup-layout"],["projects",".project-list"],
-      ["archive",".archive-library .archive-card"],["projects/p1",".map-workspace"],["device",".device-links"],
-      ["device/connections",'[data-group="access"] .label-grid svg'],["device/display",".settings-layout"],
-      ["device/diagnostics",".diagnostics-summary"],["device/diagnostics/rtcm",".stream-hero"],
-      ["device/diagnostics/log",".log-console"],["device/diagnostics/console",".command-panel"],["device/maintenance",".maintenance-layout"]];
+      ["archive",".archive-library .archive-card"],["projects/p1",".map-workspace"],["device",".device-overview"],
+      ["device/connections",'a[href="/#device/connections/edit/ntrip"]'],["device/access",'[data-section="access"] [data-group="access"]'],["device/display",".settings-layout"],
+      ["device/diagnostics",".diagnostics-summary"],["device/diagnostics/rtcm",".diag-rtcm-state"],
+      ["device/diagnostics/log",".log-console"],["device/diagnostics/console",".module-console"],["device/maintenance",".maintenance-layout"]];
     const targetAudit=p=>p.evaluate(()=>{
       const found=[],describe=el=>el.tagName.toLowerCase()+(el.id?"#"+el.id:"")+[...el.classList].map(name=>"."+name).join("");
-      for(const scope of document.querySelectorAll("#app-main, .app-header")){
+      for(const scope of document.querySelectorAll("#app-main, .app-header, #shell-bottom")){
         for(const el of scope.querySelectorAll("button,a.btn,[role=button],summary")){
           if(el.closest("svg")||el.matches("a.text-link")||!el.checkVisibility())continue;
           const rect=el.getBoundingClientRect();
@@ -3827,16 +2808,18 @@ async function testStakeout(page,browser){
       return found;
     });
     const headerAudit=async label=>{
-      await assertHeaderSignOut(page,label);
+      await assertShellSignOut(page,label);
       const found=await page.evaluate(()=>{
         const title=document.querySelector("#view-title"),pill=document.querySelector("#live-state"),t=title.getBoundingClientRect(),p=pill.getBoundingClientRect();
-        return{titleText:title.textContent.trim(),titleVisible:t.width>0&&t.height>0&&title.checkVisibility(),pillVisible:p.width>0&&pill.checkVisibility(),
+        return{titleText:title.textContent.trim(),titleVisible:t.width>0&&t.height>0&&title.checkVisibility(),pillVisible:p.width>0&&pill.checkVisibility(),device:location.hash==="#device",
           overlap:t.left<p.right-.5&&p.left<t.right-.5&&t.top<p.bottom-.5&&p.top<t.bottom-.5};
       });
-      assert(found.titleText.length&&found.titleVisible&&found.pillVisible&&!found.overlap,`header title and live pill ${label}: ${JSON.stringify(found)}`);
+      assert(found.titleText.length&&found.titleVisible&&(found.pillVisible||found.device)&&!found.overlap,`header title and live pill ${label}: ${JSON.stringify(found)}`);
     };
-    const countsOf=p=>p.evaluate(()=>({main:document.querySelectorAll("#app-main a, #app-main button, #app-main summary").length,
-      tabs:document.querySelectorAll("#mobile-nav a, #desktop-nav a").length,context:document.querySelectorAll("#desktop-context-nav a").length}));
+    // The stale stamp's retry exists only on a cached render; whether the route cache still holds a page (the storage owner's
+    // first unknown -> idle after the language reload may forget it) is timing, not language, so it is not counted.
+    const countsOf=p=>p.evaluate(()=>({main:document.querySelectorAll("#app-main :is(a, button, summary):not(.stale-stamp *)").length,
+      tabs:document.querySelectorAll("#mobile-nav a, #desktop-nav a").length}));
     // The target audit must see a small button before its empty verdicts mean anything.
     await page.setViewportSize({width:360,height:780});
     await go(page,"measure",".readiness-hero");
@@ -3852,25 +2835,27 @@ async function testStakeout(page,browser){
         for(const [hash,selector] of PAGES){
           const label=`${hash} ${lang} ${width}`;
           await go(page,hash,selector);
-          if(hash==="device/connections")await page.waitForSelector('[data-group="internet"] .configuration-layout');
+          if(hash==="device/connections")await page.waitForSelector('a[href="/#device/connections/edit/ntrip"]');
+          if(hash==="device/access")await openAccessDetails(page,".label-grid svg");
           assertLayout(await layoutAudit(page),label);
           assert.deepStrictEqual(await targetAudit(page),[],`touch targets ${label}`);
           await headerAudit(label);
           if(width===360||width===1280)structure[lang][`${hash} ${width}`]=await countsOf(page);
         }
         if(width===320){
-          // A closed gate on Measure at 320 px: the primary action and an active reason are both in sight.
+          // At 320px the reason remains readable; a crowded legacy screen puts actions in flow.
           await go(page,"measure",".readiness-hero");
           live.current_quality.accepted=false;setVerdict(["rtk_fixed_required"]);
           await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("blocked"));
           const sight=await page.evaluate(()=>{
             const inView=el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&el.checkVisibility();};
             const action=document.querySelector(".field-actions button.primary")||document.querySelector(".field-actions > button");
-            const reason=document.querySelector(".hero-state p");
+            const reason=document.querySelector(".field-reason");
             return{action:Boolean(action)&&inView(action),reason:Boolean(reason)&&inView(reason)&&reason.textContent.trim().length>0,
-              fail:document.querySelectorAll(".condition.fail").length};
+              fail:document.querySelectorAll(".condition.fail").length,flow:document.getElementById("shell-bottom").dataset.placement==="flow"};
           });
-          assert(sight.action&&sight.reason&&sight.fail>=1,`Measure at 320 with a closed gate (${lang}): ${JSON.stringify(sight)}`);
+          assert(sight.reason&&sight.fail>=1,`Measure at 320 closed-gate reason (${lang}): ${JSON.stringify(sight)}`);
+          if(sight.flow){const action=page.locator(".field-actions > button").first();await action.scrollIntoViewIfNeeded();assert(await action.evaluate(node=>{const r=node.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight;}),"flow action reachable");}else assert(sight.action,"fitting fixed action remains in view");
           assertLayout(await layoutAudit(page),`measure blocked ${lang} 320`);
           live.current_quality.accepted=true;setVerdict([]);
           await page.waitForFunction(()=>!document.querySelector(".readiness-hero").classList.contains("blocked"));
@@ -3902,13 +2887,13 @@ async function testStakeout(page,browser){
     };
     const signedIn=url=>new URL(url).search==="?signed_in=1";
     for(const width of[360,1280]){
-      // The captive entry /#device/configuration: sign-in, then the form in the Internet group under the canonical hash.
-      let session=await entry(width,"/#device/configuration");
+      // The captive entry /#device/connections/edit: sign-in, then the form in the Internet group under the canonical hash.
+      let session=await entry(width,"/#device/connections/edit");
       await session.fresh.locator("#v2-device-code").fill("CODE1");
       await session.fresh.locator("button[type=submit]").click();
       await session.fresh.waitForURL(signedIn);
-      await session.fresh.waitForSelector('[data-group="internet"] .configuration-layout');
-      assert.strictEqual(await hashOf(session.fresh),"#device/connections/internet",`captive entry ${width}: canonical hash`);
+      await session.fresh.waitForSelector('form.configuration-layout');
+      assert.strictEqual(await hashOf(session.fresh),"#device/connections/edit",`captive entry ${width}: canonical hash`);
       assert.deepStrictEqual(session.seen.codes,["CODE1"],`captive entry ${width}: one sign-in`);
       assert.deepStrictEqual(session.seen.errors,[],`captive entry ${width}: page errors`);
       await session.context.close();
@@ -3929,7 +2914,7 @@ async function testStakeout(page,browser){
       await session.fresh.waitForSelector(".map-workspace");
       session.seen.expire=true;
       await session.fresh.waitForURL(url=>new URL(url).searchParams.has("return"));
-      assert.strictEqual(new URL(session.fresh.url()).searchParams.get("return"),"/ui-v2#projects/p1",`401 ${width}: return target`);
+      assert.strictEqual(new URL(session.fresh.url()).searchParams.get("return"),"/#projects/p1",`401 ${width}: return target`);
       await session.fresh.locator("#v2-device-code").fill("AGAIN");
       await session.fresh.locator("button[type=submit]").click();
       await session.fresh.waitForURL(signedIn);
@@ -3941,39 +2926,21 @@ async function testStakeout(page,browser){
     }
     console.log("navigation: sign-in entries ok");
 
-    // 6. Context navigation: desktop sidebar per area with aria-current; invisible on a phone.
-    console.log("navigation: context navigation");
+    // 6. #110/#112 A3: three areas, no context navigation; the current entry follows the area (stakeout is a mode of Field).
+    console.log("navigation: areas");
     await setLanguage(page,"en");
-    const CONTEXT={measure:["/#measure","/#measure/setup"],projects:["/#projects","/#archive"],
-      device:["/#device","/#device/connections","/#device/display","/#device/diagnostics","/#device/maintenance"]};
-    const CURRENT=[["measure","measure","/#measure"],["measure/setup","measure","/#measure/setup"],["projects","projects","/#projects"],
-      ["projects/p1","projects","/#projects"],["archive","projects","/#archive"],["device","device","/#device"],
-      ["device/connections","device","/#device/connections"],["device/display","device","/#device/display"],
-      ["device/diagnostics","device","/#device/diagnostics"],["device/diagnostics/rtcm","device","/#device/diagnostics"],
-      ["device/diagnostics/log","device","/#device/diagnostics"],["device/diagnostics/console","device","/#device/diagnostics"],
-      ["device/maintenance","device","/#device/maintenance"]];
-    const selectors=Object.fromEntries(PAGES);
-    const labels=new Set();
     await page.setViewportSize({width:1280,height:900});
-    for(const [hash,area,current] of CURRENT){
+    const AREA_OF=[["measure","measure"],["measure/setup","measure"],["projects","projects"],["projects/p1","projects"],["archive","projects"],
+      ["device","device"],["device/display","device"],["device/diagnostics/log","device"]];
+    const selectors=Object.fromEntries(PAGES);
+    for(const [hash,area] of AREA_OF){
       await go(page,hash,selectors[hash]);
-      const nav=await page.evaluate(()=>{const node=document.querySelector("#desktop-context-nav");
-        return{visible:node.checkVisibility()&&node.getBoundingClientRect().width>0,label:node.getAttribute("aria-label"),
-          hrefs:[...node.querySelectorAll("a")].map(link=>link.getAttribute("href")),
-          current:[...node.querySelectorAll("a[aria-current='page']")].map(link=>link.getAttribute("href"))};});
-      assert(nav.visible,`${hash}: context navigation visible at 1280`);
-      assert.deepStrictEqual(nav.hrefs,CONTEXT[area],`${hash}: entries of ${area}`);
-      assert.deepStrictEqual(nav.current,[current],`${hash}: aria-current`);
-      assert(nav.label&&nav.label.length,`${hash}: aria-label`);
-      labels.add(area+"|"+nav.label);
+      const nav=await page.evaluate(()=>({context:document.querySelectorAll("#desktop-context-nav,.context-nav").length,
+        routes:[...document.querySelectorAll("#desktop-nav a")].map(link=>link.dataset.route),
+        current:[...document.querySelectorAll("#desktop-nav a[aria-current='page']")].map(link=>link.dataset.route)}));
+      assert.deepStrictEqual(nav,{context:0,routes:["measure","projects","device"],current:[area]},`${hash}: areas`);
     }
-    assert.strictEqual(labels.size,3,"one aria-label per area");
-    await page.setViewportSize({width:360,height:780});
-    for(const hash of["measure","projects","device"]){
-      await go(page,hash,selectors[hash]);
-      assert.strictEqual(await page.evaluate(()=>{const node=document.querySelector("#desktop-context-nav");return node.checkVisibility()&&node.getBoundingClientRect().width>0;}),false,`${hash}: no context navigation at 360`);
-    }
-    console.log("navigation: context navigation ok");
+    console.log("navigation: areas ok");
     assert.deepStrictEqual(errors,[],"page errors");
     await browser.close();
     console.log("navigation-browser=ok");return;
@@ -3995,7 +2962,7 @@ async function testStakeout(page,browser){
       Object.assign(tracking.projects[0],{point_count:1,frames:{unknown:1},unknown_frames:true,mixed_frames:false});
       tracking.projects[1].point_count=0;tracking.active_project_id="p1";
       live.active_project={id:"p1",name:"Project",line_count:1,point_count:1};live.active_line=null;live.measurement_progress=baseProgress();
-      captureState={epoch:"a1b2c3d4",stack:[],order:40};actionAnswers={};liveAnswers=[];checkAnswers=[];syncCandidate();delete live.tracking_startup;
+      mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];syncCandidate();delete live.tracking_startup;
       setReady();
     };
     flow.on=true;
@@ -4011,11 +2978,11 @@ async function testStakeout(page,browser){
       tab.setDefaultTimeout(20000);tab.on("pageerror",error=>errors.push(error.message));
       await context.addInitScript(value=>{try{localStorage.setItem("rtk-language",value);}catch(_){}},language);
       await context.route("http://local.test/**",fixture);
-      await tab.goto(base+"/#"+hash);await tab.waitForSelector(hash==="measure"?".status-setup":"#app-main > *");await busyDone(tab);
+      await tab.goto(base+"/#"+hash);await tab.waitForSelector(hash==="measure"?".field-setup-summary":"#app-main > *");await busyDone(tab);
       return{context,tab};
     };
-    const method=(p)=>p.locator('.status-setup [data-context="method"] b'),frameRow=p=>p.locator('.status-setup [data-context="frame"] b');
-    const REMINDER='.status-setup [data-notice="frame-reminder"]';
+    const method=p=>({innerText:async()=>(await p.locator(".field-setup-summary b").innerText()).split(" · ")[0]}),frameRow=p=>({innerText:async()=>(await p.locator(".field-setup-summary b").innerText()).split(" · ").slice(2).join(" · ")});
+    const REMINDER='.field-reminders .kit-callout';
     const configs=[["en",360],["de",360],["en",1280]];
 
     for(const [language,width] of configs){
@@ -4026,19 +2993,19 @@ async function testStakeout(page,browser){
         await page.setViewportSize(size);
         await page.evaluate(()=>{try{sessionStorage.clear();}catch(_){}});
         await setLanguage(page,language);
-        await page.waitForSelector(".status-setup");
+        await page.waitForSelector(".field-setup-summary");
         if(hash&&hash!=="measure")await go(page,hash,"#app-main > *");
         await busyDone(page);
       };
-      const tab=name=>page.locator(`[data-route="${name}"]:visible`).first();
-      const STRIP=".field-actions > .capture-strip";
-      const stripItem=()=>page.evaluate(selector=>{const node=document.querySelector(selector+' .feedback-item[data-key="capture"]');
-        return node?{kind:[...node.classList].find(name=>name!=="feedback-item"),text:node.querySelector(".feedback-text").textContent,actions:[...node.querySelectorAll(".feedback-actions button")].map(button=>button.textContent)}:null;},STRIP);
+      const STRIP="#shell-capture";
+      await page.context().addInitScript(require("./acceptance/lib/capture-dom").installCaptureDOM);
+      await openFieldConditions(page);
+      const stripItem=()=>page.evaluate(selector=>__captureDOM.read(document.querySelector(selector+' .feedback-item[data-key="capture"]')),STRIP);
       const waitStrip=(kind,text,step)=>page.waitForFunction(([selector,kind,text])=>{const node=document.querySelector(selector+' .feedback-item[data-key="capture"]');
-        return Boolean(node)&&node.classList.contains(kind)&&node.querySelector(".feedback-text").textContent===text;},[STRIP,kind,text],{timeout:8000})
+        return Boolean(node)&&node.classList.contains(kind)&&__captureDOM.read(node).text===__captureDOM.expected(text);},[STRIP,kind,text],{timeout:8000})
         .catch(async()=>assert.fail(`${label} ${step}: strip ${kind} "${text}" expected, got ${JSON.stringify(await stripItem())}`));
-      const clickBar=name=>page.evaluate(name=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent===name);if(!button)throw new Error("bar button "+name+" missing");button.click();},name);
-      const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>node.textContent===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
+      const clickBar=name=>clickMeasureAction(page,name);
+      const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>__captureDOM.label(node)===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
       const startObjectPoint=async name=>{
         await clickBar(vt("Object point"));await page.locator("dialog.asset-sheet").waitFor();
         await page.locator('dialog.asset-sheet input[name="name"]').fill(name);
@@ -4046,12 +3013,12 @@ async function testStakeout(page,browser){
       };
       const openProjectPoint=async id=>{
         await go(page,"projects/"+id,".map-panel");
-        await page.locator(".point-row").filter({hasText:"Valve 1"}).first().click();
+        await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").filter({hasText:"Valve 1"}).first().click();
         await page.waitForSelector(".point-card");
         return page.locator(".point-card").innerText();
       };
-      const summary=p=>p.locator(".status-setup").innerText();
-      const projectRowText=p=>p.locator(".status-project").innerText();
+      const summary=p=>p.locator(".field-setup-summary").innerText();
+      const projectRowText=p=>p.locator("#view-title").innerText();
 
       // A. Set up and start measuring.
       console.log(`field-flow: A set up and start ${label}`);
@@ -4061,53 +3028,53 @@ async function testStakeout(page,browser){
       await page.locator(".project-card").filter({hasText:"Second project"}).click();
       await page.waitForFunction(()=>location.hash==="#projects/p2");await page.waitForSelector(".project-activation");await busyDone(page);
       assert.strictEqual(posts(since).length,0,`${label} A: opening a project sends nothing`);
-      assert.strictEqual(await page.locator(".project-activation .muted").innerText(),dict["ui.project_open_not_active"],`${label} A: opening does not activate`);
-      await tab("measure").click();
-      await page.waitForSelector(".status-project");await busyDone(page);
-      assert((await page.locator(".status-project-text b").innerText()).startsWith("Project ·"),`${label} A: Measure still shows p1`);
-      await tab("projects").click();
+      assert.strictEqual(await page.locator(".project-activation > p").innerText(),fill(dict["project.inactive"],{name:tracking.projects.find(project=>project.id===tracking.active_project_id).name}),`${label} A: opening does not activate`);
+      await clickRoot(page,"measure");
+      await page.waitForSelector("#view-title-action button");await busyDone(page);
+      assert((await page.locator("#view-title").innerText())==="Project",`${label} A: Measure still shows p1`);
+      await clickRoot(page,"projects");
       await page.waitForSelector(".project-list");
       await page.locator(".project-card").filter({hasText:"Second project"}).click();
       await page.waitForSelector(".project-activation");await busyDone(page);
       await page.getByRole("button",{name:vt("Activate for measurement"),exact:true}).click();
       await waitFor(()=>posts(since,"select_project").length===1,`${label} A: one select_project`);
       assert.deepStrictEqual(posts(since,"select_project").map(post=>post.project_id),["p2"],`${label} A: p2 activated`);
-      await tab("measure").click();
-      await page.waitForFunction(()=>document.querySelector(".status-project-text b")&&document.querySelector(".status-project-text b").textContent.startsWith("Second project ·"));
+      await clickRoot(page,"measure");
+      await page.waitForFunction(()=>document.querySelector("#view-title")&&document.querySelector("#view-title").textContent==="Second project");
       assert.strictEqual(posts(since).length,1,`${label} A: only the activation was sent`);
       // The method, the frame and the antenna height are saved on the field setup page.
-      await page.locator(".status-setup a.setup-edit").click();
+      await page.locator(".field-setup-summary").click();
       await page.waitForFunction(()=>location.hash==="#measure/setup");await page.waitForSelector(".measurement-choice");await busyDone(page);
       const gateSince=requestLog.length;
       await page.locator('.measurement-choice [data-method="10"]').click();
-      await page.waitForFunction(()=>document.querySelector('.measurement-choice [data-method="10"]').getAttribute("aria-pressed")==="true");
+      await page.waitForFunction(()=>document.querySelector('.measurement-choice [data-method="10"]').getAttribute("aria-checked")==="true");
       assert.deepStrictEqual(requests(gateSince,"/api/measurement-gate","PUT").map(entry=>JSON.parse(entry.body)),[{samples:10}],`${label} A: method body`);
       await page.locator("#field-setup-reference-frame").fill("ETRS89 (example)");
       await page.locator("#field-setup-antenna-height").fill("1.85");
-      await page.getByRole("button",{name:dict["ui.field_setup_save"],exact:true}).click();
+      await page.locator('[data-action="save-field-setup"]').click();
       await waitFor(()=>requests(gateSince,"/api/field-setup","PUT").length===1,`${label} A: field setup saved`);
       assert.deepStrictEqual(JSON.parse(requests(gateSince,"/api/field-setup","PUT")[0].body),{antenna_height_m:"1.85",reference_frame:"ETRS89 (example)",reference_frame_epoch:""},`${label} A: field setup body`);
       assert.deepStrictEqual(flow.defaults,{samples:10,antenna_height_m:1.85,reference_frame:"ETRS89 (example)",reference_frame_epoch:""},`${label} A: the device model`);
-      await tab("measure").click();
-      await page.waitForSelector(".status-setup");
-      await page.waitForFunction(text=>document.querySelector('.status-setup [data-context="frame"] b').textContent===text,"ETRS89 (example)");
+      await clickRoot(page,"measure");
+      await page.waitForSelector(".field-setup-summary");
+      await page.waitForFunction(text=>document.querySelector('.field-setup-summary b').textContent.split(" · ").slice(2).join(" · ")===text,"ETRS89 (example)");
       assert.strictEqual(await method(page).innerText(),fill(dict["ui.sample_avg"],{count:"10"}),`${label} A: summary method`);
-      assert.strictEqual(await page.locator('.status-setup [data-context="antenna"] b').innerText(),formatNumber("1.85")+" m",`${label} A: summary antenna height`);
-      assert.strictEqual(await page.locator(".status-setup .scope-badge").innerText(),dict["ui.new_measurements_only"],`${label} A: for new measurements`);
+      assert((await page.locator('.field-setup-summary b').innerText()).includes(formatNumber("1.850")+" m"),`${label} A: summary antenna height`);
+      assert((await page.locator(".field-setup-summary").innerText()).includes(dict["ui.new_measurements_only"]),`${label} A: for new measurements`);
       assert.strictEqual(await page.locator(REMINDER).count(),0,`${label} A: a set frame needs no reminder`);
       // A measurement with ten samples: the sheet counts to 10, the request carries samples:10, the strip offers Undo.
       await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("ready"));
       since=trackingPostLog.length;
-      actionAnswers.add_asset={delay:2500,afterApply:()=>{live.measurement_progress=baseProgress();}};
+      mockBoard.actionAnswers.add_asset={delay:2500,afterApply:()=>{live.measurement_progress=baseProgress();}};
       live.measurement_progress={active:true,collected:10,total:10,mode:"fixed",elapsed_sec:7};
       await startObjectPoint("Valve 24");
       await page.waitForSelector("dialog.measurement-sheet[open]");
-      await page.waitForFunction(text=>document.querySelector("dialog.measurement-sheet .measurement-state").textContent.includes(text),` ${vt("of")} 10 `);
-      assert.strictEqual(await page.locator("dialog.measurement-sheet progress").getAttribute("max"),"10",`${label} A: progress bar counts to 10`);
+      await page.waitForFunction(()=>document.querySelector("dialog.measurement-sheet .kit-metric b").textContent==="10 / 10");
+      assert.strictEqual(await page.locator("dialog.measurement-sheet [role=progressbar]").getAttribute("aria-valuenow"),"100",`${label} A: progress bar reflects actual10 of10`);
       const savedText=vt("Object point saved")+" · Valve 24",undoLabel=dict["ui.undo_point"];
       await waitStrip("ok",savedText,"A saved");
       assert.deepStrictEqual(posts(since,"add_asset").map(post=>post.samples),[10],`${label} A: the request carries samples:10`);
-      assert((await stripItem()).actions.includes(undoLabel),`${label} A: Undo offered`);
+      assert((await stripItem()).actions.some(action=>action.text===undoLabel),`${label} A: Undo offered`);
       // The page still holds the progress of the finished measurement until its live poll resumes; Undo then targets the new point directly.
       await page.waitForResponse(response=>response.url().endsWith("/api/ui/live")&&response.status()===200);await page.waitForTimeout(300);
       assert.strictEqual(live.active_project.point_count,1,`${label} A: one point in p2`);
@@ -4125,11 +3092,11 @@ async function testStakeout(page,browser){
         const bar=await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].map(button=>button.disabled));
         assert(bar.length>0&&bar.every(Boolean),`${label} A: every action is locked while the link is lost ${JSON.stringify(bar)}`);
         assert.strictEqual(await summary(page),summaryBefore,`${label} A: summary unchanged during the loss`);
-      }finally{releaseLive();}
+      }finally{mockBoard.releaseLive();}
       setFix(4,"RTK_FIXED");
       const released=Date.now();
       await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("ready")&&[...document.querySelectorAll(".field-actions > button")].some(button=>!button.disabled),null,{timeout:8000});
-      assert(lastLiveServedAt>=released,`${label} A: approval comes from a fresh answer`);
+      assert(mockBoard.lastLiveServedAt>=released,`${label} A: approval comes from a fresh answer`);
       assert.strictEqual(await summary(page),summaryBefore,`${label} A: summary unchanged after the loss`);
       assert.strictEqual(await projectRowText(page),rowBefore,`${label} A: project row unchanged after the loss`);
 
@@ -4138,26 +3105,26 @@ async function testStakeout(page,browser){
       await begin("measure");
       since=trackingPostLog.length;
       const cardBefore=await openProjectPoint("p1");
-      await go(page,"measure",".status-setup");
+      await go(page,"measure",".field-setup-summary");
       const second=await openBrowser(language,size,"measure"),other=second.tab;
       try{
         assert.strictEqual(await method(other).innerText(),fill(dict["ui.sample_avg"],{count:"5"}),`${label} B: context 2 starts with 5 samples`);
         await go(page,"measure/setup",".measurement-choice");
         await page.locator('.measurement-choice [data-method="quality"]').click();
-        await page.waitForFunction(()=>document.querySelector('.measurement-choice [data-method="quality"]').getAttribute("aria-pressed")==="true");
+        await page.waitForFunction(()=>document.querySelector('.measurement-choice [data-method="quality"]').getAttribute("aria-checked")==="true");
         await waitFor(()=>flow.defaults.samples==="quality",`${label} B: the device took the method`);
         const saved=Date.now();
-        await other.waitForFunction(text=>document.querySelector('.status-setup [data-context="method"] b').textContent===text,vt("Until quality is OK"),{timeout:3000});
+        await other.waitForFunction(text=>document.querySelector('.field-setup-summary b').textContent.split(" · ")[0]===text,vt("Until quality is OK"),{timeout:3000});
         assert(Date.now()-saved<=3200,`${label} B: context 2 follows within one poll`);
         await go(other,"measure/setup",".measurement-choice");
-        assert.strictEqual(await other.locator('.measurement-choice [data-method="quality"]').getAttribute("aria-pressed"),"true",`${label} B: context 2 setup shows the method`);
-        assert.strictEqual(await other.locator('.measurement-choice [data-method="5"]').getAttribute("aria-pressed"),"false");
-        await go(page,"measure",".status-setup");
-        await page.waitForFunction(text=>document.querySelector('.status-setup [data-context="method"] b').textContent===text,vt("Until quality is OK"));
+        assert.strictEqual(await other.locator('.measurement-choice [data-method="quality"]').getAttribute("aria-checked"),"true",`${label} B: context 2 setup shows the method`);
+        assert.strictEqual(await other.locator('.measurement-choice [data-method="5"]').getAttribute("aria-checked"),"false");
+        await go(page,"measure",".field-setup-summary");
+        await page.waitForFunction(text=>document.querySelector('.field-setup-summary b').textContent.split(" · ")[0]===text,vt("Until quality is OK"));
         await other.locator("#field-setup-reference-frame").fill("ETRS89 (second)");
-        await other.getByRole("button",{name:dict["ui.field_setup_save"],exact:true}).click();
+        await other.locator('[data-action="save-field-setup"]').click();
         await waitFor(()=>flow.defaults.reference_frame==="ETRS89 (second)",`${label} B: the device took the frame`);
-        await page.waitForFunction(text=>document.querySelector('.status-setup [data-context="frame"] b').textContent===text,"ETRS89 (second)",{timeout:3500});
+        await page.waitForFunction(text=>document.querySelector('.field-setup-summary b').textContent.split(" · ").slice(2).join(" · ")===text,"ETRS89 (second)",{timeout:3500});
         assert.deepStrictEqual(posts(since),[],`${label} B: no tracking action was sent`);
         assert.strictEqual(requestLog.slice(0).filter(entry=>entry.path==="/api/tracking"&&entry.method==="POST").length,trackingPostLog.length,`${label} B: the request log agrees`);
         assert.strictEqual(await openProjectPoint("p1"),cardBefore,`${label} B: the saved point keeps its own values`);
@@ -4172,12 +3139,12 @@ async function testStakeout(page,browser){
       await page.waitForSelector(REMINDER);
       assert.strictEqual(await page.locator(REMINDER).isVisible(),true,`${label} C: reminder with an RTK fix and an empty frame`);
       assert(await page.locator(REMINDER).innerText().then(text=>text.includes(dict["ui.frame_reminder"])),`${label} C: reminder text`);
-      await page.locator(REMINDER).getByRole("button",{name:dict["ui.frame_reminder_dismiss"],exact:true}).click();
+      await page.locator(REMINDER).getByRole("button",{name:dict["ui.why_close"],exact:true}).click();
       await page.waitForSelector(REMINDER,{state:"detached"});
-      await tab("projects").click();await page.waitForSelector(".project-list");
-      await tab("measure").click();await page.waitForSelector(".status-setup");await page.waitForTimeout(2300);
+      await clickRoot(page,"projects");await page.waitForSelector(".project-list");
+      await clickRoot(page,"measure");await page.waitForSelector(".field-setup-summary");await page.waitForTimeout(2300);
       assert.strictEqual(await page.locator(REMINDER).count(),0,`${label} C: hidden after navigation`);
-      await page.reload();await page.waitForSelector(".status-setup");await page.waitForTimeout(2300);
+      await page.reload();await page.waitForSelector(".field-setup-summary");await page.waitForTimeout(2300);
       assert.strictEqual(await page.locator(REMINDER).count(),0,`${label} C: hidden after a reload`);
       const fresh=await openBrowser(language,size,"measure"),newer=fresh.tab;
       try{
@@ -4185,15 +3152,15 @@ async function testStakeout(page,browser){
         // A browser that did not hide the reminder follows the device: back to the visible state in the first one.
         await page.evaluate(()=>{try{sessionStorage.clear();}catch(_){}});
         await page.reload();await page.waitForSelector(REMINDER);
-        await newer.locator(REMINDER).getByRole("link",{name:dict["ui.frame_reminder_open"],exact:true}).click();
+        await newer.locator(REMINDER).getByRole("button",{name:dict["ui.frame_reminder_open"],exact:true}).click();
         await newer.waitForFunction(()=>location.hash==="#measure/setup/frame");
         await newer.waitForFunction(()=>document.activeElement&&document.activeElement.id==="field-setup-reference-frame");
         await newer.locator("#field-setup-reference-frame").fill("ETRS89 (example)");
-        await newer.getByRole("button",{name:dict["ui.field_setup_save"],exact:true}).click();
+        await newer.locator('[data-action="save-field-setup"]').click();
         await waitFor(()=>flow.defaults.reference_frame==="ETRS89 (example)",`${label} C: the device took the frame`);
         await page.waitForSelector(REMINDER,{state:"detached",timeout:4000});
         assert.strictEqual(await frameRow(page).innerText(),"ETRS89 (example)",`${label} C: first browser shows the frame`);
-        await go(newer,"measure",".status-setup");await newer.waitForTimeout(2300);
+        await go(newer,"measure",".field-setup-summary");await newer.waitForTimeout(2300);
         assert.strictEqual(await newer.locator(REMINDER).count(),0,`${label} C: gone in the second context as well`);
       }finally{await fresh.context.close();}
       // The reminder follows the fix: RTK FLOAT shows it, a plain GPS fix does not.
@@ -4210,7 +3177,7 @@ async function testStakeout(page,browser){
       since=trackingPostLog.length;
       let letThrough;
       const held=new Promise(resolve=>{letThrough=resolve;});
-      actionAnswers.add_asset={hold:held,afterApply:()=>{live.measurement_progress=baseProgress();}};
+      mockBoard.actionAnswers.add_asset={hold:held,afterApply:()=>{live.measurement_progress=baseProgress();}};
       live.measurement_progress={active:true,collected:3,total:5,mode:"fixed",elapsed_sec:3};
       await startObjectPoint("Valve 25");
       await page.waitForSelector("dialog.measurement-sheet[open]");
@@ -4218,9 +3185,9 @@ async function testStakeout(page,browser){
       await page.goBack();
       await page.waitForSelector("dialog.measurement-sheet[open]",{state:"detached"});
       assert.strictEqual(await hashOf(page),"#measure",`${label} D: Back only closed the sheet`);
-      await tab("projects").click();await page.waitForSelector(".project-list");
-      await tab("measure").click();await page.waitForSelector(".measurement-resume");
-      assert.strictEqual(await page.locator(".measurement-resume b").innerText(),vt("Measurement running"),`${label} D: running notice`);
+      await clickRoot(page,"projects");await page.waitForSelector(".project-list");
+      await clickRoot(page,"measure");await page.waitForSelector(".measurement-resume");
+      assert.strictEqual(await page.locator(".measurement-resume .resume-title").innerText(),vt("Measurement running"),`${label} D: running notice`);
       assert.strictEqual(await page.locator(".measurement-resume button[data-measurement-cancel]").innerText(),vt("Cancel measurement"),`${label} D: cancel offered`);
       const locked=await page.evaluate(()=>[...document.querySelectorAll(".field-actions button:not(.danger):not([data-feedback-dismiss])")].map(button=>button.disabled));
       assert(locked.length>0&&locked.every(Boolean),`${label} D: the other actions are locked ${JSON.stringify(locked)}`);
@@ -4236,9 +3203,8 @@ async function testStakeout(page,browser){
       since=requestLog.length;
       const trackingSince=trackingPostLog.length;
       live.measurement_progress={active:true,collected:2,total:5,mode:"fixed",elapsed_sec:2};
-      await tab("device").click();
+      await clickRoot(page,"device");
       await page.waitForFunction(()=>location.hash==="#device");await busyDone(page);
-      await page.locator('#app-main a[href="/#device/maintenance"]').first().click();
       await page.waitForSelector('[data-card="restart"]');await busyDone(page);
       await page.getByRole("button",{name:vt("Restart device"),exact:true}).click();
       await page.waitForSelector("dialog[open]");
@@ -4254,13 +3220,13 @@ async function testStakeout(page,browser){
       live.measurement_progress=baseProgress();
       // A restart marker from the old configuration route: the alias is replaced before the watcher resumes.
       await page.evaluate(()=>{try{sessionStorage.clear();}catch(_){}});
-      await page.evaluate(([key,marker])=>sessionStorage.setItem(key,JSON.stringify(marker)),["rtk-restart-watch",{v:1,kind:"apply",route:"device/configuration",phase:"back",started_ms:Date.now(),apply_id:"0123456789abcdef",boot_id:"a1b2c3d4",host:"rtk-test.local",target_ssid:"NewNet",attempt:{keys:["wifi_ssid"],wifi_ssid:"NewNet"}}]);
+      await page.evaluate(([key,marker])=>sessionStorage.setItem(key,JSON.stringify(marker)),["rtk-restart-watch",{v:1,kind:"apply",route:"device/connections/edit",phase:"back",started_ms:Date.now(),apply_id:"0123456789abcdef",boot_id:"a1b2c3d4",host:"rtk-test.local",target_ssid:"NewNet",attempt:{keys:["wifi_ssid"],wifi_ssid:"NewNet"}}]);
       await page.goto("about:blank");
-      await page.goto(base+"/#device/configuration");
+      await page.goto(base+"/#device/connections/edit");
       await page.waitForSelector("section.restart-watch");
-      await page.waitForSelector('.connection-group[data-group="internet"] form.configuration-layout');
-      assert.strictEqual(await hashOf(page),"#device/connections/internet",`${label} E: the form opens under the canonical route`);
-      assert.strictEqual(await page.locator('.connection-group[data-group="internet"] input[name="wifi_ssid"]').count(),1,`${label} E: the Wi-Fi field is in the form`);
+      await page.waitForSelector('form.configuration-layout');
+      assert.strictEqual(await hashOf(page),"#device/connections/edit",`${label} E: the form opens under the canonical route`);
+      assert.strictEqual(await page.locator('form.configuration-layout input[name="wifi_ssid"]').count(),1,`${label} E: the Wi-Fi field is in the form`);
       await page.evaluate(()=>{try{sessionStorage.clear();}catch(_){}});
 
       // F. The two backups name their scope.
@@ -4268,8 +3234,8 @@ async function testStakeout(page,browser){
       await begin("device/maintenance");
       await page.waitForSelector('[data-card="config-backup"]');
       const backup=await page.locator('[data-card="config-backup"]').innerText();
-      assert(backup.includes(dict["ui.guided_backup_help"]),`${label} F: the device backup names its content`);
-      assert(backup.includes(dict["ui.maintenance_survey_hint"]),`${label} F: it points to the projects for survey data`);
+      assert.deepStrictEqual(await page.locator('[data-card="config-backup"] [data-backup-section]').allInnerTexts(),[dict["maint.connections"],dict["maint.credentials"],[dict["ui.rules_title"],dict["ui.method_title"]].join(" · "),[dict["ui.route_field_setup"],dict["ui.antenna_height_short"],dict["ui.frame_short"],dict["ui.reference_frame_epoch"]].join(" · "),dict["maint.stakeout"]],`${label} F: the device backup names every included section`);
+      assert(backup.includes(dict["maint.excluded"]),`${label} F: it points to the projects for survey data`);
       assert.strictEqual(await page.locator('[data-card="config-backup"] a[href="/#projects"]').count(),1,`${label} F: link to the projects`);
       await go(page,"projects",".data-management");
       await page.locator(".data-management summary").click();
@@ -4298,20 +3264,20 @@ async function testStakeout(page,browser){
         await shoot(`status-${suffix}.png`,size,"measure",".readiness-hero.ready",async()=>{live.active_line={id:"ls1",name:"Water line",state:"recording",recording_mode:"survey",vertex_count:12,length_m:34.5,recording_sec:90};},()=>!document.querySelector(".field-actions").innerText.includes("Start line"));
         await shoot(`project-map-${suffix}.png`,size,"projects/p1",".map-panel");
         await page.waitForSelector(".map-world, .map-workspace");
-        await shoot(`configuration-${suffix}.png`,size,"device/connections",'.connection-group[data-group="internet"] form.configuration-layout');
+        await shoot(`configuration-${suffix}.png`,size,"device/connections/edit",'form.configuration-layout');
         resetWorld();
         await page.setViewportSize(size);
         await setLanguage(page,"en");
         let letThrough;
         const held=new Promise(resolve=>{letThrough=resolve;});
-        actionAnswers.add_asset={hold:held,afterApply:()=>{live.measurement_progress=baseProgress();}};
+        mockBoard.actionAnswers.add_asset={hold:held,afterApply:()=>{live.measurement_progress=baseProgress();}};
         live.measurement_progress={active:true,collected:3,total:5,mode:"fixed",elapsed_sec:3};
-        await page.evaluate(()=>{[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent==="Object point").click();});
+        await page.evaluate(()=>{[...document.querySelectorAll(".field-actions > button")].find(node=>node.dataset.action==="object-point").click();});
         await page.locator("dialog.asset-sheet").waitFor();
         await page.locator('dialog.asset-sheet input[name="name"]').fill("Valve 26");
         await page.locator("dialog.asset-sheet").getByRole("button",{name:"Save point"}).click();
         await page.waitForSelector("dialog.measurement-sheet[open]");
-        await page.waitForFunction(()=>document.querySelector("dialog.measurement-sheet .measurement-state").textContent.includes(" of 5 "));
+        await page.waitForFunction(()=>document.querySelector("dialog.measurement-sheet .kit-metric b").textContent.endsWith(" / 5"));
         await page.screenshot({path:`${shotDir}/measure-dialog-${suffix}.png`});
         letThrough();
         await page.waitForSelector("dialog.measurement-sheet",{state:"detached"});
@@ -4340,7 +3306,7 @@ async function testStakeout(page,browser){
       Object.assign(tracking.projects[0],{point_count:1,frames:{unknown:1},unknown_frames:true,mixed_frames:false});
       tracking.projects[1].point_count=0;tracking.active_project_id="p1";
       live.active_project={id:"p1",name:"Project",line_count:1,point_count:1};live.active_line=null;live.measurement_progress=baseProgress();
-      captureState={epoch:"a1b2c3d4",stack:[],order:40};actionAnswers={};liveAnswers=[];checkAnswers=[];syncCandidate();delete live.tracking_startup;
+      mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];syncCandidate();delete live.tracking_startup;
       setReady();
     };
     flow.on=true;
@@ -4355,7 +3321,7 @@ async function testStakeout(page,browser){
       await tab.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
       return{context,tab};
     };
-    const REMINDER='.status-setup [data-notice="frame-reminder"]',DIFFERS='.status-setup [data-notice="frame-differs"]',BOX='[data-card="field-setup"] [data-notice="frame-suggestion"]',
+    const REMINDER='.field-reminders .kit-callout',DIFFERS='.field-reminders [data-notice="frame-differs"]',BOX='[data-card="field-setup"] [data-notice="frame-suggestion"]',
       CONFIRMED='[data-card="field-setup"] [data-slot="frame-suggestion"] [data-hint="frame-confirmed"]',ADOPT=BOX+' [data-action="adopt-frame"]',DISMISS=BOX+' [data-action="dismiss-frame"]',
       FRAME_INPUT="#field-setup-reference-frame",EPOCH_INPUT="#field-setup-reference-frame-epoch",ANTENNA_INPUT="#field-setup-antenna-height";
     const SIZES=[[320,780],[360,780],[390,844],[480,900],[1280,800]];
@@ -4380,7 +3346,7 @@ async function testStakeout(page,browser){
           await page.setViewportSize(size);
           await page.evaluate(()=>{try{sessionStorage.clear();}catch(_){}});
           await setLanguage(page,language);
-          await page.waitForSelector(".status-setup");
+          await page.waitForSelector(".field-setup-summary");
           if(hash!=="measure")await go(page,hash,".field-setup-layout");
           await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
         };
@@ -4414,8 +3380,8 @@ async function testStakeout(page,browser){
         assert.strictEqual(await page.locator(ANTENNA_INPUT).inputValue(),"1.23",`${label} A: the unsaved antenna height stays`);
         assert.strictEqual(flow.defaults.antenna_height_m,0,`${label} A: the antenna height was not saved`);
         assert.strictEqual(await page.locator(BOX).count(),0,`${label} A: the question is gone`);
-        await go(page,"measure",".status-setup");
-        await page.waitForFunction(()=>!document.querySelector('.status-setup [data-notice="frame-reminder"]'));
+        await go(page,"measure",".field-setup-summary");
+        await page.waitForFunction(()=>!document.querySelector('.field-reminders .kit-callout'));
         await page.waitForTimeout(2300);
         assert.strictEqual(await page.locator(REMINDER).count(),0,`${label} A: no reminder after adopting`);
         assert.strictEqual(await page.locator(DIFFERS).count(),0,`${label} A: no warning after adopting`);
@@ -4429,28 +3395,53 @@ async function testStakeout(page,browser){
           flow.putDelay=8000;
           await page.evaluate(selector=>{const button=document.querySelector(selector);button.click();button.click();},ADOPT);
           await page.waitForFunction(selector=>{const button=document.querySelector(selector);return Boolean(button)&&button.disabled;},ADOPT);
-          // One write lock: Save is off while the adoption runs, and a click on it sends nothing (the inputs still hold the old frame).
+          // A clean adoption shows no save bar (T2.1); the dirty editor below exercises the Save/Adopt exclusion.
           const SAVE='[data-action="save-field-setup"]';
-          assert.strictEqual(await page.locator(SAVE).isDisabled(),true,`${label} A: Save is disabled while the adoption runs`);
-          assert.strictEqual(await page.locator(SAVE).getAttribute("aria-busy"),"true",`${label} A: Save is marked busy during the adoption`);
-          await page.evaluate(selector=>{const button=document.querySelector(selector);if(button)button.click();},SAVE);
+          assert.strictEqual(await page.locator(SAVE).count(),0,`${label} A: no save bar while the clean adoption runs`);
           flow.service={frame:"ETRS89",epoch:"2020.0",anchor:null};flowPublish();
           await page.waitForFunction(selector=>{const box=document.querySelector(selector);return Boolean(box)&&box.textContent.includes("2020.0");},BOX,{timeout:7000});
           assert.strictEqual(await page.locator(ADOPT).isDisabled(),true,`${label} A: the new suggestion arrives while the PUT runs and cannot be adopted yet`);
-          assert.strictEqual(await page.locator(SAVE).isDisabled(),true,`${label} A: Save stays disabled while the new suggestion arrives`);
+          assert.strictEqual(await page.locator(SAVE).count(),0,`${label} A: still no save bar while the new suggestion arrives`);
           await page.evaluate(selector=>{const button=document.querySelector(selector);if(button)button.click();},ADOPT);
-          await page.evaluate(selector=>{const button=document.querySelector(selector);if(button)button.click();},SAVE);
           await page.waitForTimeout(300);
-          assert.strictEqual(requests(since,"/api/field-setup","PUT").length,1,`${label} A: a double click, a click on the new suggestion and a click on Save send one PUT`);
+          assert.strictEqual(requests(since,"/api/field-setup","PUT").length,1,`${label} A: a double click and a click on the new suggestion send one PUT`);
           await waitFor(()=>flow.defaults.reference_frame==="ETRS89",`${label} A: the delayed PUT arrived`,9000);
           assert.deepStrictEqual(JSON.parse(requests(since,"/api/field-setup","PUT")[0].body),{reference_frame:"ETRS89",reference_frame_epoch:"2010.0"},`${label} A: the delayed PUT carries the shown values`);
           assert.strictEqual(flow.defaults.reference_frame_epoch,"2010.0",`${label} A: the unseen epoch was not saved`);
           await page.waitForFunction(selector=>{const box=document.querySelector(selector);return Boolean(box)&&box.textContent.includes("2020.0")&&!box.querySelector("button").disabled;},BOX,{timeout:9000});
           assert.strictEqual(requests(since,"/api/field-setup","PUT").length,1,`${label} A: the new suggestion waits for its own click`);
-          assert.strictEqual(await page.locator(SAVE).isDisabled(),false,`${label} A: Save is enabled again after the adoption`);
-          assert.strictEqual(await page.locator(SAVE).getAttribute("aria-busy"),null,`${label} A: Save is no longer busy`);
+          assert.strictEqual(await page.locator(SAVE).count(),0,`${label} A: no save bar when the adopted fields are the saved values`);
           assert.strictEqual(await page.locator("#field-setup-reference-frame").inputValue(),"ETRS89",`${label} A: the frame input shows the adopted frame`);
           assert.strictEqual(await page.locator("#field-setup-reference-frame-epoch").inputValue(),"2010.0",`${label} A: the epoch input shows the adopted epoch`);
+          flow.putDelay=0;
+          // R-258 (P3-5): a changed editor shows Save next to the suggestion; one write lock holds in both orders.
+          console.log(`frame-suggestion: A dirty overlap ${label}`);
+          await begin("measure/setup","","",{frame:"ETRS89",epoch:"2010.0",anchor:null});
+          since=requestLog.length;
+          await page.waitForSelector(BOX);
+          await page.locator("#field-setup-antenna-height").fill("1.5");
+          await page.waitForSelector(SAVE);
+          const both=(first,second)=>page.evaluate(([first,second])=>{document.querySelector(first).click();document.querySelector(second).click();},[first,second]);
+          const locked=()=>page.evaluate(([save,adopt])=>[document.querySelector(save).disabled,document.querySelector(adopt).disabled],[SAVE,ADOPT]);
+          flow.putDelay=8000;
+          await both(ADOPT,SAVE);
+          await page.waitForTimeout(300);
+          assert.deepStrictEqual(await locked(),[true,true],`${label} A: Adopt locks Save`);
+          assert.strictEqual(requests(since,"/api/field-setup","PUT").length,1,`${label} A: Adopt then Save sends one PUT`);
+          assert.deepStrictEqual(JSON.parse(requests(since,"/api/field-setup","PUT")[0].body),{reference_frame:"ETRS89",reference_frame_epoch:"2010.0"},`${label} A: the one PUT is the adoption`);
+          await waitFor(()=>flow.defaults.reference_frame==="ETRS89",`${label} A: the delayed adoption arrived`,9000);
+          await page.waitForFunction(selector=>{const button=document.querySelector(selector);return Boolean(button)&&!button.disabled;},SAVE,{timeout:9000});
+          assert.strictEqual(flow.defaults.antenna_height_m,0,`${label} A: the change of the editor was not saved with the adoption`);
+          flow.service={frame:"ETRS89",epoch:"2020.0",anchor:null};flowPublish();
+          await page.waitForFunction(selector=>{const box=document.querySelector(selector);return Boolean(box)&&box.textContent.includes("2020.0")&&!box.querySelector("button").disabled;},BOX,{timeout:9000});
+          since=requestLog.length;
+          await both(SAVE,ADOPT);
+          await page.waitForTimeout(300);
+          assert.deepStrictEqual(await locked(),[true,true],`${label} A: Save locks Adopt`);
+          assert.strictEqual(requests(since,"/api/field-setup","PUT").length,1,`${label} A: Save then Adopt sends one PUT`);
+          assert.strictEqual(JSON.parse(requests(since,"/api/field-setup","PUT")[0].body).reference_frame_epoch,"2010.0",`${label} A: the one PUT is the Save of the shown values`);
+          await waitFor(()=>flow.defaults.antenna_height_m===1.5,`${label} A: the delayed Save arrived`,9000);
+          assert.strictEqual(flow.defaults.reference_frame_epoch,"2010.0",`${label} A: the unseen epoch was not saved`);
           flow.putDelay=0;
         }
 
@@ -4461,7 +3452,7 @@ async function testStakeout(page,browser){
         await page.waitForSelector(BOX);
         await page.locator(DISMISS).click();
         await page.waitForSelector(BOX,{state:"detached"});
-        await go(page,"measure",".status-setup");await go(page,"measure/setup",".field-setup-layout");await page.waitForTimeout(2300);
+        await go(page,"measure",".field-setup-summary");await go(page,"measure/setup",".field-setup-layout");await page.waitForTimeout(2300);
         assert.strictEqual(await page.locator(BOX).count(),0,`${label} B: hidden after navigation`);
         await page.reload();await page.waitForSelector(".field-setup-layout");await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");await page.waitForTimeout(2300);
         assert.strictEqual(await page.locator(BOX).count(),0,`${label} B: hidden after a reload in the same tab`);
@@ -4574,13 +3565,13 @@ async function testStakeout(page,browser){
     const sheetGone=()=>page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet));
     const closeQuestions=()=>page.evaluate(()=>window.__closeQuestions);
     const abortListeners=()=>page.evaluate(()=>window.__abortListeners);
-    const openSheet=async lang=>{await page.locator(".project-actions").getByRole("button",{name:dict(lang)["ui.project_export"],exact:true}).click();await sheet.waitFor();};
+    const openSheet=async lang=>{await projectExport(page);await sheet.waitFor();};
     // A fresh sheet on the project of the fixture; counters reset; export requests are steered by hand from now on.
     // clean: reload first, so the dock holds nothing of earlier scenarios (a message with the same key replaces the old one).
     const open=async (lang,clean=false)=>{
       if(clean)await setLanguage(page,lang);
       await go(page,"projects",".project-list");
-      await go(page,"projects/p1",".map-panel .project-actions");
+      await go(page,"projects/p1",PROJECT_EXPORT);
       await page.evaluate(()=>{window.__exportManual=true;window.__exportRequests.length=0;window.__shareMode=null;window.__shareCalls.length=0;window.__canShareCalls.length=0;window.__closeQuestions=0;});
       await openSheet(lang);
       assert.strictEqual(await phaseNow(),"idle","a fresh sheet shows the idle flow");
@@ -4631,7 +3622,7 @@ async function testStakeout(page,browser){
       await startButton.click();
       await waitPhase("preparing",300);
       assert.strictEqual(await phaseText(),d["ui.export_flow_preparing"],label+" a: preparing text");
-      assert(new RegExp("^"+fill(d["ui.export_flow_meta"],{elapsed:"0:0\\d",size:"0 kB"})).test(await metaText()),label+" a: meta "+await metaText());
+      assert(new RegExp("^"+fill(d["export.elapsed"],{elapsed:"0:0\\d"})+"$").test(await metaText()),label+" a: meta "+await metaText());
       await noPercent(label+" a");
       await waitRequests(1);
       // b: headers and the first part.
@@ -4808,16 +3799,17 @@ async function testStakeout(page,browser){
       assert(await page.locator("dialog.export-sheet").count(),"k: the sheet stays open after the return");
       // The project view's own map loop stopped while the page was hidden (its timer fired then); it resumes on return, once, at the normal pace.
       {
-        const before=liveAnswered;
-        const t0=Date.now();while(liveAnswered===before&&Date.now()-t0<3000)await page.waitForTimeout(50);
-        assert(liveAnswered>before,"k: the map loop asks for the live state again after the return with the sheet open");
-        const mark=liveAnswered;await page.waitForTimeout(6000);
-        const rate=liveAnswered-mark;
+        const before=mockBoard.liveAnswered;
+        const t0=Date.now();while(mockBoard.liveAnswered===before&&Date.now()-t0<3000)await page.waitForTimeout(50);
+        assert(mockBoard.liveAnswered>before,"k: the map loop asks for the live state again after the return with the sheet open");
+        const mark=mockBoard.liveAnswered;await page.waitForTimeout(6000);
+        const rate=mockBoard.liveAnswered-mark;
         assert(rate>=2&&rate<=4,`k: the resumed map loop keeps its 2 s cadence without a second loop (${rate} answers in 6 s)`);
       }
       await feed(P[1]);await feed(P[2]+P[3]);await finish("close");await waitPhase("ready");
+      await downloadFile();
       await page.keyboard.press("Escape");await sheetGone();
-      {const afterClose=liveAnswered;await page.waitForTimeout(4500);assert(liveAnswered-afterClose>=1,"k: the map loop keeps polling after the sheet closed");}
+      {const afterClose=mockBoard.liveAnswered;await page.waitForTimeout(4500);assert(mockBoard.liveAnswered-afterClose>=1,"k: the map loop keeps polling after the sheet closed");}
       assert.deepStrictEqual((await dockTexts()).filter(text=>!dockBeforeK.includes(text)),[],"k: hide and show leave no dock entry");
       await page.evaluate(()=>{delete document.hidden;delete document.visibilityState;});
     }
@@ -4947,13 +3939,15 @@ async function testStakeout(page,browser){
       await complete();
     }
 
-    // o2: no question when nothing runs.
+    // o2: no question when nothing runs and no file waits.
     {
-      const lang="de";
+      const lang="de",d=dict(lang);
       await setLanguage(page,lang);
       const reach={
         idle:async()=>{},
-        ready:async()=>{await startRun(1);await respond();await feed(P[0]);await complete();},
+        downloaded:async()=>{await startRun(1);await respond();await feed(P[0]);await complete();await downloadFile();},
+        shared:async()=>{await page.evaluate(()=>{window.__shareMode="resolve";});await startRun(1);await respond();await feed(P[0]);await complete();
+          await page.locator("dialog.export-sheet [data-export=geojson-share]").click();await waitText(d["ui.export_flow_shared"]);},
         cancelled:async()=>{await toTransferring(1);await page.locator('[data-export-action="cancel"]').click();await waitPhase("cancelled");},
         incomplete:async()=>{await startRun(1);await respond();await feed(P[0]);await finish("close");await waitPhase("failed");},
         lost:async()=>{await startRun(1);await respond();await feed(P[0]);await finish("error");await waitPhase("failed");},
@@ -4971,6 +3965,125 @@ async function testStakeout(page,browser){
       }
     }
 
+    // o5: a ready file that was not handed over asks first (ruling Q4); Keep file leaves sheet, file and history as they were.
+    {
+      const lang="de",d=dict(lang);
+      await setLanguage(page,lang);
+      const toReady=async(count=1)=>{await startRun(count);await respond();await feed(P[0]);await complete();};
+      const keepButton=t=>question.getByRole("button",{name:t["ui.export_flow_close_ready_keep"],exact:true});
+      const discardButton=t=>question.getByRole("button",{name:t["ui.export_flow_close_ready_confirm"],exact:true});
+      const urlsReleased=async label=>{const urls=await page.evaluate(()=>window.__objectUrls);assert.strictEqual(urls.created,urls.revoked,label+": every object URL released "+JSON.stringify(urls));};
+      const checkReadyQuestion=async(label,lang2,count)=>{
+        const t=dict(lang2);
+        await question.waitFor();
+        assert.strictEqual(await question.getAttribute("data-question"),"ready",label+": the question for a ready file");
+        assert.strictEqual((await question.locator("h2").textContent()).trim(),t["ui.export_flow_close_ready_title"],label+": title");
+        assert.strictEqual((await question.locator("p").textContent()).trim(),t["ui.export_flow_close_ready_text"],label+": text");
+        assert.deepStrictEqual(await question.locator(".sheet-actions .btn").allInnerTexts(),[t["ui.export_flow_close_ready_keep"],t["ui.export_flow_close_ready_confirm"]],label+": buttons");
+        assert.strictEqual(await page.evaluate(()=>document.activeElement.textContent.trim()),t["ui.export_flow_close_ready_keep"],label+": focus on Keep file");
+        assert.strictEqual(await sheet.count(),1,label+": the export sheet stays open");
+        assert.strictEqual(await closeQuestions(),count,label+": question count");
+      };
+      const kept=async(label,before)=>{
+        await page.waitForSelector(QUESTION,{state:"detached"});
+        await page.waitForFunction(value=>JSON.stringify([location.hash,Boolean(history.state&&history.state.rtkSheet)])===value,before,{timeout:3000});
+        assert.strictEqual(await sheet.count(),1,label+": sheet open after Keep file");
+        assert.strictEqual(await phaseNow(),"ready",label+": the file stays ready");
+        assert.strictEqual(await page.locator("dialog.export-sheet [data-export=geojson-download]").count(),1,label+": download still offered");
+        assert.strictEqual(await sheetState(),before,label+": history as before");
+      };
+      // Every way to close: Keep file, then the same way again and Discard file.
+      for(const way of Object.keys(closeWays)){
+        const label=`o5 ${way}`;
+        console.log("export: "+label);
+        await open(lang);
+        await toReady();
+        const before=await sheetState(),dockBefore=await dockTexts();
+        await closeWays[way](lang);
+        await checkReadyQuestion(label+" first",lang,1);
+        await keepButton(d).click();
+        await kept(label,before);
+        await closeWays[way](lang);
+        await checkReadyQuestion(label+" second",lang,2);
+        await discardButton(d).click();
+        await sheetGone();
+        assert.strictEqual(await hashNow(),"#projects/p1",label+": still on the project");
+        assert.strictEqual(await closeQuestions(),2,label+": two questions");
+        await urlsReleased(label);
+        assert.deepStrictEqual((await dockTexts()).filter(text=>!dockBefore.includes(text)),[],label+": no dock entry");
+        await openSheet(lang);
+        assert.strictEqual(await phaseNow(),"idle",label+": reopened sheet starts idle");
+      }
+      // Escape and Back on the question answer Keep file.
+      for(const answer of["escape","back"]){
+        const label=`o5 answer ${answer}`;
+        console.log("export: "+label);
+        await open(lang);
+        await toReady();
+        const before=await sheetState();
+        await closeWays.button(lang);
+        await checkReadyQuestion(label,lang,1);
+        if(answer==="escape")await page.keyboard.press("Escape");else await page.goBack();
+        await kept(label,before);
+      }
+      // A cancelled or refused share is no hand-over.
+      for(const [mode,outcome] of[["abort","ui.export_flow_share_cancelled"],["notallowed","ui.export_flow_share_unavailable"]]){
+        const label=`o5 share ${mode}`;
+        console.log("export: "+label);
+        await open(lang);
+        await page.evaluate(value=>{window.__shareMode=value;},mode);
+        await toReady();
+        await page.locator("dialog.export-sheet [data-export=geojson-share]").click();await waitText(d[outcome]);
+        const before=await sheetState();
+        await closeWays.button(lang);
+        await checkReadyQuestion(label,lang,1);
+        await keepButton(d).click();
+        await kept(label,before);
+      }
+      // Export again after a download: the new file is not handed over.
+      {
+        const label="o5 export again";
+        console.log("export: "+label);
+        await open(lang);
+        await toReady();
+        await downloadFile();
+        await toReady(2);
+        await closeWays.button(lang);
+        await checkReadyQuestion(label,lang,1);
+        await discardButton(d).click();
+        await sheetGone();
+        await urlsReleased(label);
+      }
+      // Leaving the view from ready never asks (E13): the file goes quietly.
+      {
+        const label="o5 route";
+        console.log("export: "+label);
+        await open(lang,true);
+        await toReady();
+        const dockBefore=await dockTexts();
+        await page.evaluate(()=>{location.hash="projects";});
+        await page.waitForSelector("dialog.export-sheet",{state:"detached"});
+        await sheetGone();
+        assert.strictEqual(await closeQuestions(),0,label+": no question");
+        assert.deepStrictEqual((await dockTexts()).filter(text=>!dockBefore.includes(text)),[],label+": no dock entry");
+        await urlsReleased(label);
+      }
+      // English wording, once.
+      {
+        const label="o5 en";
+        console.log("export: "+label);
+        await setLanguage(page,"en");await open("en");
+        await toReady();
+        const before=await sheetState();
+        await closeWays.button("en");
+        await checkReadyQuestion(label,"en",1);
+        assert.strictEqual((await question.locator("h2").textContent()).trim(),"Discard the file?",label+": title");
+        assert.deepStrictEqual(await question.locator(".sheet-actions .btn").allInnerTexts(),["Keep file","Discard file"],label+": buttons");
+        await question.getByRole("button",{name:"Keep file",exact:true}).click();
+        await kept(label,before);
+      }
+    }
+
     // q: three runs in one sheet, then leave; objects and listeners are released.
     {
       const lang="de",d=dict(lang);
@@ -4978,7 +4091,7 @@ async function testStakeout(page,browser){
       await setLanguage(page,lang);
       await page.evaluate(()=>{window.__exportManual=true;});
       await go(page,"projects",".project-list");
-      await go(page,"projects/p1",".map-panel .project-actions");
+      await go(page,"projects/p1",PROJECT_EXPORT);
       await page.evaluate(()=>{window.__exportManual=true;window.__exportRequests.length=0;});
       const listenersBefore=await abortListeners();
       await openSheet(lang);
@@ -5006,8 +4119,13 @@ async function testStakeout(page,browser){
       assert.strictEqual(await abortListeners(),listenersBefore+2,"q: the answered question holds none");
       await complete();
       assert.strictEqual(await abortListeners(),listenersBefore+1,"q: after run 4");
-      await closeWays.button(lang);await sheetGone();
-      assert.strictEqual(await closeQuestions(),1,"q: only the question during run 4");
+      // The file of run 4 was not handed over: closing asks (ruling Q4); Discard file closes the sheet.
+      await closeWays.button(lang);await question.waitFor();
+      assert.strictEqual(await question.getAttribute("data-question"),"ready","q: the question for the unhanded file");
+      assert.strictEqual(await abortListeners(),listenersBefore+2,"q: the open ready question holds one more listener");
+      await question.getByRole("button",{name:d["ui.export_flow_close_ready_confirm"],exact:true}).click();
+      await sheetGone();
+      assert.strictEqual(await closeQuestions(),2,"q: the question during run 4 and the one for the unhanded file");
       assert.strictEqual(await abortListeners(),listenersBefore,"q: closing the sheet releases the disposer");
       let urls=await page.evaluate(()=>window.__objectUrls);
       assert.deepStrictEqual(urls,{created:3,revoked:3},"q: every file object URL was released (3 downloads)");
@@ -5052,14 +4170,20 @@ async function testStakeout(page,browser){
         await audit("transferring",".export-flow .btn");
         await assertSheetLayout(page,label+" transferring");
         await closeWays.button(lang);await question.waitFor();
+        const spill=()=>page.evaluate(()=>{const dialog=document.querySelector("dialog.export-close-question");return[...dialog.querySelectorAll("*")].filter(node=>node.clientWidth>0&&node.scrollWidth>node.clientWidth+1).map(node=>node.tagName);});
         await audit("question","dialog.export-close-question .btn");
-        const overflow=await page.evaluate(()=>{const dialog=document.querySelector("dialog.export-close-question");return[...dialog.querySelectorAll("*")].filter(node=>node.clientWidth>0&&node.scrollWidth>node.clientWidth+1).map(node=>node.tagName);});
-        assert.deepStrictEqual(overflow,[],label+" question: nothing spills sideways");
+        assert.deepStrictEqual(await spill(),[],label+" question: nothing spills sideways");
         await question.getByRole("button",{name:dict(lang)["ui.export_flow_close_stay"],exact:true}).click();
         await page.waitForSelector(QUESTION,{state:"detached"});
         await complete();
         await audit("ready",".export-flow .btn");
         await assertSheetLayout(page,label+" ready");
+        await closeWays.button(lang);await question.waitFor();
+        assert.strictEqual(await question.getAttribute("data-question"),"ready",label+": the ready question");
+        await audit("ready question","dialog.export-close-question .btn");
+        assert.deepStrictEqual(await spill(),[],label+" ready question: nothing spills sideways");
+        await question.getByRole("button",{name:dict(lang)["ui.export_flow_close_ready_keep"],exact:true}).click();
+        await page.waitForSelector(QUESTION,{state:"detached"});
       }
     }
     await page.setViewportSize({width:360,height:800});
@@ -5074,14 +4198,15 @@ async function testStakeout(page,browser){
     const sizeLabel=size=>`${size.width}x${size.height}`;
     // The detector must fail on clipped content before its verdicts mean anything.
     await page.setViewportSize({width:320,height:780});
-    await go(page,"projects",".screen-toolbar");
-    await assertDetectorCatchesClipping(page,".screen-toolbar","detector projects 320");
+    // Plan #116 E1: the library's toolbar became the head with tabs and search.
+    await go(page,"projects",".project-library-head");
+    await assertDetectorCatchesClipping(page,".project-library-head","detector projects 320");
     for(const size of[{width:320,height:780},{width:1280,height:900}]){
       await page.setViewportSize(size);
       await go(page,"projects/p1",".map-panel");
       await assertDetectorCatchesClipping(page,".map-panel","detector panel "+sizeLabel(size));
     }
-    // #43: the empty, inactive project p2 keeps a readable card next to its delete button.
+    // #43/#91: a long project name keeps a readable card next to its menu button.
     tracking.projects[1].name="Empty project with a fairly long name for wrapping checks";
     // #43: archived projects are cards with the information above their own actions.
     tracking.archives=mobileArchives;
@@ -5091,15 +4216,17 @@ async function testStakeout(page,browser){
         const label=`${lang} ${sizeLabel(size)}`;
         await page.setViewportSize(size);
         await go(page,"projects",".project-list");
-        await page.waitForSelector("a.archive-entry");
+        await page.waitForSelector(".project-library-tabs a:last-child");
         assertLayout(await layoutAudit(page),"projects "+label);
         assert.strictEqual(await page.locator(".archive-library").count(),0,"projects "+label+": the archive cards live on #archive");
-        await assertLibraryEntryAndDataManagement(page,i18nModule,de,lang,"projects "+label);
-        await assertEmptyProjectCard(page,"empty project "+label);
-        if(lang==="de")assert.strictEqual(await page.locator(".project-card-wrap>.btn").innerText(),de["Delete empty project"],"empty project "+label+" button text");
+        await assertLibraryEntry(page,i18nModule,lang,"projects "+label);
+        await assertLibraryDataManagement(page,i18nModule,de,lang,"projects "+label);
+        await assertProjectCardMenus(page,"project menus "+label,i18nModule.dictionaries[lang]["ui.project_menu"]);
         await assertArchiveRoute(page,i18nModule,lang,size,"archives "+label);
         await go(page,"archive",".archive-library");
-        if(lang==="de")assert.strictEqual(await page.locator(".archive-card").first().locator("a.btn").innerText(),de["Download"],"archives "+label+" download text");
+        // The download lives in the archive sheet (plan #116 E4).
+        if(lang==="de"){await page.locator(".archive-card").first().locator(".kit-list-row-main").click();assert.strictEqual(await page.locator('dialog.archive-sheet[open] a[data-archive-action="download"]').innerText(),de["Download"],"archives "+label+" download text");
+          await page.keyboard.press("Escape");await page.waitForSelector("dialog.archive-sheet",{state:"detached"});}
         if(shots&&size.width===320&&size.height===780)await page.locator(".archive-library").screenshot({path:`${shots}/archive-${lang}-320.png`});
       }
     }
@@ -5109,9 +4236,9 @@ async function testStakeout(page,browser){
       for(const size of sizes){
         await page.setViewportSize(size);
         await go(page,"device/display",".settings-layout");
-        await assertHeaderSignOut(page,`display ${lang} ${sizeLabel(size)}`);
+        await assertShellSignOut(page,`display ${lang} ${sizeLabel(size)}`);
         await go(page,"projects",".project-list");
-        await assertHeaderSignOut(page,`projects ${lang} ${sizeLabel(size)}`);
+        await assertShellSignOut(page,`projects ${lang} ${sizeLabel(size)}`);
       }
     }
     // High contrast: 2 px frames must not push the 320 px layout over the edge.
@@ -5120,26 +4247,28 @@ async function testStakeout(page,browser){
     await page.waitForSelector(".readiness-hero");
     await page.setViewportSize({width:320,height:780});
     await go(page,"projects",".project-list");
-    await page.waitForSelector("a.archive-entry");
+    await page.waitForSelector(".project-library-tabs a:last-child");
     assertLayout(await layoutAudit(page),"projects high contrast de 320");
-    assert.strictEqual(await page.locator("a.archive-entry").evaluate(node=>getComputedStyle(node).borderTopWidth),"2px","archive entry high-contrast frame");
+    // Plan #116 E1: the selected tab is told by aria-selected (kit tab), the archive entry by its label and count.
+    assert.strictEqual(await page.locator(".project-library-tabs a:first-child").getAttribute("aria-selected"),"true","high contrast: Current is the selected tab");
+    await assertLibraryEntry(page,i18nModule,"de","archive entry high contrast de 320");
     await go(page,"archive",".archive-library");
     assertLayout(await layoutAudit(page),"archive high contrast de 320");
     await assertArchiveCards(page,"archives high contrast de 320");
-    assert.strictEqual(await page.locator(".archive-card").first().evaluate(card=>getComputedStyle(card).borderTopWidth),"2px","archive card high-contrast frame");
+    assert.notStrictEqual(await page.locator(".archive-card .kit-list-row").first().evaluate(row=>getComputedStyle(row).borderTopStyle),"none","archive row high-contrast frame");
     await page.evaluate(()=>localStorage.removeItem("rtk-theme"));
-    // #24-UI Task 7: without archives the library has no entry and #archive says so.
+    // #64: the zero-count Archive tab remains visible and its own view explains the empty state.
     tracking.archives=[];
     for(const lang of["en","de"]){
       await setLanguage(page,lang);
       for(const size of[{width:320,height:780},{width:1280,height:900}]){
         await page.setViewportSize(size);
         await go(page,"projects",".project-list");
-        assert.strictEqual(await page.locator("a.archive-entry").count(),0,`no archives ${lang} ${sizeLabel(size)}: no entry`);
-        await go(page,"archive",".empty-state");
-        assert.strictEqual(await page.locator("#app-main .empty-state").innerText(),i18nModule.dictionaries[lang]["ui.archive_empty"],`no archives ${lang} ${sizeLabel(size)}: empty state`);
-        assert.strictEqual(await page.locator(".archive-library").count(),0);
-        assert.strictEqual(await page.locator(".text-link[href='/#projects']").count(),1,`no archives ${lang} ${sizeLabel(size)}: way back`);
+        await assertLibraryEntry(page,i18nModule,lang,`no archives ${lang} ${sizeLabel(size)}: explicit zero-count tab`,0);
+        await go(page,"archive",".project-library-empty");
+        assert.strictEqual(await page.locator("#app-main .project-library-empty p").innerText(),i18nModule.dictionaries[lang]["ui.archive_empty"],`no archives ${lang} ${sizeLabel(size)}: empty state`);
+        assert.strictEqual(await page.locator(".archive-library .archive-card").count(),0);
+        assert.strictEqual(await page.locator(".project-library-tabs a:first-child").count(),1,`no archives ${lang} ${sizeLabel(size)}: way back`);
         assertLayout(await layoutAudit(page),`no archives ${lang} ${sizeLabel(size)}`);
       }
     }
@@ -5147,7 +4276,7 @@ async function testStakeout(page,browser){
     // #44: project view without sideways overflow, long names wrap (lines, points, the project itself).
     tracking.projects.push(largeProject);
     tracking.projects[0].name=LONG_UNBROKEN;
-    mapLineName=LONG_UNBROKEN;
+    mockBoard.mapLineName=LONG_UNBROKEN;
     for(const lang of["en","de"]){
       await setLanguage(page,lang);
       for(const size of sizes){
@@ -5157,8 +4286,9 @@ async function testStakeout(page,browser){
         assertLayout(await layoutAudit(page),"projects with long names "+label);
         for(const id of["p1","p2","p3"])await assertProjectView(page,id,`project ${id} ${label}`);
         await go(page,"projects/p1",".map-workspace");
-        const mapView=await assertMapMenu(page,`map menu ${label}`);
-        if(size.width===360&&size.height===780)assert(mapView>MAP_VIEW_BEFORE_360,`map view at 360x780: ${mapView} px, before ${MAP_VIEW_BEFORE_360} px`);
+        await assertMapMenu(page,`map menu ${label}`);
+        // #117 unit 2: below 900 px the project map is 260 px high (legend and image credit below it).
+        if(size.width<900){const mapHeight=await page.locator(".map-canvas > .survey-map").evaluate(node=>node.getBoundingClientRect().height);assert(Math.abs(mapHeight-260)<=1,`map height ${label}: ${mapHeight} px`);}
         if(shots&&size.width===320&&size.height===780){
           await go(page,"projects/p3",".map-workspace");
           await page.screenshot({path:`${shots}/project-p3-${lang}-320.png`,fullPage:true});
@@ -5181,42 +4311,48 @@ async function testStakeout(page,browser){
     const i18n=require(root+"/i18n.js"),dictionaries=i18n.dictionaries,v2de=i18n.v2de;
     frameMock.on=true;
     const sizes=[...MOBILE_WIDTHS,1280].map(width=>({width,height:width===1280?900:780}));
-    const notice=page.locator('[data-notice="frames"]'),row=page.locator("[data-frame-assignment]"),assignButton=page.locator('[data-action="assign-frame"]'),
+    // #139 (unit 1 of #117): the project page shows one frame block; the library keeps the frame notice.
+    const block=page.locator(".frame-notice-slot [data-frame-block]"),notice=page.locator('[data-notice="frames"]:visible'),row=page.locator('[data-frame-block="assigned"]'),assignButton=page.locator('[data-action="assign-frame"]'),
       sheet=page.locator("dialog[open]"),failure=page.locator(".feedback-dock .feedback-item.critical");
     const box=async locator=>locator.evaluate(node=>{const r=node.getBoundingClientRect();return{width:r.width,height:r.height};});
     const assertTouchSize=async(locator,label)=>{const size=await box(locator);assert(size.width>=48&&size.height>=48,`${label}: ${size.width}x${size.height}`);};
     const openSheet=async()=>{await assignButton.click();await sheet.waitFor();};
     const submitSheet=()=>page.locator("dialog[open] button[type=submit]").click();
-    const expectKind=async(kind,label)=>{await page.waitForSelector(`[data-notice="frames"][data-kind="${kind}"]`);assert.strictEqual(await notice.count(),1,label+": one frame notice");};
+    const expectKind=async(kind,label)=>{await page.waitForSelector(`.frame-notice-slot [data-frame-block="${kind}"]`);assert.strictEqual(await block.count(),1,label+": one frame block");};
+    const expectNotice=async(kind,label)=>{await page.waitForSelector(`[data-notice="frames"][data-kind="${kind}"]`);assert.strictEqual(await notice.count(),1,label+": one frame notice");};
     const expectNoRow=async label=>{await row.waitFor({state:"detached"});assert.strictEqual(await row.count(),0,label+": no assignment row");};
     const revokeViaButton=async(label)=>{
       const before=frameMock.posts.length;
-      await row.locator("button").click();await sheet.waitFor();
+      await page.locator('[data-action="revoke-frame"]').click();await sheet.waitFor();
       await submitSheet();await page.waitForSelector("dialog[open]",{state:"detached"});
       // The dialog closes before the request leaves: wait for the POST itself.
       for(let waited=0;frameMock.posts.length===before&&waited<5000;waited+=50)await page.waitForTimeout(50);
       assert.deepStrictEqual(frameMock.posts.slice(before),[{action:"revoke_reference_frame",project_id:"p1",assignment_token:FRAME_ASSIGNMENT_TOKEN}],label+": revoke body");
     };
     for(const lang of["en","de"]){
-      const dictionary=dictionaries[lang],unknownText=dictionary["ui.frame_unknown_warning"],unknownKey=lang==="de"?"unbekannt":"unknown",
+      const dictionary=dictionaries[lang],number=value=>value.toLocaleString(lang==="de"?"de-DE":"en-US"),unknownText=dictionary["frame.unknown_points"].replace("{count}",number(3531)),
         translate=text=>lang==="de"&&v2de[text]?v2de[text]:text;
-      assert(unknownText,lang+": ui.frame_unknown_warning exists");
+      assert(dictionary["frame.unknown_points"],lang+": frame.unknown_points exists");
       await setLanguage(page,lang);
       for(const size of sizes){
         const label=`${lang} ${size.width}`;
         frameReset();
         await page.setViewportSize(size);
-        // 1. The unknown-frame notice with the assign button.
+        // 1. The unknown-frame notice with the assign button. The live feed carries a revision from the start (as the device's
+        // does), so the block has a baseline before step 6 raises it.
+        live.revision=live.revision||1;
         await go(page,"projects/p1",".map-workspace");
         await expectKind("unknown",label+" step 1");
-        assert.strictEqual((await notice.innerText()).trim(),unknownText,label+": notice text");
+        assert.strictEqual((await block.locator("p").innerText()).trim(),unknownText,label+": block text");
+        assert.strictEqual(/\d/.test(await assignButton.innerText()),false,label+": no number on the assign button before a check");
         await assertTouchSize(assignButton,label+" assign button");
         assertLayout(await layoutAudit(page),label+" step 1");
         // 2. The dialog: pre-checked description, required frame, exact request body.
         await openSheet();
-        const description=await page.locator("dialog[open] p.muted").innerText();
-        for(const part of["3397","134",mapLineName])assert(description.includes(part),`${label}: description lacks ${part}: ${description}`);
+        const description=await page.locator("dialog[open] .kit-sheet-content > p").innerText();
+        for(const part of["3397","134",mockBoard.mapLineName])assert(description.includes(part),`${label}: description lacks ${part}: ${description}`);
         await assertSheetLayout(page,label+" step 2 dialog");
+        await page.locator("dialog[open] input[name=reference_frame]").fill("");
         await submitSheet();
         assert.strictEqual(await sheet.count(),1,label+": a missing frame keeps the dialog open");
         assert(await page.locator("dialog[open] input[name=reference_frame]").evaluate(input=>input.validity.valueMissing),label+": the frame is required");
@@ -5224,15 +4360,15 @@ async function testStakeout(page,browser){
         await page.locator("dialog[open] input[name=reference_frame]").fill(FRAME_NAME);
         await submitSheet();
         await page.waitForSelector("dialog[open]",{state:"detached"});
-        // 3. The mix notice and the assignment row (the dialog closes before the request leaves, so the body is read once the row is there).
-        await expectKind("mix",label+" step 3");
-        await row.waitFor();
+        // 3. The assigned block (the dialog closes before the request leaves, so the body is read once the block is there).
+        await expectKind("assigned",label+" step 3");
         assert.deepStrictEqual(frameMock.posts.filter(body=>body.action==="assign_reference_frame"),
           [{action:"assign_reference_frame",project_id:"p1",reference_frame:FRAME_NAME,reference_frame_epoch:"",expected_count:3397,scope_token:FRAME_TOKEN}],label+": assign body");
-        assert.strictEqual((await notice.innerText()).trim().endsWith(`${FRAME_NAME} 3397 · ${unknownKey} 134`),true,`${label}: mix tally "${await notice.innerText()}"`);
         const rowText=await row.innerText();
-        assert(rowText.includes(FRAME_NAME)&&rowText.includes("3397"),`${label}: row "${rowText}"`);
-        await assertTouchSize(row.locator("button"),label+" revoke button");
+        assert(rowText.includes(FRAME_NAME)&&rowText.includes(number(3397))&&rowText.includes(dictionary["frame.still_unknown"].replace("{count}",number(134))),`${label}: block "${rowText}"`);
+        assert.strictEqual(await assignButton.count(),0,label+": the stored assignment is never offered again");
+        await assertTouchSize(page.locator('[data-action="revoke-frame"]'),label+" revoke button");
+        await assertTouchSize(page.locator('[data-action="change-frame"]'),label+" change button");
         assertLayout(await layoutAudit(page),label+" step 3");
         // 4. Undo: confirmed, exact body, unknown again and no row.
         await revokeViaButton(label+" step 4");
@@ -5246,29 +4382,31 @@ async function testStakeout(page,browser){
         await submitSheet();
         await failure.waitFor();
         // Since #21c an action failure is a critical entry of the feedback dock, not a toast.
-        assert.strictEqual(await failure.locator(".feedback-text").innerText(),translate("The points of this project changed during the check; review the assignment again."),label+": conflict message");
+        assert.strictEqual(await failure.locator(".feedback-text").innerText(),"Project: "+translate("The points of this project changed during the check; review the assignment again."),label+": conflict message names the project (#139)");
         assert.strictEqual(await sheet.count(),0,label+": dialog closed after the conflict");
         await expectKind("unknown",label+" step 5");
         assert.strictEqual(await row.count(),0,label+": the conflict changed nothing");
         await failure.locator("[data-feedback-dismiss]").click();
         await openSheet();
-        assert((await page.locator("dialog[open] p.muted").innerText()).includes("3398"),label+": reopened dialog shows the new preview");
+        assert((await page.locator("dialog[open] .kit-sheet-content > p").innerText()).includes("3398"),label+": reopened dialog shows the new preview");
         await page.locator("dialog[open] .sheet-actions .btn").first().click();
         await page.waitForSelector("dialog[open]",{state:"detached"});
-        // 6. Live (B6): an assignment made elsewhere, a smaller count, then none.
-        const external=count=>frameSetLive(frameSummary(count,{reference_frame:FRAME_NAME,reference_frame_epoch:""}));
+        // 6. Another client (B6): an assignment made elsewhere, a smaller count, then none. Since R-104 a rising live revision
+        // only triggers a throttled read of /api/tracking; the block shows what that read says.
+        const changed=assignment=>{frameSetProject(assignment);frameSetLive(assignment);live.revision=(live.revision||1)+1;};
+        const external=count=>changed(frameSummary(count,{reference_frame:FRAME_NAME,reference_frame_epoch:""}));
         external(3397);
         await row.waitFor();
-        assert((await row.innerText()).includes("3397"),label+": live assignment shows without a reload");
+        assert((await row.innerText()).includes(number(3397)),label+": live assignment shows without a reload");
         external(3396);
-        await page.waitForFunction(()=>{const node=document.querySelector("[data-frame-assignment]");return node&&node.innerText.includes("3396")&&!node.innerText.includes("3397");});
-        frameSetLive(null);
+        await page.waitForFunction(([now,before])=>{const node=document.querySelector('[data-frame-block="assigned"]');return node&&node.innerText.includes(now)&&!node.innerText.includes(before);},[number(3396),number(3397)]);
+        changed(null);
         await expectNoRow(label+" step 6");
         await expectKind("unknown",label+" step 6");
         assertLayout(await layoutAudit(page),label+" step 6");
         // 7. The library shows the notice without a button.
         await go(page,"projects",".project-list");
-        await expectKind("unknown",label+" step 7");
+        await expectNotice("unknown",label+" step 7");
         assert.strictEqual(await assignButton.count(),0,label+": no assign button in the library");
         assert.strictEqual(await row.count(),0,label+": no assignment row in the library");
         assertLayout(await layoutAudit(page),label+" step 7");
@@ -5286,9 +4424,9 @@ async function testStakeout(page,browser){
     frameMock.trackingGets=0;
     frameSetProject(frameSummary(3397,{reference_frame:FRAME_NAME,reference_frame_epoch:""}));
     await row.waitFor({timeout:WITHIN_MS});
-    assert((await row.innerText()).includes("3397"),"other-active: row shows the count");
+    assert((await row.innerText()).includes("3,397"),"other-active: block shows the count");
     assert(elapsed()<=WITHIN_MS,"other-active: row appeared within 12 s, took "+elapsed());
-    assert.strictEqual(await assignButton.count(),1,"other-active: the button is shown for the displayed project");
+    assert.strictEqual(await page.locator('[data-action="change-frame"]').count(),1,"other-active: the change action is shown for the displayed project");
     frameSetProject(null);
     await row.waitFor({state:"detached",timeout:WITHIN_MS+2000});
     await expectKind("unknown","other-active step 8 after null");
@@ -5327,29 +4465,29 @@ async function testStakeout(page,browser){
       Object.assign(live,{gnss_accuracy:{state:"requested",attempts:3},rtcm:{...baseRtcm},network:{ntrip_state:"streaming"}},extra);
     };
     const nextPoll=async()=>{await page.waitForResponse(response=>response.url().endsWith("/api/ui/live"));await page.waitForTimeout(300);};
-    const subtitle=()=>page.locator(".hero-state p").innerText();
-    const waitSubtitle=text=>page.waitForFunction(expected=>document.querySelector(".hero-state p").textContent===expected,text);
+    const subtitle=()=>page.locator(".field-reason").innerText();
+    const waitSubtitle=text=>page.waitForFunction(expected=>document.querySelector(".field-reason").textContent===expected,text);
     const waitHero=cls=>page.waitForFunction(expected=>document.querySelector(".readiness-hero").classList.contains(expected),cls);
     const heroHas=cls=>page.locator(".readiness-hero").evaluate((node,expected)=>node.classList.contains(expected),cls);
     const failing=()=>page.locator(".condition.fail").evaluateAll(nodes=>nodes.map(node=>node.dataset.gate));
     const gate=id=>page.locator(`.condition[data-gate="${id}"]`);
     // Worst case measured for the German hero: 373 px (320 px wide, recording, longest action sentence). The bound is
     // specific to Chromium and its fonts: a regression guard against unnoticed growth, not a compactness goal.
-    // #21b: with the data age line (margin-bottom:0 on .hero-freshness) the worst case measures about 393 px (320 px, recording, DE), within the E17 cap of 400 px.
+    // #21b: with the data age line (margin-bottom:0 on .field-age) the worst case measures about 393 px (320 px, recording, DE), within the E17 cap of 400 px.
     const HERO_HEIGHT_BOUND=400;
     try{
       await page.evaluate(()=>{localStorage.setItem("rtk-language","en");});
       live.current_quality.limits=gateLimits;live.active_line=null;
       setGate([]);
       await page.reload();
-      await page.waitForSelector(".condition-list .condition");
+      await page.waitForSelector(".condition-list .condition",{state:"attached"});
       // 1. Every server code: hero blocked, exactly one red row (E2), subtitle = row reason = the action sentence.
       for(const code of Object.keys(rowOf)){
         setGate([code]);
         await waitSubtitle(expectedText(code));
         assert(await heroHas("blocked"),`${code}: hero blocked`);
         assert.deepStrictEqual(await failing(),[rowOf[code]],`${code}: one red row`);
-        assert.strictEqual(await page.locator(".condition.fail .condition-reason").innerText(),expectedText(code),`${code}: row reason`);
+        assert.strictEqual(await page.locator(".condition.fail .condition-reason").textContent(),expectedText(code),`${code}: row reason`);
         assert.strictEqual(await page.locator(".condition-list > .condition").count(),6,`${code}: six rows`);
       }
       // 2. No reasons: hero ready, six green rows, no collapsed group.
@@ -5362,23 +4500,20 @@ async function testStakeout(page,browser){
       setGate(["hdop_too_high","gst_required"]);
       await waitSubtitle(expectedText("hdop_too_high"));
       assert.deepStrictEqual(await failing(),["satellites","gst"]);
-      assert.strictEqual(await gate("gst").locator(".condition-reason").innerText(),"Receiver sends no accuracy estimate (GST). Device is requesting it (attempt 3).");
-      assert.strictEqual(await gate("gst").locator(".condition-diagnostic").count(),0);
+      assert.strictEqual(await gate("gst").locator(".condition-reason").textContent(),"Receiver sends no accuracy estimate (GST). Device is requesting it (attempt 3).");
+      assert.strictEqual(await gate("gst").locator(".condition-diagnostic").isHidden(),true);
       // 4. A dead link or a missing caster is a diagnostic only: the gate stays open.
       setGate([],{},{rtcm:{...baseRtcm,epoch_age_sec:60,stale:true}});
-      await page.waitForFunction(()=>document.querySelector('.condition[data-gate="corrections"] .condition-diagnostic.fail'));
+      await page.waitForFunction(()=>document.querySelector('.condition[data-gate="corrections"] .condition-diagnostic .kit-mark[data-state="fail"]'));
       assert(await heroHas("ready"));
       assert.strictEqual(await gate("corrections").getAttribute("class"),"condition pass");
       assert.strictEqual(await page.locator(".condition.fail").count(),0);
-      // The diagnostic names its state in words (the mark is decorative): visually hidden, but in the accessibility text.
-      const stateWord=gate("corrections").locator(".condition-diagnostic .visually-hidden");
-      assert.strictEqual(await stateWord.textContent(),en["ui.diagnostic_fail"]);
-      assert.strictEqual(await stateWord.evaluate(node=>node.getBoundingClientRect().width<=1),true,"state word is visually hidden");
-      assert.strictEqual(await gate("corrections").locator(".diagnostic-mark").getAttribute("aria-hidden"),"true");
+      // Native state marks expose the localized state as the SVG image name.
+      assert.strictEqual(await gate("corrections").locator('.condition-diagnostic svg').getAttribute("aria-label"),en["kit.state.fail"]);
       setGate([],{},{network:{ntrip_state:"disabled"}});
       await page.waitForFunction(text=>document.querySelector('.condition[data-gate="corrections"] .condition-diagnostic').textContent.includes(text),en["ui.corrections_unavailable"]);
       assert.strictEqual(await page.locator(".condition-list > .condition").count(),6);
-      assert.strictEqual(await gate("corrections").locator(".condition-diagnostic").getAttribute("data-diagnostic"),"link");
+      assert.strictEqual(await gate("corrections").locator(".condition-diagnostic").isVisible(),true);
       assert(await heroHas("ready"));
       // 5. A code from a newer firmware: seventh row, hero blocked, no script error.
       setGate(["future_code"]);
@@ -5392,10 +4527,10 @@ async function testStakeout(page,browser){
       // 6. GST cycle between polls (GGA before GST): the checklist keeps its DOM, a real change renders.
       const own={horizontal_sigma_m:0.031,altitude_sigma_m:0.047};
       const withOwn=()=>setGate([],{receiver_accuracy:own,pending_gst:false});
-      const pendingOnly=()=>setGate([],{receiver_accuracy:undefined,pending_gst:true,held_receiver_accuracy:own});
+      const pendingOnly=()=>setGate([],{utc:"120001.00",receiver_accuracy:undefined,pending_gst:true,previous_receiver_accuracy:{...own,utc:"120000.00",age_ms:100}});
       withOwn();
       await page.waitForFunction(()=>document.querySelector('.condition[data-gate="accuracy"]').textContent.includes("H 0.031 m"));
-      await page.evaluate(()=>{window.listChanges=0;new MutationObserver(records=>{window.listChanges+=records.length;}).observe(document.querySelector(".condition-list"),{childList:true,subtree:true,characterData:true});});
+      await page.evaluate(()=>{window.gstConditions=[...document.querySelectorAll(".condition-list>.condition")];window.listChanges=0;new MutationObserver(records=>{window.listChanges+=records.length;}).observe(document.querySelector(".condition-list"),{childList:true,subtree:true,characterData:true});});
       await page.locator("details.status-diagnostics").evaluate(node=>{node.open=true;});
       for(let cycle=0;cycle<3;cycle++){
         pendingOnly();
@@ -5403,8 +4538,9 @@ async function testStakeout(page,browser){
         withOwn();
         await page.waitForFunction(text=>!document.querySelector(".status-detail-rows").textContent.includes(text),en["ui.gst_pending"]);
       }
-      assert.strictEqual(await page.evaluate(()=>window.listChanges),0,"the pending GST cycle must not touch the checklist");
+      assert(await page.evaluate(()=>window.gstConditions.every((node,i)=>node===document.querySelectorAll(".condition-list>.condition")[i])),"the pending GST cycle reuses every checklist row");
       assert((await gate("accuracy").innerText()).includes("H 0.031 m"));
+      await page.evaluate(()=>window.listChanges=0);
       setGate([],{receiver_accuracy:{horizontal_sigma_m:0.033,altitude_sigma_m:0.047}});
       await page.waitForFunction(()=>document.querySelector('.condition[data-gate="accuracy"]').textContent.includes("H 0.033 m"));
       assert(await page.evaluate(()=>window.listChanges)>0,"a real value change renders");
@@ -5412,38 +4548,32 @@ async function testStakeout(page,browser){
       withOwn();await nextPoll();
       await page.evaluate(()=>RtkI18n.setLanguage("de"));
       await page.waitForFunction(text=>document.querySelector('.condition[data-gate="corrections"] b').textContent===text,de["ui.gate_row_corrections"]);
-      assert.deepStrictEqual(await page.locator(".condition > span > b").allInnerTexts(),
+      assert.deepStrictEqual(await page.locator(".condition > div > b").allInnerTexts(),
         ["fix","corrections","accuracy","satellites","gst","position"].map(id=>de["ui.gate_row_"+id]));
       assert((await gate("accuracy").innerText()).includes("H 0,031 m"),"values are unchanged, only formatted for German");
-      assert.strictEqual(await gate("corrections").locator(".condition-diagnostic .visually-hidden").textContent(),de["ui.diagnostic_ok"]);
+      assert.strictEqual(await gate("corrections").locator(".condition-diagnostic svg").getAttribute("aria-label"),de["kit.state.ok"]);
       await page.evaluate(()=>RtkI18n.setLanguage("en"));
       await page.waitForFunction(text=>document.querySelector('.condition[data-gate="corrections"] b').textContent===text,en["ui.gate_row_corrections"]);
       // 6b. Contradicting verdict (accepted:true with a reason): the rows decide for hero, hint and actions.
-      rawVerdict=true;setGate(["hdop_too_high"]);live.current_quality.accepted=true;
+      mockBoard.rawVerdict=true;setGate(["hdop_too_high"]);live.current_quality.accepted=true;
       await waitHero("blocked");
       assert.strictEqual(await subtitle(),expectedText("hdop_too_high"));
-      assert.strictEqual(await page.locator(".control-help").evaluate(node=>node.hidden),true);
-      assert.strictEqual(await page.getByRole("button",{name:"Object point",exact:true}).isDisabled(),true);
+      assert.strictEqual(await page.locator('[data-action="object-point"]').isDisabled(),true);
       // "Start line" is not asserted: the route-only rule keeps it enabled with a usable fix, and the Start-line hint still
       // follows the raw accepted flag (E4 residual of a contradicting verdict).
       clearVerdict();
-      // 6c. Gate loss while recording or paused: the reason heads the hero, the recording facts stay visible.
-      for(const [state,title] of [["recording","Recording"],["paused","Recording paused"]]){
+      // Recording activity remains visible beside the unchanged readiness verdict.
+      for(const state of ["recording","paused"]){
         live.active_line={id:"l2",name:"Field route",state,recording_mode:"route",recording_sec:125,vertex_count:12,length_m:5};
-        setGate([]);
-        await waitHero("ready");
-        await page.waitForFunction(expected=>document.querySelector(".hero-state h2").textContent===expected,title);
-        assert((await subtitle()).includes("Field route"),`${state}: open gate keeps the line facts in the subtitle`);
-        assert.strictEqual(await page.locator(".hero-activity").isHidden(),true,`${state}: no activity row while the gate is open`);
-        setGate(["corrections_too_old"]);
-        await waitSubtitle(expectedText("corrections_too_old"));
-        assert.strictEqual(await page.locator(".hero-state h2").innerText(),title);
+        setGate([]);await waitHero("ready");await page.waitForFunction(state=>document.querySelector(".hero-activity").textContent.includes(state==="paused"?"Recording paused":"Recording"),state);
+        assert.strictEqual(await page.locator(".hero-state b").innerText(),"Ready to measure");
         assert.strictEqual(await page.locator(".hero-activity").isVisible(),true);
-        assert((await page.locator(".hero-activity").innerText()).includes("Field route"));
-        setGate([]);
-        await waitHero("ready");
-        await page.waitForFunction(()=>document.querySelector(".hero-state p").textContent.includes("Field route"));
-        assert.strictEqual(await page.locator(".hero-activity").isHidden(),true,`${state}: the activity row hides again`);
+        assert((await page.locator(".hero-activity").innerText()).includes(state==="paused"?"Recording paused":"Recording"));
+        assert.strictEqual(await page.locator(".measure-line-context").innerText(),"Field route");
+        setGate(["corrections_too_old"]);await waitSubtitle(expectedText("corrections_too_old"));
+        assert.strictEqual(await page.locator(".hero-state b").innerText(),"Measurement blocked");
+        assert.strictEqual(await page.locator(".hero-activity").isVisible(),true);
+        setGate([]);await waitHero("ready");assert.strictEqual(await page.locator(".hero-activity").isVisible(),true);
       }
       live.active_line=null;
       // 7. Never collapsed: three red reasons leave all six rows as direct, visible children.
@@ -5471,12 +4601,14 @@ async function testStakeout(page,browser){
       }
       // 9. Measure screen order (reading order from the DOM everywhere, geometry per layout), actions always reachable.
       // The last point card shows only with a recorded point: it is part of the chains only while it is visible.
-      const order=[".status-project",".readiness-hero",".status-setup",".status-last",".field-actions",".conditions",".field-context",".recording-capacity",".status-diagnostics"];
+      const order=[".readiness-hero",".status-last",".field-setup-summary",".conditions","[data-field-position]","[data-field-capacity]",".status-diagnostics",".field-actions"];
+      const shellOrder=[".app-header","#feedback-dock","#app-main","#shell-capture","#shell-action-bar","#mobile-nav"];
       const lineFacts={id:"l2",name:"Field route",state:"recording",recording_mode:"route",recording_sec:125,vertex_count:12,length_m:5,
         last_point:{label:"Field route · V-12",age_sec:4,h_sigma_m:0.012}};
       const rect=selector=>page.locator(selector).first().evaluate(node=>{const box=node.getBoundingClientRect();return {x:box.x,y:box.y,top:box.top+scrollY,width:box.width,height:box.height,bottom:box.bottom};});
       const overlaps=(a,b)=>a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<a.y+a.height;
       const barInView=async(context,mobile)=>{
+        if(await page.locator('#shell-bottom[data-placement="flow"]').count())await page.locator("#shell-bottom").evaluate(node=>node.scrollIntoView({block:"end",behavior:"instant"}));
         const bar=await rect(".field-actions");
         assert(bar.y>=0&&bar.y+bar.height<=await page.evaluate(()=>innerHeight),`${context}: action bar outside the viewport (${bar.y}..${bar.y+bar.height})`);
         if(mobile)assert(!overlaps(bar,await rect(".mobile-nav")),`${context}: action bar under the navigation`);
@@ -5484,18 +4616,19 @@ async function testStakeout(page,browser){
       for(const language of ["en","de"]){
         await page.evaluate(value=>localStorage.setItem("rtk-language",value),language);
         for(const withLine of [true,false]){
-          live.active_line=withLine?lineFacts:null;
+          live.active_line=withLine?lineFacts:null;live.undo_candidate=withLine?{kind:"vertex",feature_id:"l2",line_id:"l2",index:12,record_order:12,inventory_epoch:"a1b2c3d4",label:"Field route · V-12",quality:{f:4,h:.012,v:.023,n:5,r:5,a:true}}:null;
           setGate(["hdop_too_high"]);
           for(const width of [320,360,390,480,1280]){
             const context=`${language} ${width} ${withLine?"line":"no line"}`,mobile=width<900;
             await page.setViewportSize({width,height:800});
             await page.reload();
-            await page.waitForSelector(".status-project");
+            await page.waitForSelector("#view-title-action button");
             await waitSubtitle(language==="de"?fill(de["gate.hdop_too_high"],{value:"2,25",limit:"1,50"}):expectedText("hdop_too_high"));
             assert.strictEqual(await page.evaluate(selectors=>{const nodes=selectors.map(selector=>document.querySelector(selector));
-              return nodes.every((node,index)=>node&&(!index||(nodes[index-1].compareDocumentPosition(node)&Node.DOCUMENT_POSITION_FOLLOWING)>0));},order),true,`${context}: DOM reading order`);
-            assert.strictEqual(await page.locator(".field-actions button").count(),withLine?5:3,`${context}: actions`);
-            assert((await page.locator(".status-project b").innerText()).startsWith(`${live.active_project.name} \u00b7`),`${context}: project name`);
+              return nodes.every((node,index)=>node&&(!index||(nodes[index-1].compareDocumentPosition(node)&Node.DOCUMENT_POSITION_FOLLOWING)>0));},order),true,`${context}: content then actions DOM reading order`);
+            assert.strictEqual(await page.evaluate(selectors=>{const nodes=selectors.map(selector=>document.querySelector(selector));return nodes.every((node,index)=>node&&(!index||(nodes[index-1].compareDocumentPosition(node)&Node.DOCUMENT_POSITION_FOLLOWING)>0));},shellOrder),true,`${context}: header, notices, content, capture, actions, navigation order`);
+            assert.strictEqual(await page.locator(".field-actions button").count(),withLine?4:2,`${context}: actions`);
+            assert((await page.locator("#view-title").innerText())===live.active_project.name,`${context}: project name`);
             const boxes={};for(const selector of order)boxes[selector]=await rect(selector);
             assert.strictEqual(boxes[".status-last"].height>0,withLine,`${context}: last point card only with a recorded point`);
             const shown=order.filter(selector=>boxes[selector].height>0);
@@ -5504,17 +4637,16 @@ async function testStakeout(page,browser){
               for(let index=1;index<chain.length;index++)assert(boxes[chain[index-1]].top<boxes[chain[index]].top,`${context}: ${chain[index-1]} must start above ${chain[index]}`);
             }else{
               // The sticky bar may cover the lower cards at scroll 0 (as on phones); scrolled down it sits below them.
-              const left=[".status-project",".readiness-hero",".status-setup",".status-last"].filter(selector=>shown.includes(selector)),right=[".conditions",".field-context",".recording-capacity",".status-diagnostics"];
-              for(let index=1;index<left.length;index++)assert(boxes[left[index-1]].top<boxes[left[index]].top,`${context}: ${left[index-1]} above ${left[index]}`);
-              for(const selector of left)assert(boxes[selector].x+boxes[selector].width<=boxes[".conditions"].x+0.5,`${context}: ${selector} left of the checklist`);
-              for(let index=1;index<right.length;index++)assert(boxes[right[index-1]].top<boxes[right[index]].top,`${context}: ${right[index-1]} above ${right[index]}`);
-              for(const selector of right)assert(boxes[selector].x>=boxes[".status-setup"].x+boxes[".status-setup"].width-0.5,`${context}: ${selector} right of the setup card`);
+              const hero=boxes[".readiness-hero"],quality=boxes[".conditions"];
+              assert(hero.x+hero.width<=quality.x+.5,`${context}: quality beside readiness`);
+              for(const selector of ["[data-field-position]","[data-field-capacity]",".status-diagnostics"])assert(boxes[selector].top>=quality.top,`${context}: secondary content remains below the quality start`);
             }
             await page.evaluate(()=>scrollTo(0,0));
-            await barInView(`${context} scroll 0`,mobile);
+            assert(!overlaps(await rect(".readiness-hero"),await rect("#shell-bottom")),`${context}: footer does not cover readiness at scroll0`);
+            await barInView(`${context} reachable from scroll0`,mobile);
             await page.evaluate(()=>scrollTo(0,document.body.scrollHeight));
             await barInView(`${context} scrolled down`,mobile);
-            if(!mobile){const bar=await rect(".field-actions"),above=await rect(shown.includes(".status-last")?".status-last":".status-setup");
+            if(!mobile){const bar=await rect(".field-actions"),above=await rect(shown.includes(".status-last")?".status-last":".field-setup-summary");
               assert(bar.y>=above.bottom-0.5,`${context}: scrolled down the bar sits below the cards (${bar.y} < ${above.bottom})`);}
             await page.evaluate(()=>scrollTo(0,0));
             assert.strictEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`${context}: horizontal scroll`);
@@ -5522,60 +4654,60 @@ async function testStakeout(page,browser){
           }
         }
       }
-      // Long project name without spaces at 320 px: the text wraps on its own row, both actions stay whole below it.
+      // Long project name without spaces at 320 px (#112 A4: the name is the header title): no horizontal scroll, the switch stays whole.
       const savedName=live.active_project.name;
       live.active_project.name="W".repeat(80);live.active_line=null;
       for(const language of ["en","de"]){
         await page.evaluate(value=>localStorage.setItem("rtk-language",value),language);
         await page.setViewportSize({width:320,height:800});
         await page.reload();
-        await page.waitForFunction(name=>document.querySelector(".status-project b").textContent.includes(name),"W".repeat(80));
-        const text=await rect(".status-project-text"),button=await rect(".status-project button"),open=await rect(".status-project a.btn");
+        await page.waitForFunction(name=>document.querySelector("#view-title").textContent.includes(name),"W".repeat(80));
+        const button=await rect("#view-title-action button");
         assert.strictEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`${language}: long name scrolls horizontally`);
-        assert.strictEqual(await page.locator(".status-project-text b").evaluate(node=>node.scrollWidth<=node.clientWidth),true,`${language}: long name is clipped`);
-        for(const [name,box] of [["switch",button],["open",open]]){
-          assert(box.y>=text.y+text.height-0.5,`${language}: ${name} below the text`);
-          assert(box.x>=0&&box.x+box.width<=320&&box.width>=48&&box.height>=48,`${language}: ${name} size ${box.width}x${box.height}`);
-        }
-        assert(!overlaps(button,open),`${language}: actions overlap`);
-        assert.strictEqual(await page.locator(".status-project button").innerText(),language==="de"?de["ui.switch_project"]:en["ui.switch_project"]);
-        assert.strictEqual(await page.locator(".status-project a.btn").innerText(),language==="de"?de["ui.open_active_project"]:en["ui.open_active_project"]);
-        assert.strictEqual(await page.locator(".status-project a.btn").getAttribute("href"),"/#projects/p1");
+        assert(button.x>=0&&button.x+button.width<=320&&button.width>=48&&button.height>=48,`${language}: switch target`);
+        assert.strictEqual(await page.locator("#view-title-action button").getAttribute("aria-label"),language==="de"?de["ui.switch_project"]:en["ui.switch_project"]);
       }
       live.active_project.name=savedName;
-      // Switching and choosing a project.
+      // Switching and choosing a project: the switch opens the project sheet; its last row leads to Projects.
       await page.evaluate(()=>localStorage.setItem("rtk-language","de"));
       await page.reload();
       await page.getByRole("button",{name:de["ui.switch_project"],exact:true}).click();
+      await page.waitForSelector('dialog[open] a.kit-list-row[href="/#projects"]');
+      await page.locator('dialog[open] a.kit-list-row[href="/#projects"]').click();
       await page.waitForFunction(()=>location.hash==="#projects");
       await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
-      await go(page,"status",".readiness-hero");
-      // "Open map" only opens the project: the active project on Measure stays.
-      const opened=requestLog.length;
-      await page.locator(".status-project a.btn").click();
-      await page.waitForFunction(()=>location.hash==="#projects/p1");
-      await page.waitForSelector(".map-panel");
-      assert.strictEqual(requestLog.slice(opened).filter(entry=>entry.method==="POST").length,0,"opening the map sends nothing");
       await go(page,"measure",".readiness-hero");
       const savedProject=live.active_project;live.active_project=null;
       await page.reload();
-      await page.waitForFunction(()=>document.querySelector(".status-project a.btn").hidden);
-      assert.strictEqual(await page.locator(".status-project a.btn").isHidden(),true,"no project: no map link");
-      assert.strictEqual(await page.locator(".status-project b").innerText(),"No project selected");
-      assert.strictEqual(await page.locator(".status-project button").innerText(),"Choose project","no project: the switch button chooses");
-      await page.locator(".status-project button").click();
-      await page.waitForFunction(()=>location.hash==="#projects");
+      await page.waitForFunction(()=>document.querySelector("#view-title").textContent==="No project selected");
+      assert.strictEqual(await page.locator("#view-title-action button").getAttribute("aria-label"),en["ui.switch_project"],"switch remains accessible without a project");
+      await page.locator("#view-title-action button").click();
+      await page.waitForSelector("dialog[open] .kit-list-row");await page.keyboard.press("Escape");await page.waitForFunction(()=>!document.querySelector("dialog[open]"));
       await go(page,"measure",".readiness-hero");
-      assert.strictEqual(await page.locator(".field-actions").getByRole("button",{name:"Choose project",exact:true}).count(),1);
+      // R-264: with survey storage ready the state form's "Switch project" is the one project action (the bar has no "Choose
+      // project"; it keeps that button only while survey storage is not ready), through live updates, EN and DE.
+      const oneProjectAction=async(language,label)=>{
+        assert.strictEqual(await page.locator('.field-actions [data-action="choose-project"]').count(),0,label+": no second action in the bar");
+        assert.strictEqual(await page.locator("[data-state-form]").getByRole("button",{name:{en,de}[language]["ui.switch_project"],exact:true}).count(),1,label+": the form's action");
+      };
+      await oneProjectAction("en","en");
+      await page.waitForTimeout(2500);
+      await oneProjectAction("en","en after live updates");
+      await setLanguage(page,"de");
+      await oneProjectAction("de","de");
+      await page.waitForTimeout(2500);
+      await oneProjectAction("de","de after live updates");
+      await setLanguage(page,"en");
       live.active_project=savedProject;
       // A full point limit explains itself at the action.
       live.active_line=lineFacts;setGate([]);const savedLevel=live.capacity.level;
       try{
         live.capacity.level="full";
         await page.reload();
-        await page.waitForFunction(()=>document.querySelector(".field-actions .action-reason"));
-        assert.strictEqual(await page.locator(".field-actions .action-reason").isVisible(),true);
-        assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(),"Point limit reached. Archive another project to continue this line.");
+        // #112 B1: the locked line point button carries the reason (no footnote below the bar any more).
+        const limitReason=page.locator('.field-actions [data-action="add-vertex"][disabled] .kit-reason');
+        await limitReason.waitFor({state:"visible"});
+        assert.strictEqual(await limitReason.innerText(),fill(en["measure.locked"],{reason:en["field.capacity"]}));
       }finally{live.capacity.level=savedLevel;live.active_line=null;}
       const savedCapacityForLoss=live.capacity;
       // 11. Data age and connection loss (#21b): widths x languages with a shifted clock, then the overlay over startup and the point limit.
@@ -5583,10 +4715,11 @@ async function testStakeout(page,browser){
         live.active_line=null;setGate([]);
         // The connectivity word must stay inside the visible part of the pill detail (F1), also without a recording and with a delayed or lost link.
         const assertPillWord=async(context,link,word)=>{
-          const pill=await page.evaluate(()=>{const small=document.querySelector("#live-state small"),node=small.firstChild,text=small.textContent,range=document.createRange();range.setStart(node,0);range.setEnd(node,text.split(" \u00b7 ")[0].length);return{text,link:document.querySelector("#live-state").dataset.link,wordRight:range.getBoundingClientRect().right,smallRight:small.getBoundingClientRect().right,wordWidth:range.getBoundingClientRect().width};});
+          // #110 (R-10 Q2): the link word lives in title and aria-label; the visible label (fix, or "disconnected") is never clipped.
+          const pill=await page.evaluate(()=>{const node=document.querySelector("#live-state"),label=node.querySelector("b");return{title:node.title,label:label.textContent,link:node.dataset.link,wordRight:label.getBoundingClientRect().right,smallRight:node.getBoundingClientRect().right,wordWidth:label.getBoundingClientRect().width};});
           assert.strictEqual(pill.link,link,`${context}: pill link state`);
-          assert(pill.text.startsWith(word+" \u00b7 ")||pill.text===word,`${context}: pill detail "${pill.text}" starts with "${word}"`);
-          assert(pill.wordWidth>0&&pill.wordRight<=pill.smallRight+0.5,`${context}: ${link} word "${word}" is clipped (${pill.wordRight} > ${pill.smallRight})`);
+          assert(link==="lost"?pill.label===(context.startsWith("de")?de:en)["shell.pill_lost"]:pill.title.includes(word),`${context}: pill "${pill.label}" / "${pill.title}" names "${word}"`);
+          assert(pill.wordWidth>0&&pill.wordRight<=pill.smallRight+0.5,`${context}: ${link} label "${pill.label}" is clipped (${pill.wordRight} > ${pill.smallRight})`);
         };
         for(const language of ["en","de"]){
           const dict=language==="de"?de:en,lostPrefix=dict["ui.live_lost_title"].split("{seconds}")[0],tapWord=language==="de"?require(root+"/i18n.js").v2de["Tap for status"]:"Tap for status";
@@ -5599,15 +4732,19 @@ async function testStakeout(page,browser){
             blockLive();
             try{
               await shiftClock(4000);
-              await page.waitForFunction(()=>{const node=document.querySelector(".hero-freshness.aging");return node&&!node.hidden;},null,{timeout:1500});
-              assert(await heroHas("ready"),`${context}: delayed data keeps the hero ready`);
-              await assertPillWord(context,"delayed",dict["ui.link_delayed"]);
+              // S1 fix wave A3 (D12): from 3 s without a frame the pill holds its values ("held", link word Delayed in the title).
+              await page.waitForFunction(()=>{const node=document.querySelector("#live-state[data-link=held]");return node&&!node.hidden;},null,{timeout:1500});
+              // #112 B1 (R-89 Q-C): from 3 s without a new position the hero leaves "ready" locally; the buttons stay as the device said.
+              assert(!(await heroHas("ready")),`${context}: delayed data closes the hero's readiness at the local fix expiry`);
+              assert.strictEqual(await page.locator('.field-actions [data-action="object-point"]').isDisabled(),false,`${context}: delayed data keeps the point action usable`);
+              await assertPillWord(context,"held",dict["ui.link_delayed"]);
               await shiftClock(8000);
               await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("stale-critical"),null,{timeout:1500});
-              assert((await page.locator(".readiness-hero h2").innerText()).startsWith(lostPrefix),`${context}: lost title`);
-              const reason=page.locator(".field-actions .action-reason");
-              assert.strictEqual(await reason.innerText(),dict["ui.live_lost_action"],`${context}: reason`);
-              for(const selector of [".readiness-hero h2",".field-actions .action-reason","#live-state b"])
+              assert.strictEqual(await page.locator(".hero-state b").innerText(),dict["measure.no_data"],`${context}: lost title`);
+              assert((await page.locator(".field-reason").innerText()).startsWith(lostPrefix),`${context}: actual lost age`);
+              const reasonSelector='.field-actions [data-action="object-point"][disabled] .kit-reason',reason=page.locator(reasonSelector);
+              assert.strictEqual(await reason.innerText(),fill(dict["measure.locked"],{reason:dict["ui.link_lost"]}),`${context}: reason`);
+              for(const selector of [".hero-state b",reasonSelector,"#live-state b"])
                 assert.strictEqual(await page.locator(selector).evaluate(node=>node.scrollWidth<=node.clientWidth),true,`${context}: ${selector} is clipped`);
               assert.strictEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`${context}: horizontal scroll`);
               const buttons=page.locator(".field-actions button");
@@ -5616,11 +4753,11 @@ async function testStakeout(page,browser){
                 assert.strictEqual(await buttons.nth(index).isDisabled(),true,`${context}: action ${index} disabled`);
                 assert.strictEqual(await buttons.nth(index).isVisible(),true,`${context}: action ${index} visible`);
               }
-              const pill=await page.locator("#live-state small").innerText();
-              assert(pill.startsWith(dict["ui.link_lost"])||pill===tapWord,`${context}: pill detail "${pill}"`);
+              const pill=await page.locator("#live-state b").innerText();
+              assert.strictEqual(pill,dict["shell.pill_lost"],`${context}: pill label "${pill}" (${tapWord} moved to title)`);
               await assertPillWord(context,"lost",dict["ui.link_lost"]);
               assert((await rect(".readiness-hero")).height<=HERO_HEIGHT_BOUND,`${context}: lost hero height`);
-            }finally{releaseLive();}
+            }finally{mockBoard.releaseLive();}
             await waitHero("ready");
             assert.strictEqual(await page.locator(".conditions").evaluate(node=>node.classList.contains("stale-critical")),false,`${context}: checklist colour returns`);
           }
@@ -5628,15 +4765,15 @@ async function testStakeout(page,browser){
         // The loss overlay covers the storage and point-limit titles, and the recovery brings them back.
         await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
         await page.setViewportSize({width:360,height:900});
-        const title=()=>page.locator(".readiness-hero h2").innerText();
+        const title=()=>page.locator(".hero-state b").innerText();
         const overlay=async(expected,context)=>{
-          await page.waitForFunction(text=>document.querySelector(".readiness-hero h2").textContent===text,expected);
+          await page.waitForFunction(text=>document.querySelector(".hero-state b").textContent===text,expected);
           blockLive();
           try{
             await shiftClock(12000);
-            await page.waitForFunction(()=>/^No status data from the device/.test(document.querySelector(".readiness-hero h2").textContent),null,{timeout:3000});
-          }finally{releaseLive();}
-          await page.waitForFunction(text=>document.querySelector(".readiness-hero h2").textContent===text,expected);
+            await page.waitForFunction(()=>document.querySelector(".hero-state b").textContent==="No status data",null,{timeout:3000});
+          }finally{mockBoard.releaseLive();}
+          await page.waitForFunction(text=>document.querySelector(".hero-state b").textContent===text,expected);
           assert.strictEqual(await title(),expected,`${context}: title restored`);
         };
         try{
@@ -5650,11 +4787,11 @@ async function testStakeout(page,browser){
           await overlay("Point limit reached","point limit");
         }finally{live.capacity=savedCapacityForLoss;live.active_line=null;}
       }finally{
-        releaseLive();setGate([]);
+        mockBoard.releaseLive();setGate([]);
         await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
         await page.setViewportSize({width:360,height:800});
         await page.reload();
-        await page.waitForSelector(".condition-list .condition");
+        await page.waitForSelector(".condition-list .condition",{state:"attached"});
       }
       // The hero keeps its card size for the longest German action sentence of every reason code (full sentence plus
       // the recording facts line), at the two narrowest phone widths.
@@ -5664,7 +4801,7 @@ async function testStakeout(page,browser){
       for(const width of [320,360]){
         await page.setViewportSize({width,height:800});
         for(const withLine of [false,true]){
-          live.active_line=withLine?lineFacts:null;
+          live.active_line=withLine?lineFacts:null;live.undo_candidate=withLine?{kind:"vertex",feature_id:"l2",line_id:"l2",index:12,record_order:12,inventory_epoch:"a1b2c3d4",label:"Field route · V-12",quality:{f:4,h:.012,v:.023,n:5,r:5,a:true}}:null;
           for(const code of Object.keys(rowOf)){
             setGate([code]);
             await waitSubtitle(fill(de["gate."+code],Object.fromEntries(Object.entries(params[code]||{}).map(([key,value])=>[key,value.replace(".",",")]))));
@@ -5676,7 +4813,7 @@ async function testStakeout(page,browser){
       }
       // 10. #38a reminder: an RTK fix with an empty reference frame shows a notice inside the field setup summary; it
       // hides for the tab session (navigation and reload keep it hidden, a new browsing context shows it again).
-      const reminder='.status-setup [data-notice="frame-reminder"]';
+      const reminder='.field-reminders .kit-callout';
       const rtkFix={qual:4,fix_status_text:"RTK_FIXED",correction_age_sec:1,fix_seq:20};
       const deviceDefaults={samples:5,antenna_height_m:1.8,reference_frame:"",reference_frame_epoch:""};
       try{
@@ -5687,31 +4824,29 @@ async function testStakeout(page,browser){
           await page.setViewportSize({width,height:800});
           await page.evaluate(value=>{try{sessionStorage.clear();}catch(_){}localStorage.setItem("rtk-language",value);location.hash="measure";},language);
           await page.reload();
-          await page.waitForSelector(".status-setup");
+          await page.waitForSelector(".field-setup-summary");
           await nextPoll();
           assert.strictEqual(await page.locator(reminder).count(),1,`${context}: reminder inside the field setup summary`);
           assert.strictEqual(await page.locator(reminder).isVisible(),true,`${context}: reminder visible`);
           assert((await page.locator(reminder).innerText()).includes(words["ui.frame_reminder"]),`${context}: reminder text`);
-          assert.strictEqual(await page.locator('.status-setup [data-context="frame"] b').innerText(),words["ui.frame_not_set"],`${context}: frame row`);
-          assert.strictEqual(await page.locator('.status-setup [data-context="method"] b').innerText(),fill(words["ui.sample_avg"],{count:"5"}),`${context}: method row`);
-          assert.strictEqual(await page.locator('.status-setup [data-context="antenna"] b').innerText(),language==="de"?"1,80 m":"1.80 m",`${context}: antenna row`);
-          assert.strictEqual(await page.locator(`.status-setup a.btn[href="/#measure/setup"]`).innerText(),words["ui.setup_summary_edit"],`${context}: edit link`);
-          assert.strictEqual(await page.locator(reminder+' a[href="/#measure/setup/frame"]').innerText(),words["ui.frame_reminder_open"],`${context}: open link`);
-          const hide=page.locator(reminder).getByRole("button",{name:words["ui.frame_reminder_dismiss"],exact:true});
-          for(const target of [hide,page.locator(reminder+" a")]){const box=await target.boundingBox();assert(box.width>=48&&box.height>=48,`${context}: target ${box.width}x${box.height}`);}
+          const summary=await page.locator(".field-setup-summary").innerText();
+          assert(summary.includes(words["ui.frame_not_set"])&&summary.includes(fill(words["ui.sample_avg"],{count:"5"}))&&summary.includes(language==="de"?"1,800 m":"1.800 m"),`${context}: compact method/frame/antenna`);
+          assert.strictEqual(await page.locator('.field-setup-summary').getAttribute("href"),"/#measure/setup");
+          const hide=page.locator(reminder).getByRole("button",{name:words["ui.why_close"],exact:true}),open=page.locator(reminder).getByRole("button",{name:words["ui.frame_reminder_open"],exact:true});
+          for(const target of [hide,open]){const box=await target.boundingBox();assert(box.width>=48&&box.height>=48,`${context}: target ${box.width}x${box.height}`);}
           const hero=(await rect(".readiness-hero")).height;
           assert(hero<=HERO_HEIGHT_BOUND,`${context}: hero is ${hero}px high`);
           assert.strictEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`${context}: horizontal scroll`);
-          await page.locator(".status-setup").screenshot({path:`/tmp/esp-rtk-24ui-reminder-${language}-${width}.png`});
+          await page.locator(".field-setup-summary").screenshot({path:`/tmp/esp-rtk-24ui-reminder-${language}-${width}.png`});
           await hide.click();
           await page.waitForSelector(reminder,{state:"detached"});
           assert.strictEqual(await page.evaluate(()=>document.activeElement&&document.activeElement.getAttribute("href")),"/#measure/setup",`${context}: focus moves to the edit link`);
           await go(page,"projects",".project-list");
-          await go(page,"measure",".status-setup");
+          await go(page,"measure",".field-setup-summary");
           await nextPoll();
           assert.strictEqual(await page.locator(reminder).count(),0,`${context}: hidden after navigation`);
           await page.reload();
-          await page.waitForSelector(".status-setup");
+          await page.waitForSelector(".field-setup-summary");
           await nextPoll();
           assert.strictEqual(await page.locator(reminder).count(),0,`${context}: hidden after a reload`);
         }
@@ -5722,7 +4857,7 @@ async function testStakeout(page,browser){
           await tab.route("http://local.test/**",fixture);
           await tab.goto("http://local.test/#measure");
           await tab.waitForSelector(reminder);
-          await tab.locator(reminder).getByRole("link",{name:en["ui.frame_reminder_open"],exact:true}).click();
+          await tab.locator(reminder).getByRole("button",{name:en["ui.frame_reminder_open"],exact:true}).click();
           await tab.waitForFunction(()=>location.hash==="#measure/setup/frame");
           await tab.waitForFunction(()=>document.activeElement&&document.activeElement.id==="field-setup-reference-frame");
         }finally{await tab.close();}
@@ -5732,7 +4867,7 @@ async function testStakeout(page,browser){
         await page.waitForSelector(reminder);
         live.measurement_defaults={...deviceDefaults,reference_frame:"ETRS89",reference_frame_epoch:"2016.0"};
         await page.waitForSelector(reminder,{state:"detached"});
-        assert.strictEqual(await page.locator('.status-setup [data-context="frame"] b').innerText(),"ETRS89, epoch 2016.0");
+        assert((await page.locator(".field-setup-summary").innerText()).includes("ETRS89, epoch 2016.0"));
         live.measurement_defaults={...deviceDefaults};
         await page.waitForSelector(reminder);
         setGate([],{qual:1,fix_status_text:"GPS_FIX",fix_seq:21});
@@ -5740,30 +4875,24 @@ async function testStakeout(page,browser){
         await nextPoll();
         assert.strictEqual(await page.locator(reminder).count(),0,"GPS fix: no reminder");
       }finally{delete live.measurement_defaults;setGate([]);}
-      // 11. #21c help card at 320x800: with the longest German cause it can be scrolled fully above the sticky action bar.
+      // Canonical Why is reachable at 320px (#112 B2): the gate card's disclosure and the header pill open the same disclosure.
       for(const language of ["en","de"]){
-        const context=`help card ${language} 320x800`;
         setGate(["hdop_too_high"],{},{network:{ntrip_state:"backoff",last_ntrip_error_code:"retries_exhausted",ntrip_config:"complete"}});
-        await page.setViewportSize({width:320,height:800});
-        await page.evaluate(value=>{localStorage.setItem("rtk-language",value);location.hash="measure";},language);
-        await page.reload();
-        await page.waitForSelector('.measure-help[data-cause="parked"]:not([hidden])');
-        const header=await page.locator(".app-header").evaluate(node=>node.getBoundingClientRect().bottom);
-        await page.evaluate(top=>{const card=document.querySelector(".measure-help");scrollTo(0,card.getBoundingClientRect().top+scrollY-top-8);},header);
-        await page.waitForTimeout(100);
-        const card=await rect(".measure-help"),bar=await rect(".field-actions");
-        assert(card.y>=header-0.5,`${context}: card top ${card.y} below the header ${header}`);
-        assert(card.bottom<=bar.y+0.5,`${context}: card bottom ${card.bottom} above the action bar ${bar.y}`);
+        await page.setViewportSize({width:320,height:800});await page.evaluate(value=>{localStorage.setItem("rtk-language",value);location.hash="measure";},language);await page.reload();await page.waitForSelector(".readiness-hero");
+        const why=".readiness-hero details.kit-disclosure";
+        assert.strictEqual(await page.locator(".readiness-hero button").evaluateAll(nodes=>nodes.filter(node=>!node.closest(".kit-disclosure-body")).length),0,language+": no button in the hero besides Why's own");
+        for(const selector of [why+">summary","#live-state"]){await page.locator(selector).click();await page.waitForSelector(why+"[open]");assert.strictEqual(await page.locator("dialog[open]").count(),0,language+" "+selector+": Why opens in place");const box=await page.locator(why).evaluate(node=>{const r=node.getBoundingClientRect();return{left:r.left,right:r.right,width:innerWidth};});assert(box.left>=-0.5&&box.right<=box.width+0.5,language+" "+selector+": Why fits 320 px "+JSON.stringify(box));await page.locator(why+">summary").click();await page.waitForSelector(why+"[open]",{state:"detached"});await page.evaluate(()=>location.hash="measure");await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");}
       }
-      // 12. #21d pill: the dot keeps meaning the data link, the fix label names the measurement gate (not by colour alone).
+      // 12. Pill and gate (#110 R-10 Q2, provisional; was #21d): the dot keeps meaning the data link, the label is the fix
+      // quality without gate word or gate colour; the gate is named in title and aria-label only.
       const dgpsFix={qual:2,fix_status_text:"DGPS",receiver_accuracy:{horizontal_sigma_m:5.7,altitude_sigma_m:9.1},fix_seq:30};
       const readyFix={qual:4,fix_status_text:"RTK_FIXED",sats:20,hdop:0.6,correction_age_sec:1.2,fix_seq:31,
         receiver_accuracy:{horizontal_sigma_m:0.012,altitude_sigma_m:0.02}};
       const pillState=()=>page.evaluate(()=>{const pill=document.querySelector("#live-state"),label=pill.querySelector("b"),small=pill.querySelector("small");
         return{cls:pill.className,link:pill.dataset.link,gate:label.dataset.gate,label:label.textContent,detail:small.textContent,aria:pill.getAttribute("aria-label"),
           title:pill.title,labelColor:getComputedStyle(label).color,critical:(()=>{const probe=document.createElement("i");probe.style.color="var(--critical)";pill.append(probe);const color=getComputedStyle(probe).color;probe.remove();return color;})(),
-          labelClipped:label.scrollWidth>label.clientWidth,pillRight:pill.getBoundingClientRect().right,linkWordRight:(()=>{const node=small.firstChild,range=document.createRange();range.setStart(node,0);range.setEnd(node,small.textContent.split(" · ")[0].length);return range.getBoundingClientRect().right;})(),smallRight:small.getBoundingClientRect().right};});
-      const waitPillGate=value=>page.waitForFunction(expected=>document.querySelector("#live-state b").dataset.gate===expected,value);
+          labelClipped:label.scrollWidth>label.clientWidth,pillRight:pill.getBoundingClientRect().right,linkWordRight:pill.querySelector(".pill-value").getBoundingClientRect().right,smallRight:small.getBoundingClientRect().right};});
+      const waitPillGate=value=>page.waitForFunction(([expected,words])=>{const node=document.querySelector("#live-state"),aria=node.getAttribute("aria-label")||"",named=words.some(word=>aria.includes(word));return expected==="blocked"?named:!named&&(expected!=="ready"||document.querySelector(".readiness-hero.ready"));},[value,[en["ui.pill_measurement_blocked"],de["ui.pill_measurement_blocked"]]]);
       live.active_line=null;
       try{
         for(const language of ["en","de"]){
@@ -5776,16 +4905,16 @@ async function testStakeout(page,browser){
             await page.reload();
             await waitPillGate("blocked");await waitHero("blocked");
             let pill=await pillState();
-            assert(pill.cls.split(" ").includes("ok"),`${context}: fresh link keeps the ok dot (${pill.cls})`);
+            // S1 fix wave A4: the dot follows the fix quality (DGPS critical), never the gate.
+            assert(pill.cls.split(" ").includes("bad"),`${context}: a DGPS fix shows the critical dot (${pill.cls})`);
             assert.strictEqual(pill.link,"live",`${context}: data-link`);
             assert.strictEqual(pill.label,"DGPS",`${context}: label`);
-            assert(pill.detail.startsWith(`${dict["ui.link_live"]} · ${dict["ui.pill_gate_blocked"]} · `),`${context}: detail "${pill.detail}"`);
-            assert(pill.detail.includes(language==="de"?"H 5,7 m":"H 5.7 m"),`${context}: accuracy in the detail "${pill.detail}"`);
+            assert(pill.title.includes(dict["ui.link_live"])&&!pill.detail.includes(dict["ui.pill_measurement_blocked"]),`${context}: link word in the title, no gate word in sight "${pill.detail}"`);
+            assert(pill.title.includes(language==="de"?"H 5,7 m":"H 5.7 m"),`${context}: accuracy in the title "${pill.title}"`);
             assert(pill.aria.includes(dict["ui.pill_measurement_blocked"]),`${context}: aria-label "${pill.aria}"`);
             assert(pill.title.includes(dict["ui.pill_measurement_blocked"]),`${context}: title "${pill.title}"`);
-            assert.strictEqual(pill.labelColor,pill.critical,`${context}: blocked label uses the critical token`);
+            assert.notStrictEqual(pill.labelColor,pill.critical,`${context}: no gate colour on the label`);
             assert.strictEqual(pill.labelClipped,false,`${context}: label clipped`);
-            assert(pill.linkWordRight<=pill.smallRight+0.5,`${context}: link word clipped`);
             assert(pill.pillRight<=width+0.5,`${context}: pill outside the viewport`);
             assert.strictEqual(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`${context}: horizontal scroll`);
             if(language==="en"&&width===360)await page.locator(".app-header").screenshot({path:"/tmp/esp-rtk-21d-pill-blocked-360.png"});
@@ -5794,7 +4923,7 @@ async function testStakeout(page,browser){
             pill=await pillState();
             assert(pill.cls.split(" ").includes("ok"),`${context}: ready dot`);
             assert.strictEqual(pill.label,"RTK FIXED",`${context}: ready label`);
-            assert(!pill.detail.includes(dict["ui.pill_gate_blocked"]),`${context}: no blocked word when ready "${pill.detail}"`);
+            assert(!pill.detail.includes(dict["ui.pill_measurement_blocked"]),`${context}: no blocked word when ready "${pill.detail}"`);
             assert(!pill.aria.includes(dict["ui.pill_measurement_blocked"]),`${context}: no blocked aria when ready`);
             assert.notStrictEqual(pill.labelColor,pill.critical,`${context}: ready label is not critical`);
           }
@@ -5807,8 +4936,8 @@ async function testStakeout(page,browser){
         await page.reload();
         await waitPillGate("blocked");
         let pill=await pillState();
-        assert(pill.detail.includes("Recording"),`recording: activity text "${pill.detail}"`);
-        assert(!pill.detail.includes(en["ui.pill_gate_blocked"]),`recording: no blocked word "${pill.detail}"`);
+        assert(pill.title.includes("Recording"),`recording: activity text "${pill.title}"`);
+        assert(!pill.detail.includes(en["ui.pill_measurement_blocked"]),`recording: no blocked word "${pill.detail}"`);
         assert(pill.aria.includes(en["ui.pill_measurement_blocked"]),"recording: aria names the blocked gate");
         live.active_line=null;
         // Startup and a stale position: the gate is unknown, the label is muted, nothing claims blocked or ready.
@@ -5817,7 +4946,7 @@ async function testStakeout(page,browser){
           await page.reload();
           await waitPillGate("unknown");
           pill=await pillState();
-          assert(!pill.detail.includes(en["ui.pill_gate_blocked"]),"startup: no blocked word");
+          assert(!pill.aria.includes(en["ui.pill_measurement_blocked"]),"startup: no blocked claim");
         }finally{delete live.tracking_startup;}
         setGate([],{...readyFix,stale:true,fix_age_ms:9000,fix_seq:32});
         await page.reload();
@@ -5830,7 +4959,8 @@ async function testStakeout(page,browser){
           await page.waitForSelector(`html[data-theme="${theme}"]`);
           await waitPillGate("blocked");
           pill=await pillState();
-          assert.strictEqual(pill.labelColor,pill.critical,`${theme}: blocked label uses the critical token`);
+          // High contrast draws text and the critical token in the same ink, so only the other themes can tell them apart.
+          if(theme!=="high-contrast")assert.notStrictEqual(pill.labelColor,pill.critical,`${theme}: no gate colour on the label`);
           assert.deepStrictEqual(await auditContrast(page,"#live-state, #live-state *"),[],`${theme}: pill contrast`);
           if(theme==="dark")await page.locator(".app-header").screenshot({path:"/tmp/esp-rtk-21d-pill-blocked-dark-360.png"});
         }
@@ -5847,17 +4977,17 @@ async function testStakeout(page,browser){
         setGate([],{...readyFix,correction_age_sec:null,fix_seq:50});
         await page.reload();
         await waitCorrections("condition unknown");await waitHero("ready");
-        assert.strictEqual(await gate("corrections").locator(".condition-mark").innerText(),"?","unknown mark");
+        assert.strictEqual(await gate("corrections").locator(":scope>.kit-mark").getAttribute("data-state"),"na","unknown mark");
         assert((await gate("corrections").innerText()).includes("corrections age unknown (max. 5.0 s)"),"detail unchanged");
         assert.strictEqual(await page.locator(".condition.pass").count(),5,"five passed rows");
         assert.strictEqual(await page.locator(".condition.fail").count(),0,"no failed row");
-        assert.strictEqual(await page.locator(".readiness-hero .metric b").nth(3).innerText(),"— s","age tile");
-        assert.strictEqual(await page.getByRole("button",{name:"Object point",exact:true}).isDisabled(),false,"an unknown age blocks nothing");
-        assert.strictEqual(await page.locator("#live-state b").getAttribute("data-gate"),"ready","pill follows the verdict");
+        assert.strictEqual(await page.locator(".readiness-hero .kit-metric b").nth(2).innerText(),"—","age tile");
+        assert.strictEqual(await page.locator('[data-action="object-point"]').isDisabled(),false,"an unknown age blocks nothing");
+        assert(!(await page.locator("#live-state").getAttribute("aria-label")).includes(en["ui.pill_measurement_blocked"]),"pill follows the verdict");
         await page.locator(".conditions").screenshot({path:"/tmp/esp-rtk-21d-corrections-unknown-360.png"});
         const markColors=await page.evaluate(()=>{const probe=color=>{const node=document.createElement("i");node.style.color=color;document.body.append(node);const value=getComputedStyle(node).color;node.remove();return value;};
-          return{unknown:getComputedStyle(document.querySelector('.condition[data-gate="corrections"]')).color,warn:probe("var(--warn)"),ok:probe("var(--ok)"),critical:probe("var(--critical)")};});
-        assert.strictEqual(markColors.unknown,markColors.warn,"unknown row uses the warn token");
+          return{unknown:getComputedStyle(document.querySelector('.condition[data-gate="corrections"]>.kit-mark')).color,neutral:probe("var(--neutral-strong)"),ok:probe("var(--ok)"),critical:probe("var(--critical)")};});
+        assert.strictEqual(markColors.unknown,markColors.neutral,"unknown mark uses the neutral token");
         assert.notStrictEqual(markColors.unknown,markColors.ok,"unknown row is not the pass colour");
         assert.notStrictEqual(markColors.unknown,markColors.critical,"unknown row is not the fail colour");
         for(const theme of ["light","dark","high-contrast"]){
@@ -5870,105 +5000,33 @@ async function testStakeout(page,browser){
         await page.evaluate(()=>localStorage.removeItem("rtk-theme"));
         setGate([],{...readyFix,correction_age_sec:1.2,fix_seq:51});
         await waitCorrections("condition pass");
-        assert.strictEqual(await gate("corrections").locator(".condition-mark").innerText(),"✓");
+        assert.strictEqual(await gate("corrections").locator(":scope>.kit-mark").getAttribute("data-state"),"ok");
         setGate(["corrections_too_old"],{...readyFix,correction_age_sec:null,fix_seq:52});
         await waitCorrections("condition fail");await waitHero("blocked");
         assert.deepStrictEqual(await failing(),["corrections"],"the device reason fails the row");
       }finally{await page.evaluate(()=>localStorage.removeItem("rtk-theme"));}
-      // 14. Hero tiles: each tile shows only the state of its own check (ok, fail or unknown), from the same rows as the checklist.
-      try{
-        await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
-        await page.setViewportSize({width:360,height:800});
-        const waitTiles=expected=>page.waitForFunction(json=>JSON.stringify(Object.fromEntries([...document.querySelectorAll(".readiness-hero .metric")]
-          .map(node=>[node.dataset.metric,node.dataset.state])))===json,JSON.stringify(expected),{timeout:8000}).catch(async error=>{
-          const seen=await page.evaluate(()=>[...document.querySelectorAll(".readiness-hero .metric")].map(node=>[node.dataset.metric,node.dataset.state]));
-          throw new Error(`tiles: expected ${JSON.stringify(expected)}, seen ${JSON.stringify(seen)} (${error.message})`);});
-        const tileLook=()=>page.evaluate(()=>{const hero=document.querySelector(".readiness-hero"),probe=color=>{const node=document.createElement("i");node.style.color=color;hero.append(node);const value=getComputedStyle(node).color;node.remove();return value;};
-          return{tiles:Object.fromEntries([...hero.querySelectorAll(".metric")].map(node=>[node.dataset.metric,getComputedStyle(node.querySelector("b")).color])),
-            words:Object.fromEntries([...hero.querySelectorAll(".metric")].map(node=>[node.dataset.metric,node.querySelector(".visually-hidden").textContent])),
-            hiddenWidths:[...hero.querySelectorAll(".metric .visually-hidden")].map(node=>node.getBoundingClientRect().width),
-            values:[...hero.querySelectorAll(".metric b")].map(node=>node.textContent),
-            hero:getComputedStyle(hero).color,signal:getComputedStyle(hero.querySelector(".signal")).color,
-            ink:probe("var(--ink)"),warn:probe("var(--warn)"),critical:probe("var(--critical)"),ok:probe("var(--ok)")};});
-        // The field report: blocked by fix type and accuracy only; 40 satellites and an unknown correction age are not failures.
-        const fieldFix={qual:2,fix_status_text:"DGPS",sats:40,hdop:0.6,correction_age_sec:null,fix_seq:60,
-          receiver_accuracy:{horizontal_sigma_m:5.7,altitude_sigma_m:9.1}};
-        const fieldReasons=["rtk_fixed_required","gst_horizontal_error_too_high","gst_vertical_error_too_high"];
-        setGate(fieldReasons,fieldFix);
-        await page.reload();
-        await waitHero("blocked");
-        await waitTiles({horizontal:"fail",vertical:"fail",satellites:"ok",corrections:"unknown"});
-        let look=await tileLook();
-        assert.deepStrictEqual(look.values,["5.700 m","9.100 m","40","— s"],"field report: tile values");
-        assert.deepStrictEqual(look.tiles,{horizontal:look.critical,vertical:look.critical,satellites:look.ink,corrections:look.warn},"field report: tile colours");
-        assert.strictEqual(look.hero,look.critical,"field report: the hero border stays critical");
-        assert.strictEqual(look.signal,look.critical,"field report: the signal stays critical");
-        assert.strictEqual(await page.locator(".hero-state h2").innerText(),"Measurement blocked");
-        assert.deepStrictEqual(look.words,{horizontal:` (${en["ui.diagnostic_fail"]})`,vertical:` (${en["ui.diagnostic_fail"]})`,satellites:"",corrections:` (${en["ui.why_state_unknown"]})`},"field report: state in words");
-        assert(look.hiddenWidths.every(width=>width<=1),"field report: the state words are visually hidden");
-        // The checklist keeps its own per-row states.
-        assert.deepStrictEqual(await failing(),["fix","accuracy"],"field report: failing rows");
-        assert.strictEqual(await gate("corrections").getAttribute("class"),"condition unknown","field report: corrections row unknown");
-        await page.locator(".readiness-hero").screenshot({path:"/tmp/esp-rtk-21e-hero-tiles-360.png"});
-        for(const theme of ["light","dark","high-contrast"]){
-          await page.evaluate(value=>localStorage.setItem("rtk-theme",value),theme);
-          await page.reload();
-          await page.waitForSelector(`html[data-theme="${theme}"]`);
-          await waitTiles({horizontal:"fail",vertical:"fail",satellites:"ok",corrections:"unknown"});
-          look=await tileLook();
-          assert.deepStrictEqual(look.tiles,{horizontal:look.critical,vertical:look.critical,satellites:look.ink,corrections:look.warn},`${theme}: tile colours`);
-          assert.deepStrictEqual(await auditContrast(page,".readiness-hero *"),[],`${theme}: hero contrast with mixed tile states`);
-          await page.locator(".readiness-hero").screenshot({path:`/tmp/esp-rtk-21e-hero-tiles-${theme}-360.png`});
-        }
-        await page.evaluate(()=>localStorage.removeItem("rtk-theme"));
-        // German words for assistive technology.
-        await page.evaluate(()=>localStorage.setItem("rtk-language","de"));
-        await page.reload();
-        await waitTiles({horizontal:"fail",vertical:"fail",satellites:"ok",corrections:"unknown"});
-        look=await tileLook();
-        assert.deepStrictEqual(look.words,{horizontal:` (${de["ui.diagnostic_fail"]})`,vertical:` (${de["ui.diagnostic_fail"]})`,satellites:"",corrections:` (${de["ui.why_state_unknown"]})`},"de: state in words");
-        await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
-        await page.reload();
-        // One axis at a time.
-        setGate(["gst_horizontal_error_too_high"],{...readyFix,fix_seq:61});
-        await waitTiles({horizontal:"fail",vertical:"ok",satellites:"ok",corrections:"ok"});
-        setGate(["gst_vertical_error_too_high"],{...readyFix,fix_seq:62});
-        await waitTiles({horizontal:"ok",vertical:"fail",satellites:"ok",corrections:"ok"});
-        setGate(["too_few_satellites"],{...readyFix,sats:7,fix_seq:63});
-        await waitTiles({horizontal:"ok",vertical:"ok",satellites:"fail",corrections:"ok"});
-        // A correction age over the limit fails only the correction tile.
-        setGate(["corrections_too_old"],{...readyFix,correction_age_sec:12,fix_seq:64});
-        await waitTiles({horizontal:"ok",vertical:"ok",satellites:"ok",corrections:"fail"});
-        look=await tileLook();
-        assert.deepStrictEqual(look.tiles,{horizontal:look.ink,vertical:look.ink,satellites:look.ink,corrections:look.critical},"corrections too old: tile colours");
-        assert.strictEqual(look.words.corrections,` (${en["ui.diagnostic_fail"]})`,"corrections too old: state in words");
-        assert.deepStrictEqual(await failing(),["corrections"],"corrections too old: failing rows");
-        // Ready: the hero keeps its look, the tiles stay in the hero colour; an unknown age is still marked unknown.
-        setGate([],{...readyFix,fix_seq:65});
-        await waitHero("ready");
-        await waitTiles({horizontal:"ok",vertical:"ok",satellites:"ok",corrections:"ok"});
-        look=await tileLook();
-        assert.strictEqual(look.hero,look.ok,"ready: hero colour");
-        assert.deepStrictEqual(look.tiles,{horizontal:look.ok,vertical:look.ok,satellites:look.ok,corrections:look.ok},"ready: tiles unchanged");
-        assert.deepStrictEqual(look.words,{horizontal:"",vertical:"",satellites:"",corrections:""},"ready: no state words");
-        setGate([],{...readyFix,correction_age_sec:null,fix_seq:66});
-        await waitTiles({horizontal:"ok",vertical:"ok",satellites:"ok",corrections:"unknown"});
-        assert(await heroHas("ready"),"ready with an unknown age");
-        look=await tileLook();
-        assert.strictEqual(look.tiles.corrections,look.warn,"ready: an unknown age uses the warn token");
-        assert.deepStrictEqual(await auditContrast(page,".readiness-hero *"),[],"ready with an unknown age: hero contrast");
-        // A stale position fails every row, and so every tile.
-        setGate([],{...readyFix,stale:true,fix_age_ms:9000,fix_seq:67});
-        await waitTiles({horizontal:"fail",vertical:"fail",satellites:"fail",corrections:"fail"});
-        assert.strictEqual(await page.locator(".condition.fail").count(),6,"stale: every row fails");
-        // A stale response may still carry a single-axis reason: staleness wins, both accuracy tiles fail.
-        setGate(["gst_horizontal_error_too_high"],{...readyFix,fix_seq:68});
-        await waitTiles({horizontal:"fail",vertical:"ok",satellites:"ok",corrections:"ok"});
-        setGate(["gst_horizontal_error_too_high"],{...readyFix,stale:true,fix_age_ms:9000,fix_seq:69});
-        await waitTiles({horizontal:"fail",vertical:"fail",satellites:"fail",corrections:"fail"});
-        look=await tileLook();
-        assert.strictEqual(look.words.vertical,` (${en["ui.diagnostic_fail"]})`,"stale with a horizontal reason: vertical named as failed");
-      }finally{await page.evaluate(()=>{localStorage.removeItem("rtk-theme");localStorage.setItem("rtk-language","en");});}
+      // Three native metrics consume the same axis-specific checklist states; satellites remain in their row.
+      const tileStates=()=>page.evaluate(()=>[...document.querySelectorAll('.readiness-hero .kit-metric .kit-mark')].map(n=>n.dataset.state));
+      const waitTiles=expected=>page.waitForFunction(expected=>JSON.stringify([...document.querySelectorAll('.readiness-hero .kit-metric .kit-mark')].map(n=>n.dataset.state))===JSON.stringify(expected),expected,{timeout:8000})
+        .catch(async()=>assert.fail(`tiles ${JSON.stringify(expected)} expected, got ${JSON.stringify(await tileStates())}`));
+      const fieldFix={qual:2,fix_status_text:"DGPS",sats:40,hdop:.6,correction_age_sec:null,fix_seq:60,receiver_accuracy:{horizontal_sigma_m:5.7,altitude_sigma_m:9.1}};
+      setGate(["rtk_fixed_required","gst_horizontal_error_too_high","gst_vertical_error_too_high"],fieldFix);await page.reload();await waitHero("blocked");await waitTiles(["fail","fail","na"]);
+      assert.deepStrictEqual(await page.locator('.readiness-hero .kit-metric b').allInnerTexts(),["5.700","9.100","—"]);assert((await gate("satellites").innerText()).includes("40 satellites"));assert.deepStrictEqual(await failing(),["fix","accuracy"]);
+      for(const theme of ["light","dark","high-contrast"]){await page.evaluate(theme=>RtkI18n.setTheme(theme),theme);assert.deepStrictEqual(await auditContrast(page,".readiness-hero *"),[],theme+" native metric contrast");}
+      for(const [codes,patch,expected]of [
+        [["gst_horizontal_error_too_high"],{fix_seq:61},["fail","ok","ok"]],
+        [["gst_vertical_error_too_high"],{fix_seq:62},["ok","fail","ok"]],
+        [["too_few_satellites"],{fix_seq:63,sats:7},["ok","ok","ok"]],
+        [["corrections_too_old"],{fix_seq:64,correction_age_sec:12},["ok","ok","fail"]],
+        [[],{fix_seq:65},["ok","ok","ok"]],
+        // #111 H3 / #112 B1: a missing correction age keeps the last value grey with its age (held), never a pass.
+        [[],{fix_seq:66,correction_age_sec:null},["ok","ok","stale"]],
+        // A stale fix holds every tile grey with its age (#111 H3); the checklist rows below still fail (asserted after the loop).
+        [[],{fix_seq:67,stale:true,fix_age_ms:9000},["stale","stale","stale"]],
+        [["gst_horizontal_error_too_high"],{fix_seq:68},["fail","ok","ok"]],
+        [["gst_horizontal_error_too_high"],{fix_seq:69,stale:true,fix_age_ms:9000},["stale","stale","stale"]]]){setGate(codes,{...readyFix,...patch});await waitTiles(expected).catch(error=>{throw new Error(JSON.stringify([codes,patch])+": "+error.message);});}
+      assert.strictEqual(await page.locator('.condition.fail').count(),6,"stale wins over a single-axis reason");
+
       setGate([]);
       live.active_line=null;
       console.log(`status-gate tallest German hero: ${tallest}px`);
@@ -5990,7 +5048,9 @@ async function testStakeout(page,browser){
     // The shared main page came from browser.newPage() and has a context of its own that cannot open a second tab,
     // so this suite works in a context of its own (shared localStorage between its tabs, empty at the start).
     const context=await browser.newContext({viewport:{width:390,height:800}}),page=await context.newPage(),errors=[];
-    page.setDefaultTimeout(20000);
+    await page.context().addInitScript(require("./acceptance/lib/capture-dom").installCaptureDOM);
+    await openFieldConditions(page);
+  page.setDefaultTimeout(20000);
     page.on("pageerror",error=>errors.push(error.message));
     const wakeLockStub=()=>{Object.defineProperty(navigator,"wakeLock",{value:{request:async()=>({release:async()=>{},addEventListener:()=>{}})}});};
     await page.addInitScript(wakeLockStub);
@@ -6004,9 +5064,10 @@ async function testStakeout(page,browser){
     const nonLiveRequests=()=>requestCount;
     const surface=target=>target.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--surface").trim());
     const metas=target=>target.evaluate(()=>[...document.querySelectorAll('meta[name="theme-color"]')].map(meta=>[meta.getAttribute("media"),meta.getAttribute("content")]));
-    const pressed=target=>target.evaluate(()=>[...document.querySelectorAll(".theme-choice button")].filter(button=>button.getAttribute("aria-pressed")==="true").map(button=>button.dataset.themeChoice));
+    const themeChoices=["auto","light","dark","high-contrast"];
+    const pressed=target=>target.evaluate(choices=>[...document.querySelectorAll(".theme-choice [role=radio]")].flatMap((button,index)=>button.getAttribute("aria-checked")==="true"?[choices[index]]:[]),themeChoices);
     const labels=target=>target.evaluate(()=>[...document.querySelectorAll(".theme-choice button")].map(button=>button.textContent.trim()));
-    const choose=(target,name)=>target.locator(`.theme-choice [data-theme-choice="${name}"]`).click();
+    const choose=(target,name)=>target.locator(".theme-choice [role=radio]").nth(themeChoices.indexOf(name)).click();
     const themeAttribute=target=>target.evaluate(()=>document.documentElement.getAttribute("data-theme"));
     await page.setViewportSize({width:390,height:800});
     await page.evaluate(()=>{localStorage.clear();localStorage.setItem("rtk-language","en");});
@@ -6015,10 +5076,10 @@ async function testStakeout(page,browser){
     // 1. The choice: four buttons in this order, automatic pressed, no attribute.
     await go(page,"device/display","#app-main");
     await page.waitForSelector(".theme-choice",{timeout:5000}).catch(()=>assert.fail("theme choice on device/display"));
-    assert.deepStrictEqual(await labels(page),["Automatic","Light","Dark","High contrast"]);
+    assert.deepStrictEqual(await labels(page),["Auto","Light","Dark","Contrast"]);
     assert.deepStrictEqual(await pressed(page),["auto"]);
     assert.strictEqual(await themeAttribute(page),null);
-    assert.strictEqual(await page.locator(".theme-choice").getAttribute("role"),"group");
+    assert.strictEqual(await page.locator(".theme-choice").getAttribute("role"),"radiogroup");
     assert.strictEqual(await page.locator(".theme-choice").getAttribute("aria-label"),"Appearance");
     // 2. A choice neither rebuilds the page nor asks the device for anything.
     await page.evaluate(()=>{
@@ -6031,13 +5092,13 @@ async function testStakeout(page,browser){
     await page.waitForSelector('html[data-theme="dark"]');
     assert.deepStrictEqual(await pressed(page),["dark"]);
     assert.strictEqual(await page.evaluate(()=>localStorage.getItem("rtk-theme")),"dark");
-    assert.deepStrictEqual((await metas(page)).map(entry=>entry[1]),["#161e24","#161e24"]);
+    assert.deepStrictEqual((await metas(page)).map(entry=>entry[1]),["#18212c","#18212c"]);
     await page.waitForTimeout(500);
     const kept=await page.evaluate(()=>({card:document.querySelector('[data-card="display"]')===window.__card,child:document.querySelector("#app-main").firstElementChild===window.__mainChild,
-      focus:document.activeElement&&document.activeElement.dataset.themeChoice,hash:location.hash===window.__hash,busy:window.__busy}));
+      focus:[...document.querySelectorAll(".theme-choice [role=radio]")].indexOf(document.activeElement),hash:location.hash===window.__hash,busy:window.__busy}));
     assert.strictEqual(kept.card,true,"the display card is the same node");
     assert.strictEqual(kept.child,true,"the page content is the same node");
-    assert.strictEqual(kept.focus,"dark","focus stays on the pressed button");
+    assert.strictEqual(kept.focus,2,"focus stays on the pressed button");
     assert.strictEqual(kept.hash,true,"the hash is unchanged");
     assert(!kept.busy.includes("true"),`no renderRoute (aria-busy ${JSON.stringify(kept.busy)})`);
     assert.strictEqual(nonLiveRequests(),0,"a choice sends no request besides the live poll");
@@ -6047,24 +5108,24 @@ async function testStakeout(page,browser){
     assert.strictEqual(await themeAttribute(page),"dark");
     assert.deepStrictEqual(await pressed(page),["dark"]);
     // 4. The listener goes away with the route: the detached button is not touched any more.
-    await page.evaluate(()=>{window.__oldDark=document.querySelector('[data-theme-choice="dark"]');});
-    await go(page,"device",".device-links");
+    await page.evaluate(()=>{window.__oldDark=document.querySelectorAll(".theme-choice [role=radio]")[2];});
+    await go(page,"device",".device-overview");
     await page.evaluate(()=>RtkI18n.setTheme("light"));
     assert.strictEqual(await themeAttribute(page),"light");
-    assert.deepStrictEqual(await page.evaluate(()=>[window.__oldDark.isConnected,window.__oldDark.getAttribute("aria-pressed")]),[false,"true"],"a detached button keeps its state");
+    assert.deepStrictEqual(await page.evaluate(()=>[window.__oldDark.isConnected,window.__oldDark.getAttribute("aria-checked")]),[false,"true"],"a detached button keeps its state");
     // 5. System dark: light stays light, automatic follows the system, also while the page is open.
     await go(page,"device/display",".theme-choice");
     await page.emulateMedia({colorScheme:"dark"});
     await choose(page,"light");
     await page.waitForSelector('html[data-theme="light"]');
-    assert.strictEqual(await surface(page),"#fff");
+    assert.strictEqual(await surface(page),"#ffffff");
     assert.deepStrictEqual((await metas(page)).map(entry=>entry[1]),["#ffffff","#ffffff"]);
     await choose(page,"auto");
     await page.waitForFunction(()=>!document.documentElement.hasAttribute("data-theme"));
-    assert.strictEqual(await surface(page),"#161e24");
-    assert.deepStrictEqual(await metas(page),[["(prefers-color-scheme: light)","#ffffff"],["(prefers-color-scheme: dark)","#161e24"]]);
+    assert.strictEqual(await surface(page),"#18212c");
+    assert.deepStrictEqual(await metas(page),[["(prefers-color-scheme: light)","#ffffff"],["(prefers-color-scheme: dark)","#18212c"]]);
     await page.emulateMedia({colorScheme:"light"});
-    assert.strictEqual(await surface(page),"#fff");
+    assert.strictEqual(await surface(page),"#ffffff");
     // 6. A second tab of the same browser follows a choice through the storage event, without reloading.
     const second=await context.newPage(),secondErrors=[];
     try{
@@ -6085,14 +5146,15 @@ async function testStakeout(page,browser){
     await go(page,"device/display",".theme-choice");
     await choose(page,"high-contrast");
     await page.waitForSelector('html[data-theme="high-contrast"]');
-    await go(page,"device",".device-links");
-    assert((await page.locator('.device-links a[href="/#device/display"]').innerText()).includes("English · High contrast"));
+    await go(page,"device",".device-overview");
+    // #118: the display section of the device page shows the chosen language and theme.
+    assert.deepStrictEqual(await page.locator('.device-overview [data-section="display"] [aria-checked="true"]').allInnerTexts(),["English",require(root+"/i18n.js").dictionaries.en["display.theme_contrast"]]);
     await setLanguage(page,"de");
     await go(page,"device/display",".theme-choice");
-    assert.deepStrictEqual(await labels(page),[de["ui.theme_auto"],de["ui.theme_light"],de["ui.theme_dark"],de["ui.high_contrast"]]);
+    assert.deepStrictEqual(await labels(page),[de["display.theme_auto"],de["ui.theme_light"],de["ui.theme_dark"],de["display.theme_contrast"]]);
     assert.deepStrictEqual(await pressed(page),["high-contrast"]);
-    await go(page,"device",".device-links");
-    assert((await page.locator('.device-links a[href="/#device/display"]').innerText()).includes("Deutsch · "+de["ui.high_contrast"]));
+    await go(page,"device",".device-overview");
+    assert.deepStrictEqual(await page.locator('.device-overview [data-section="display"] [aria-checked="true"]').allInnerTexts(),["Deutsch",de["display.theme_contrast"]]);
     await setLanguage(page,"en");
     // 8. Layout, tap targets and contrast for every width, language and explicit theme.
     for(const lang of ["en","de"]){
@@ -6118,15 +5180,15 @@ async function testStakeout(page,browser){
   }
   if(process.argv.includes("--a11y-only")){
     const errors=[];page.on("pageerror",error=>errors.push(error.message));
-    const routes=["status","measure/setup","projects","projects/p1","device","device/diagnostics/rtcm","device/connections/access","device/diagnostics/log","device/settings","device/connections/internet","device/diagnostics","device/diagnostics/console","device/maintenance"];
-    const settle=async route=>{await go(page,route,"#app-main");await page.waitForTimeout(250);};
+    const routes=["status","measure/setup","projects","projects/p1","device","device/diagnostics/rtcm","device/access","device/diagnostics/log","device/display","device/connections/edit","device/diagnostics","device/diagnostics/console","device/maintenance"];
+    const settle=async route=>{await go(page,route,"#app-main");if(route==="device/access")await openAccessDetails(page,".label-grid");await page.waitForTimeout(250);};
     const reloadStatus=async()=>{await page.evaluate(()=>{location.hash="status";});await page.reload();await page.waitForSelector(".readiness-hero");};
     const openGate=()=>{live.current_fix=Object.assign({},live.current_fix,{qual:4,fix_status_text:"RTK_FIXED",correction_age_sec:1.2});live.current_quality.accepted=true;};
     const savedCapacity=live.capacity;
     await page.evaluate(()=>{localStorage.setItem("rtk-language","en");localStorage.removeItem("rtk-theme");});
     openGate();
     // The warning and error log rows and a warning vertex row must exist so the contrast audit measures them.
-    logLevels=true;vertexStep=0.8;
+    mockBoard.logLevels=true;mockBoard.vertexStep=0.8;
     // 1. Tap targets on every route at three phone widths, plus the two action dialogs.
     for(const width of [320,360,480]){
       await page.setViewportSize({width,height:800});
@@ -6137,7 +5199,7 @@ async function testStakeout(page,browser){
       }
       await settle("status");
       for(const name of ["Start line","Object point"]){
-        await page.locator(".field-actions button",{hasText:name}).first().click();
+        await page.locator('.field-actions [data-action="'+(name==="Start line"?"start-line":"object-point")+'"]').click();
         await page.waitForSelector("dialog.action-sheet[open]");
         assert.deepStrictEqual(await auditTargets(page),[],`tap targets in the ${name} dialog at ${width}px`);
         await page.keyboard.press("Escape");
@@ -6153,12 +5215,12 @@ async function testStakeout(page,browser){
       assert.strictEqual(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),theme==="auto-dark"||theme==="dark"?"dark":"light",`color-scheme (${theme})`);
       for(const route of routes){
         await settle(route);
-        if(route==="projects/p1"){await page.locator(".line-row").click();await page.waitForSelector(".vertex-row.warn");}
+        if(route==="projects/p1"){await page.locator('[data-project-tab="lines"]').click();await page.locator(".line-row").click();await page.locator("dialog.project-line-sheet[open] details.kit-disclosure > summary").click();await page.waitForSelector("dialog.project-line-sheet[open] .vertex-row.warn");}
         const found=await auditContrast(page),checked=await page.evaluate(()=>window.__contrastChecked);
         assert.deepStrictEqual(found,[],`contrast on ${route} (${theme})`);
         if(route==="device/diagnostics/log"){
           for(const selector of [".log-entry.warn",".log-entry.error"])assert(await page.locator(selector).count()>0,`${selector} present in the contrast audit (${theme})`);
-          const consoleBackground={standard:"rgb(233, 238, 236)","high-contrast":"rgb(255, 255, 255)","auto-dark":"rgb(11, 16, 20)",dark:"rgb(11, 16, 20)"}[theme];
+          const consoleBackground={standard:"rgb(238, 240, 242)","high-contrast":"rgb(255, 255, 255)","auto-dark":"rgb(13, 19, 27)",dark:"rgb(13, 19, 27)"}[theme];
           assert.strictEqual(await page.locator(".log-console").evaluate(el=>getComputedStyle(el).backgroundColor),consoleBackground,`log console background (${theme})`);
         }
         if(route==="projects/p1")assert(await page.locator(".vertex-row.warn").count()>0,`.vertex-row.warn present in the contrast audit (${theme})`);
@@ -6172,31 +5234,29 @@ async function testStakeout(page,browser){
     await page.evaluate(()=>localStorage.setItem("rtk-theme","light"));
     await reloadStatus();
     assert.strictEqual(await page.evaluate(()=>document.documentElement.getAttribute("data-theme")),"light","stored light sets data-theme");
-    assert.strictEqual(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--surface").trim()),"#fff","light --surface under a dark system");
+    assert.strictEqual(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--surface").trim()),"#ffffff","light --surface under a dark system");
     assert.deepStrictEqual(await auditContrast(page),[],"contrast with light chosen under a dark system");
     await page.evaluate(()=>localStorage.setItem("rtk-theme","default"));
     await reloadStatus();
     assert.strictEqual(await page.evaluate(()=>document.documentElement.getAttribute("data-theme")),null,"stored default is automatic: no data-theme");
     await page.evaluate(()=>localStorage.removeItem("rtk-theme"));
     await page.emulateMedia({colorScheme:"light"});
-    // 2b. Sign-in page: inverse surface, panel and the error state follow the theme (hero = --hero, panel = --surface).
-    const heroKicker={light:["rgb(17, 24, 32)","rgb(255, 255, 255)","rgb(174, 187, 181)"],"high-contrast":["rgb(0, 0, 0)","rgb(255, 255, 255)","rgb(255, 255, 255)"],"auto-dark":["rgb(36, 49, 58)","rgb(22, 30, 36)","rgb(185, 199, 193)"],dark:["rgb(36, 49, 58)","rgb(22, 30, 36)","rgb(185, 199, 193)"],"light-on-dark-system":["rgb(17, 24, 32)","rgb(255, 255, 255)","rgb(174, 187, 181)"]};
-    const heroMeta={dark:"#24313a","light-on-dark-system":"#111820"};
+    // Sign-in uses the same surface token as the rest of the app.
+    const signInColors={light:"rgb(255, 255, 255)","high-contrast":"rgb(255, 255, 255)",
+      "auto-dark":"rgb(24, 33, 44)",dark:"rgb(24, 33, 44)","light-on-dark-system":"rgb(255, 255, 255)"};
+    const signInMeta={dark:"#18212c","light-on-dark-system":"#ffffff"};
     for(const [name,options] of [["light",{theme:null,scheme:"light"}],["high-contrast",{theme:"high-contrast",scheme:"light"}],["auto-dark",{theme:null,scheme:"dark"}],["dark",{theme:"dark",scheme:"light"}],["light-on-dark-system",{theme:"light",scheme:"dark"}]]){
       for(const viewport of [{width:390,height:800},{width:1280,height:900}]){
         const {login,errors:loginErrors}=await openLoginPage(browser,Object.assign({viewport},options));
         const label=`sign-in page (${name}, ${viewport.width}px)`;
         try{
-          const [hero,panel,kicker]=heroKicker[name];
-          assert.strictEqual(await login.locator(".v2-login").evaluate(el=>getComputedStyle(el).backgroundColor),hero,`${label}: hero background`);
-          assert.strictEqual(await login.locator(".login-panel").evaluate(el=>getComputedStyle(el).backgroundColor),panel,`${label}: panel background`);
-          assert.strictEqual(await login.locator(".login-intro .kicker").evaluate(el=>getComputedStyle(el).color),kicker,`${label}: kicker color`);
-          if(heroMeta[name])assert.deepStrictEqual(await login.evaluate(()=>[...document.querySelectorAll('meta[name="theme-color"]')].map(meta=>meta.getAttribute("content"))),[heroMeta[name],heroMeta[name]],`${label}: theme-color follows --hero`);
+          assert.strictEqual(await login.locator(".v2-login").evaluate(el=>getComputedStyle(el).backgroundColor),signInColors[name],label);
+          if(signInMeta[name])assert.deepStrictEqual(await login.evaluate(()=>[...document.querySelectorAll('meta[name="theme-color"]')].map(meta=>meta.getAttribute("content"))),[signInMeta[name],signInMeta[name]],label);
           assert.deepStrictEqual(await auditContrast(login,".v2-login *"),[],`${label}: contrast`);
           assert((await login.evaluate(()=>window.__contrastChecked))>=8,`${label}: audit measured the page`);
           await login.locator("#v2-device-code").fill("WRONG");
           await login.locator("button[type=submit]").click();
-          await login.waitForFunction(()=>{const el=document.querySelector("#v2-login-state.notice.critical");return el&&el.textContent.includes("Sign-in failed");});
+          await login.waitForFunction(expected=>{const el=document.querySelector("#v2-login-state.notice.critical");return el&&el.textContent===expected;},require(root+"/i18n.js").dictionaries.en["login.wrong"]);
           assert.deepStrictEqual(await auditContrast(login,".v2-login *"),[],`${label}: contrast in the error state`);
           assert.deepStrictEqual(loginErrors,[],`${label}: page errors`);
         }finally{await login.close();}
@@ -6204,7 +5264,7 @@ async function testStakeout(page,browser){
     }
     // 3. Visible keyboard focus.
     await reloadStatus();
-    for(const route of ["status","device/settings","measure/setup"]){
+    for(const route of ["status","device/display","measure/setup"]){
       await settle(route);
       assert.deepStrictEqual(await auditFocus(page,30),[],`focus indicator on ${route}`);
     }
@@ -6239,8 +5299,8 @@ async function testStakeout(page,browser){
     await settle("projects");
     assert(await page.evaluate(()=>parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom))<100,"routes without an action bar reserve no bar height");
     await settle("status");
-    // 5. The capacity message (#45) sits in the page flow at the end of the page: nothing above it is covered, and it is
-    // reached by scrolling without touching the header or the navigation; on the measuring screen it stays quiet.
+    // 5. The capacity message (#45) occupies its M3 flow slot below the header. It remains
+    // reachable by scrolling without covering content or navigation; Measure keeps it quiet.
     await settle("projects");
     await page.evaluate(()=>window.scrollTo(0,0));
     live.capacity={used:4000,limit:5000,remaining:1000,level:"notice",writable:true};
@@ -6251,7 +5311,7 @@ async function testStakeout(page,browser){
       return{top:r.top,headerBottom:bar.bottom,center:hit(r.left+r.width/2,r.top+Math.min(r.height,40)/2),topLeft:hit(r.left+2,r.top+2)};});
     assert(firstBlock.top>=firstBlock.headerBottom-0.5,"first content block starts below the header "+JSON.stringify(firstBlock));
     assert(firstBlock.center&&firstBlock.topLeft,"first content block stays uncovered at scroll 0 "+JSON.stringify(firstBlock));
-    await page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+    await page.locator(capacityDockEntry).evaluate(node=>node.scrollIntoView({block:"center"}));
     const entryBox=await box(capacityDockEntry),viewport=page.viewportSize();
     assert(entryBox.x>=0&&entryBox.y>=0&&entryBox.x+entryBox.width<=viewport.width&&entryBox.y+entryBox.height<=viewport.height,"capacity entry leaves the viewport "+JSON.stringify(entryBox));
     assert(!intersects(entryBox,await box(".mobile-nav")),"capacity entry meets the navigation");
@@ -6259,33 +5319,33 @@ async function testStakeout(page,browser){
     await settle("status");
     assert.strictEqual(await page.locator('.feedback-item[data-key="capacity"]').count(),0,"no capacity entry on the measuring screen");
     live.capacity=savedCapacity;
-    await page.waitForFunction(()=>document.querySelector(".recording-capacity").classList.contains("compact"));
-    // 6. The disabled state carries a pattern and a dashed border, not only a colour.
+    await page.waitForFunction(()=>document.querySelector("[data-field-capacity] .capacity-message").hidden);
+    // 6. The disabled state carries a dashed border (and its visible reason), not only a colour; the stripe pattern is gone since #109.
     live.active_line=null;live.current_quality.accepted=false;
     await reloadStatus();
     await page.waitForFunction(()=>document.querySelector(".field-actions button:disabled"));
     const disabled=await page.locator(".field-actions button:disabled").first().evaluate(node=>{const style=getComputedStyle(node);return [style.backgroundImage,style.borderTopStyle];});
-    assert(disabled[0].includes("repeating-linear-gradient"),`disabled pattern: ${disabled[0]}`);
+    assert.strictEqual(disabled[0],"none",`disabled kit button has no stripe pattern: ${disabled[0]}`);
     assert.strictEqual(disabled[1],"dashed");
-    // 8. Map tools (#24-UI): four direct buttons and the zoom display, layers and full screen in a menu, nothing floating over the map.
+    // 8. Map tools (#24-UI, #117 unit 3): four direct buttons, the layers in a menu, nothing floating over the map.
     await page.setViewportSize({width:320,height:800});
     await settle("projects/p1");
     await page.waitForSelector(".map-tools");
     await assertMapMenu(page,"a11y 320");
     assert.notStrictEqual(await page.locator(".map-layers").evaluate(node=>getComputedStyle(node).position),"absolute");
     for(const menuOpen of[false,true]){
-      if(menuOpen)await page.locator(".map-menu summary").click();
-      const tools=await box(".map-tools"),toolControls=page.locator(menuOpen?".map-tools .btn,.map-tools output,.map-tools summary":".map-tools > .btn,.map-tools > output,.map-tools summary"),placed=[];
+      if(menuOpen)await page.locator(".map-menu > summary").click();
+      const toolControls=page.locator(menuOpen?".map-tools .btn:visible,.map-menu .btn:visible,.map-menu summary:visible":".map-tools > .btn,.map-menu > summary"),placed=[];
       assert(await page.locator(".map-tools").evaluate(node=>node.scrollWidth<=node.clientWidth),"tool row scrolls sideways");
       for(let index=0;index<await toolControls.count();index++){
         const rect=await toolControls.nth(index).boundingBox();
         assert(rect.x>=0&&rect.x+rect.width<=320,`map tool ${index} leaves the viewport (menu open ${menuOpen})`);
         for(const other of placed)assert(!intersects(rect,other),`map tool ${index} overlaps another tool (menu open ${menuOpen})`);
         placed.push(rect);
-        assert(rect.x>=tools.x-.5&&rect.y>=tools.y-.5&&rect.x+rect.width<=tools.x+tools.width+.5&&rect.y+rect.height<=tools.y+tools.height+.5,`map tool ${index} sticks out of the tool row (menu open ${menuOpen})`);
+        assert(rect.width>=47.5&&rect.height>=47.5,`map tool ${index} has a 48 px target (menu open ${menuOpen})`);
       }
     }
-    await page.locator(".map-menu summary").click();
+    await page.locator(".map-menu > summary").click();
     // 9. Map hit areas: 48 px per point and line, point before line before receiver, shapes, working layer switches.
     for(const width of [320,360,480]){
       await page.setViewportSize({width,height:800});
@@ -6301,11 +5361,11 @@ async function testStakeout(page,browser){
       assert.strictEqual(await page.locator(".point-card").count(),0);
       await page.mouse.click(a1.x,a1.y);
       await page.waitForSelector(".point-card");
-      assert.strictEqual(await page.locator(".line-quality").count(),0,"a click on the overlap opens the point, not the line");
+      assert.strictEqual(await page.locator("dialog.project-line-sheet").count(),0,"a click on the overlap opens the point, not the line sheet");
       // Legend: one symbol per present type, with its shape.
       assert.strictEqual(await page.locator(".map-legend .point-symbol.type-valve.shape-diamond").count(),1);
       // Layer switches hide and show their layer.
-      await page.locator(".map-menu summary").click();
+      await page.locator(".map-menu > summary").click();
       for(const [name,selector] of [["Points",".map-point"],["Lines",".map-line"],["Receiver",".map-position"]]){
         const button=page.locator(".map-layers .btn",{hasText:name}).first();
         await button.click();
@@ -6313,7 +5373,7 @@ async function testStakeout(page,browser){
         await button.click();
         assert((await page.locator(selector).evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).display))).every(value=>value!=="none"),`${name} shown again`);
       }
-      await page.locator(".map-menu summary").click();
+      await page.locator(".map-menu > summary").click();
       // Zoom in twice: hit areas stay 48 px on screen.
       await page.locator(".map-tools .btn",{hasText:"+"}).first().click();
       await page.locator(".map-tools .btn",{hasText:"+"}).first().click();
@@ -6338,39 +5398,45 @@ async function testStakeout(page,browser){
     for(const width of [320,360,390,480,1280]){
       await page.setViewportSize({width,height:800});
       await settle("device/display");
-      await assertHeaderSignOut(page,`a11y ${width}`);
+      await assertShellSignOut(page,`a11y ${width}`);
     }
     await page.setViewportSize({width:360,height:800});
     const deletes=since=>requestLog.slice(since).filter(entry=>entry.path==="/api/session"&&entry.method==="DELETE").length;
-    await settle("device/connections/internet");
+    await settle("device/connections/edit");
     await page.waitForSelector("form.configuration-layout");
     await page.locator('input[name="wifi_ssid"]').fill("Unsaved network");
     await page.waitForFunction(()=>document.querySelector("form.configuration-layout").dataset.dirty==="true");
     let signOutSince=requestLog.length;
-    await page.locator("#sign-out").click();
+    await page.locator("#view-back").click();
     await page.waitForSelector("dialog[open]");
     assert.strictEqual(await page.locator("dialog[open] h2, dialog[open] [id=sheet-title]").first().innerText(),"Discard unsaved changes?");
     await page.getByRole("button",{name:"Cancel"}).click();
     await page.waitForFunction(()=>!document.querySelector("dialog[open]"));
     assert.strictEqual(deletes(signOutSince),0,"cancelling the sign-out sends no DELETE");
     assert.strictEqual(await page.locator('input[name="wifi_ssid"]').inputValue(),"Unsaved network","cancelling keeps the unsaved input");
-    assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/internet");
-    await page.locator("#sign-out").click();
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/edit");
+    assert.strictEqual(await page.locator("#view-back").getAttribute("href"),"/#device/connections","Back from the edit page leads to Connections");
+    await page.locator("#view-back").click();
     await page.waitForSelector("dialog[open]");
     await page.getByRole("button",{name:"Discard changes"}).click();
+    // #110 finding 6: the edit page's declared and rendered parent is Connections.
+    await page.waitForFunction(()=>location.hash==="#device/connections");
+    await page.waitForSelector('.device-page[data-ready="true"]');
+    assert.strictEqual(deletes(signOutSince),0,"discarding returns to Device without signing out");
+    await (await signOutControl(page)).click();
     // The mock serves the app again at "/" (the device shows the login); the reloaded app lands on Measure.
     await page.waitForFunction(()=>location.hash==="#measure"&&document.querySelector(".readiness-hero"));
     assert.strictEqual(deletes(signOutSince),1,"accepting signs out once");
-    await page.waitForSelector("#sign-out");
-    await settle("projects");
+    await page.locator("#sign-out").waitFor({state:"attached"});
+    await settle("device");
     signOutSince=requestLog.length;
-    await page.locator("#sign-out").click();
+    await (await signOutControl(page)).click();
     await page.waitForFunction(()=>location.hash==="#measure"&&document.querySelector(".readiness-hero"));
     assert.strictEqual(deletes(signOutSince),1,"a clean page signs out without a question");
     assert.strictEqual(await page.locator("dialog[open]").count(),0);
     // A failed sign-out (network error, CSRF refusal) shows the error once, stays on the page and leaves no unhandled rejection.
-    await page.waitForSelector("#sign-out");
-    await settle("projects");
+    await page.locator("#sign-out").waitFor({state:"attached"});
+    await settle("device");
     await page.evaluate(()=>{window.__rtkRejections=[];addEventListener("unhandledrejection",event=>window.__rtkRejections.push(String(event.reason&&event.reason.message||event.reason)));});
     let sessionFailure="network";
     const failSession=route=>{
@@ -6383,13 +5449,14 @@ async function testStakeout(page,browser){
       const refused=require(root+"/i18n.js").dictionaries.en["ui.action_refused_reload"];
       for(const [failure,text] of [["network",null],["csrf",refused]]){
         sessionFailure=failure;signOutSince=requestLog.length;
-        await page.locator("#sign-out").click();
+        await (await signOutControl(page)).click();
         await page.waitForFunction(()=>document.querySelector(".feedback-item.critical"),null,{timeout:3000})
           .catch(()=>assert.fail(`sign-out ${failure}: no visible error`));
         assert.strictEqual(deletes(signOutSince),1,`sign-out ${failure}: one DELETE`);
+        // S1 fix wave B4: the pending sign-out shows its own running line; read the refusal once the sign-out has settled.
+        await page.waitForFunction(()=>![...document.querySelectorAll("#sign-out,[data-shell-signout]")].some(node=>node.disabled)&&!document.querySelector("#shell-lock").textContent,null,{timeout:3000});
         if(text)assert((await page.locator(".feedback-item.critical").first().innerText()).includes(text),`sign-out ${failure}: the refusal text`);
-        await page.waitForFunction(()=>!document.querySelector("#sign-out").disabled,null,{timeout:3000});
-        assert.strictEqual(await page.evaluate(()=>location.hash),"#projects",`sign-out ${failure}: the page stays`);
+        assert.strictEqual(await page.evaluate(()=>location.hash),"#device",`sign-out ${failure}: the page stays`);
         assert.deepStrictEqual(await page.evaluate(()=>window.__rtkRejections),[],`sign-out ${failure}: no unhandled rejection`);
         await page.evaluate(()=>document.querySelectorAll(".feedback-item.critical").forEach(node=>node.remove()));
       }
@@ -6407,7 +5474,7 @@ async function testStakeout(page,browser){
     page.on("dialog",onDialog);
     await page.route("http://local.test/api/ui/live",expireOnce);
     try{
-      await settle("device/connections/internet");
+      await settle("device/connections/edit");
       await page.waitForSelector("form.configuration-layout");
       await page.locator('input[name="wifi_ssid"]').fill("Unsaved network");
       await page.waitForFunction(()=>document.querySelector("form.configuration-layout").dataset.dirty==="true");
@@ -6418,7 +5485,7 @@ async function testStakeout(page,browser){
       await page.waitForTimeout(500);
       assert.deepStrictEqual(unloadPrompts,[],"cancel: no browser leave prompt");
       assert(!new URL(page.url()).searchParams.has("return"),"cancel: no sign-in redirect "+page.url());
-      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/internet","cancel: the page stays");
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/edit","cancel: the page stays");
       assert.strictEqual(await page.locator('input[name="wifi_ssid"]').inputValue(),"Unsaved network","cancel: the unsaved input stays");
       assert.strictEqual(await page.locator("form.configuration-layout").getAttribute("data-dirty"),"true","cancel: the form stays guarded");
       assert.strictEqual(await page.evaluate(()=>Boolean(history.state&&history.state.rtkSheet)),false,"cancel: the question left no sheet entry");
@@ -6431,41 +5498,41 @@ async function testStakeout(page,browser){
       assert(!new URL(page.url()).searchParams.has("return"),"cancel: a 401 poll in the pause does not leave");
       assert.strictEqual(await page.locator("form.configuration-layout").getAttribute("data-dirty"),"true","cancel: still guarded after the second 401");
       // The page stays usable: a sheet closed with its button takes its entry back, and Back closes an open sheet.
-      await page.locator("#sign-out").click();
+      await page.locator("#view-back").click();
       await page.waitForSelector("dialog[open]");
       await page.locator("dialog[open]").getByRole("button",{name:"Cancel"}).click();
       await page.waitForFunction(()=>!document.querySelector("dialog[open]"));
       await page.waitForFunction(()=>!(history.state&&history.state.rtkSheet),null,{timeout:3000}).catch(()=>assert.fail("cancel: a closed sheet left its history entry"));
-      await page.locator("#sign-out").click();
+      await page.locator("#view-back").click();
       await page.waitForSelector("dialog[open]");
       await page.goBack();
       await page.waitForFunction(()=>!document.querySelector("dialog[open]"),null,{timeout:3000}).catch(()=>assert.fail("cancel: Back does not close the sheet"));
-      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/internet","cancel: Back closed only the sheet");
-      await page.evaluate(()=>document.querySelector('#mobile-nav a[data-route="device"]').click());
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/edit","cancel: Back closed only the sheet");
+      await page.locator("#view-back").click();
       await page.waitForSelector("dialog[open]");
       await page.locator("dialog[open]").getByRole("button",{name:"Cancel"}).click();
       await page.waitForFunction(()=>!document.querySelector("dialog[open]"));
-      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/internet","cancel: the link guard still asks");
-      // Confirm, still in the pause: the user's own write (the TCP authentication switch) gets a 401 and asks at once;
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/edit","cancel: the link guard still asks");
+      // Confirm, still in the pause: the user's explicit configuration save gets a 401 and asks at once;
       // confirm releases the guard for this navigation, the redirect reaches the sign-in page with the return target.
       let expireAuth=1;
       const expireAuthOnce=route=>{if(route.request().method()!=="PUT"||expireAuth<=0)return route.fallback();expireAuth-=1;
         return route.fulfill({status:401,contentType:"application/json",body:JSON.stringify({error:"admin_session_required",message:"Sign in again."})});};
-      await page.route("http://local.test/api/tcp-auth",expireAuthOnce);
-      await page.locator(".tcp-auth-card .switch").click();
-      const disable=page.locator("dialog[open]").getByRole("button",{name:"Disable authentication"});
-      await page.waitForSelector("dialog[open]");
-      if(await disable.count())await disable.click();
+      await page.route("http://local.test/api/config**",expireAuthOnce);
+      await page.locator('input[name="wifi_pass"]').fill("synthetic-unsaved-password");
+      assert(await page.locator("form.configuration-layout").evaluate(form=>form.checkValidity()),"the explicit write satisfies native field validation");
+      await page.getByRole("button",{name:enText["ntrip.save_connect"],exact:true}).click();
+      await page.getByRole("button",{name:enText["ui.guided_save_later"],exact:true}).click();
       await page.waitForFunction(()=>{const title=document.querySelector("dialog[open] #sheet-title");return title&&title.textContent==="Discard unsaved changes?";},null,{timeout:10000})
         .catch(()=>assert.fail("confirm: the user's write in the pause does not ask"));
       assert.strictEqual(expireAuth,0,"confirm: the write was answered with 401");
       await question("confirm");
       await page.locator("dialog[open]").getByRole("button",{name:enText["ui.sign_in_again"]}).click();
       await page.waitForURL(url=>new URL(url).searchParams.has("return"),{timeout:10000});
-      assert.strictEqual(new URL(page.url()).searchParams.get("return"),"/ui-v2#device/connections/internet","confirm: return target");
+      assert.strictEqual(new URL(page.url()).searchParams.get("return"),"/#device/connections/edit","confirm: return target");
       await page.waitForSelector(".readiness-hero");
       assert.deepStrictEqual(unloadPrompts,[],"confirm: no browser leave prompt");
-    }finally{page.off("dialog",onDialog);await page.unroute("http://local.test/api/ui/live",expireOnce);await page.unroute("http://local.test/api/tcp-auth").catch(()=>{});}
+    }finally{page.off("dialog",onDialog);await page.unroute("http://local.test/api/ui/live",expireOnce);await page.unroute("http://local.test/api/config**").catch(()=>{});}
     assert.deepStrictEqual(errors,[]);
     await browser.close();console.log("a11y-browser=ok");return;
   }
@@ -6474,22 +5541,24 @@ async function testStakeout(page,browser){
     const dictionaries=require(root+"/i18n.js"),de=dictionaries.v2de;
     // User data that equals a dictionary entry stays verbatim in German; the literals around it stay German.
     tracking.projects.push({id:"p3",name:"Log",line_count:0,point_count:0,created_at:700,updated_at:700});
-    mapLineName="Cancel";
-    lineWarnings=["line_has_no_horizontal_length"];
+    mockBoard.mapLineName="Cancel";
+    mockBoard.lineWarnings=["line_has_no_horizontal_length"];
     await page.evaluate(()=>localStorage.setItem("rtk-language","de"));
     await page.reload();
     await page.waitForSelector(".readiness-hero");
     await go(page,"projects",".project-list");
-    assert.deepStrictEqual(await page.locator(".project-title b").allInnerTexts(),["Project","Archive","Log"]);
-    assert.strictEqual(await page.locator(".project-title b",{hasText:/^Log$/}).count(),1,"project list shows the name Log verbatim");
+    assert.deepStrictEqual(await page.locator(".project-card b").allInnerTexts(),["Project","Archive","Log"]);
+    assert.strictEqual(await page.locator(".project-card b",{hasText:/^Log$/}).count(),1,"project list shows the name Log verbatim");
     await go(page,"projects/p1",".map-workspace");
     assert.deepStrictEqual(await page.locator(".line-row b").allInnerTexts(),["Cancel"],"line list shows the name Cancel verbatim");
-    await page.locator(".line-row").first().click();
-    await page.waitForSelector(".line-quality h3");
-    assert.strictEqual(await page.locator(".line-quality h3").innerText(),"Cancel");
-    assert.strictEqual(await page.locator(".line-quality .notice").first().innerText(),dictionaries.dictionaries.de["survey.line_has_no_horizontal_length"],"line warning is translated");
-    for(const [route,literals,ready="#app-main > *"] of [["status",["Satellites"]],["device/connections/access",["Encrypted pairing","NMEA over TCP","Web portal","Stream key","Rotate stream key","GNSS module","Direct web portal"],".label-grid"],["device/diagnostics/console",["Send"]]]){
+    await page.locator('[data-project-tab="lines"]').click();await page.locator(".line-row").first().click();
+    await page.waitForSelector("dialog.project-line-sheet[open] .notice");
+    assert.strictEqual(await page.locator("dialog.project-line-sheet[open] h2").innerText(),"Cancel");
+    assert.strictEqual(await page.locator("dialog.project-line-sheet[open] .notice").first().innerText(),dictionaries.dictionaries.de["survey.line_has_no_horizontal_length"],"line warning is translated");
+    await page.keyboard.press("Escape");await page.waitForSelector("dialog.project-line-sheet",{state:"detached"});
+    for(const [route,literals,ready="#app-main > *"] of [["status",["Satellites"]],["device/access",["NMEA over TCP","Device code","BLE pairing PIN","Stream key","Rotate stream key"],".stream-details .stream-key"],["device/diagnostics/console",["Send"]]]){
       await go(page,route,"#app-main > *");
+      if(route==="device/access")await openAccessDetails(page,ready);
       await page.waitForSelector(ready,{state:"attached"});
       const text=await page.locator("#app-main").evaluate(node=>node.textContent);
       for(const literal of literals)assert(text.includes(de[literal]),`${route}: ${literal} stays German`);
@@ -6499,32 +5568,28 @@ async function testStakeout(page,browser){
     // #24-UI Task 6: Maintenance and the expert pages of Diagnostics are German too.
     await go(page,"device/maintenance",".maintenance-layout");
     const maintenanceText=await page.locator(".maintenance-layout").innerText(),deDict=dictionaries.dictionaries.de;
-    for(const key of ["ui.guided_backup_kicker","ui.maintenance_backup_title","ui.guided_backup_help","ui.maintenance_secrets","ui.maintenance_survey_hint","ui.guided_backup_download","ui.guided_backup_restore","ui.maintenance_restart_title","ui.maintenance_restart_scope","ui.device_restart"])
+    for(const key of ["ui.maintenance_backup_title","maint.connections","maint.credentials","ui.rules_title","ui.method_title","ui.route_field_setup","ui.antenna_height_short","ui.frame_short","ui.reference_frame_epoch","maint.stakeout","maint.private","maint.excluded","maint.backup","ui.guided_backup_restore","ui.maintenance_restart_title","maint.restart_scope","maint.restart_reason","ui.device_restart"])
       assert(maintenanceText.includes(deDict[key]),`maintenance: ${key} is German`);
-    await go(page,"device/diagnostics",".diagnostic-links");
-    const expertText=await page.locator(".diagnostic-links").innerText();
-    for(const key of ["ui.route_rtcm","ui.route_log","ui.route_console","ui.expert_only"])assert(expertText.includes(deDict[key]),`diagnostics: ${key} is German`);
-    await go(page,"device/diagnostics/console",".command-panel");
-    assert.strictEqual(await page.locator('#app-main a.text-link[href="/#device/maintenance"]').innerText(),deDict["ui.console_restart_link"],"console: restart link is German");
+    await go(page,"device/diagnostics/field",".field-diagnostics-card");
+    assert.deepStrictEqual(await page.locator("[role=tab]").evaluateAll(tabs=>tabs.map(tab=>tab.firstElementChild.textContent)),[de["Log"],"RTCM",de["Field diagnostics"]],"diagnostic tabs are labelled in German; RTCM remains its technical abbreviation");
+    assert((await page.locator(".diagnostic-facts summary").innerText()).includes(deDict["diag.expert"]),"diagnostic expert details are labelled in German");
+    await go(page,"device/diagnostics/console",".module-console");
     // #24-UI: the old settings link lands on the display page; switching the language there changes the header button and the three areas.
-    await go(page,"device/settings",".settings-layout");
+    await go(page,"device/display",".settings-layout");
     assert.strictEqual(await page.evaluate(()=>location.hash),"#device/display");
     const deText=dictionaries.dictionaries.de,enText=dictionaries.dictionaries.en;
     const headerState=()=>page.evaluate(()=>{const button=document.querySelector("#sign-out");return{aria:button.getAttribute("aria-label"),title:button.title,label:button.querySelector(".header-action-label").textContent,nav:[...document.querySelectorAll("#mobile-nav a")].map(link=>link.querySelector("span:last-child").textContent).join(" · ")};});
-    assert.deepStrictEqual(await headerState(),{aria:deText["ui.sign_out"],title:deText["ui.sign_out"],label:deText["ui.sign_out"],nav:[deText["app.measure"],deText["app.projects"],deText["app.device"]].join(" · ")},"German header button and areas");
+    assert.deepStrictEqual(await headerState(),{aria:deText["ui.sign_out"],title:deText["ui.sign_out"],label:deText["ui.sign_out"],nav:[deText["shell.nav_field"],deText["app.projects"],deText["app.device"]].join(" · ")},"German header button and areas");
     assert.notStrictEqual(deText["ui.sign_out"],enText["ui.sign_out"],"the sign-out label is translated");
-    await page.getByRole("button",{name:"English"}).click();
+    await page.locator('[data-card="language"] [role="radio"]').filter({hasText:/^English$/}).click();
     await page.waitForFunction(()=>document.querySelector("#sign-out").getAttribute("aria-label")==="Sign out");
-    assert.deepStrictEqual(await headerState(),{aria:enText["ui.sign_out"],title:"Sign out",label:"Sign out",nav:"Measure · Projects · Device"},"English header button and areas");
+    assert.deepStrictEqual(await headerState(),{aria:enText["ui.sign_out"],title:"Sign out",label:"Sign out",nav:[enText["shell.nav_field"],enText["app.projects"],enText["app.device"]].join(" · ")},"English header button and areas");
     assert.strictEqual(await page.locator('.settings-layout [data-card="session"]').count(),0,"the session card is gone");
-    assert.strictEqual(await page.locator(".settings-layout > .muted").first().innerText(),enText["ui.display_scope"]);
-    assert.strictEqual(await page.locator('[data-card="measure-link"] a').getAttribute("href"),"/#measure/setup");
-    assert((await page.locator('[data-card="measure-link"]').innerText()).includes(enText["ui.moved_to_measure"]),"the measure-link card names the moved settings");
-    await page.getByRole("button",{name:"Deutsch"}).click();
+    assert.strictEqual(await page.locator(".settings-layout .display-note").innerText(),enText["display.scope_http"]+" "+enText["display.method_hint"]);
+    assert.strictEqual(await page.locator(".settings-layout .kit-callout").count(),0,"one sentence instead of callouts");
+    await page.locator('[data-card="language"] [role="radio"]').filter({hasText:/^Deutsch$/}).click();
     await page.waitForFunction(()=>document.querySelector("#sign-out").getAttribute("aria-label")==="Abmelden");
-    assert.strictEqual(await page.locator(".settings-layout > .muted").first().innerText(),deText["ui.display_scope"]);
-    await page.locator('[data-card="measure-link"] a').click();
-    await page.waitForSelector(".field-setup-layout");
+    assert.strictEqual(await page.locator(".settings-layout .display-note").innerText(),deText["display.scope_http"]+" "+deText["display.method_hint"]);
     // Part 2: remaining literals, attributes, plural, composed prose and templates that carry user data.
     const german=dictionaries.dictionaries,
       fill=(template,values)=>template.replace(/\{(\w+)\}/g,(_,key)=>values[key]);
@@ -6541,63 +5606,69 @@ async function testStakeout(page,browser){
     const scan=async context=>{const text=await screenText();assert.deepStrictEqual([...phrases].filter(phrase=>text.includes(phrase)),[],`${context}: English phrases on a German screen`);};
     // The checklist is always six open rows, labelled in German; the hero names the first server reason.
     live.current_quality.accepted=false;live.current_fix=Object.assign({},live.current_fix,{qual:1,fix_status_text:"GPS_FIX"});live.rtcm=Object.assign({},live.rtcm,{epoch_age_sec:null});
-    await openStatus(".condition");
+    await openStatus(".readiness-hero");await page.waitForSelector(".condition",{state:"attached"});
     assert.strictEqual(await page.locator(".condition").count(),6);
     assert.strictEqual(await page.locator("details.passed-conditions").count(),0);
-    assert.strictEqual(await page.locator('.condition[data-gate="corrections"] b').innerText(),german.de["ui.gate_row_corrections"]);
+    assert.strictEqual(await page.locator('.condition[data-gate="corrections"] b').textContent(),german.de["ui.gate_row_corrections"]);
     const firstReason=fixtureReasons(live.current_fix,live.current_quality.limits)[0];
-    assert.strictEqual(await page.locator(".hero-state p").innerText(),german.de["gate."+firstReason].replace("{fix}","GPS FIX"),"hero subtitle names the first server reason in German");
+    assert.strictEqual(await page.locator(".field-reason").innerText(),german.de["gate."+firstReason].replace("{fix}","GPS FIX"),"hero subtitle names the first server reason in German");
     live.current_quality.accepted=true;live.current_fix=Object.assign({},live.current_fix,{qual:4,fix_status_text:"RTK_FIXED",correction_age_sec:1.2});
     await openStatus();
     await scan("status");
     for(const name of ["Start line","Object point"]){
-      await page.locator(".field-actions button",{hasText:de[name]}).first().click();
+      await clickMeasureAction(page,name==="Object point"?german.de["measure.point"]:de[name]);
       await page.waitForSelector("dialog.action-sheet[open]");
       await scan(`${name} dialog`);
       if(name==="Start line")assert.strictEqual(await page.locator('dialog.action-sheet input[name="name"]').getAttribute("placeholder"),de["e.g. Water line 01"],"modal placeholder");
       await page.keyboard.press("Escape");
       await page.waitForFunction(()=>!document.querySelector("dialog.action-sheet"));
     }
-    for(const route of ["measure/setup","projects","projects/p1","device","device/diagnostics/rtcm","device/connections/access","device/diagnostics/log","device/settings","device/connections/internet","device/diagnostics","device/diagnostics/console","device/maintenance"]){
+    for(const route of ["measure/setup","projects","projects/p1","device","device/diagnostics/rtcm","device/access","device/diagnostics/log","device/display","device/connections/edit","device/diagnostics","device/diagnostics/console","device/maintenance"]){
       await settleRoute(route);
-      if(route==="projects/p1"){await page.locator(".point-row").first().click();await page.waitForSelector(".point-card");}
+      if(route==="device/access")await openAccessDetails(page,".label-grid");
+      if(route==="projects/p1"){await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").first().click();await page.waitForSelector(".point-card");}
       await scan(route);
     }
     // Attributes: each one is the German text of its literal.
-    for(const [route,selector,attribute,key] of [["device","nav.device-links","aria-label","Device functions"],["device/diagnostics/console",".command-input","aria-label","GNSS command"],["projects/p1",".map-panel select","aria-label","Filter object points"],["projects/p1","svg.survey-map","aria-label","Survey map with surveyed lines, object points and receiver position"],["device/diagnostics/log",".search-input","placeholder","Search log — e.g. WIFI"],["device/connections/internet",'input[name="wifi_pass"]',"placeholder","Leave empty to keep saved value"],["device/connections/internet",'textarea[name="wifi_networks"]',"placeholder","SSID or SSID:password, one network per line"]]){
+    await settleRoute("device/diagnostics/console");
+    assert.strictEqual(await page.getByLabel(de["GNSS command"],{exact:true}).count(),1,"console command input keeps its translated accessible label");
+    for(const [route,selector,attribute,key] of [["projects/p1",".map-panel select","aria-label","Filter object points"],["projects/p1","svg.survey-map","aria-label","Survey map with surveyed lines, object points and receiver position"],["device/diagnostics/log",".search-input","placeholder","Search log — e.g. WIFI"]]){
       await settleRoute(route);
       assert.strictEqual(await page.locator(selector).first().getAttribute(attribute),de[key],`${route} ${selector} ${attribute}`);
     }
+    // #119: the connections page takes its placeholders from the dictionary (kit word for a stored secret).
+    await settleRoute("device/connections/edit");
+    assert.deepStrictEqual([await page.locator('input[name="wifi_pass"]').getAttribute("placeholder"),await page.locator('textarea[name="wifi_networks"]').getAttribute("placeholder")],[german.de["kit.stored"],german.de["ntrip.networks_placeholder"]],"connections placeholders");
     await settleRoute("measure/setup");
     assert.strictEqual(await page.locator(".measurement-choice").getAttribute("aria-label"),german.de["ui.method_title"],"method choice label");
-    await settleRoute("device/connections/access");
+    await settleRoute("device/access");await openAccessDetails(page,".qr-graphic svg");
     assert.deepStrictEqual(await page.locator(".qr-graphic").evaluateAll(nodes=>nodes.map(node=>node.getAttribute("aria-label"))),[de["Portal QR code"],de["Wi-Fi QR code"]],"QR code labels");
+    assert((await page.locator(".label-sheet").textContent()).includes(de["Direct web portal"]),"label sheet in German");await closeSheet(page);
     // Line end: the template carries the raw line name, a translated count and the number.
     live.active_line={id:"l9",name:"Cancel",vertex_count:3,length_m:2.5,state:"recording",recording_sec:12};
     await openStatus();
-    await page.locator(".field-actions button",{hasText:de["Finish line"]}).first().click();
+    await page.locator('.field-actions [data-action="finish-line"]').click();
     await page.waitForSelector("dialog.action-sheet[open]");
-    assert.strictEqual(await page.locator("dialog.action-sheet p.muted").innerText(),fill(de["{name} · {points} · {length} m. Recording cannot be resumed after finishing."],{name:"Cancel",points:`3 ${de["line points"]}`,length:"2,5"}),"line end description");
+    assert.strictEqual(await page.locator("dialog.action-sheet .kit-sheet-content>p").innerText(),fill(de["{name} · {points} · {length} m. Recording cannot be resumed after finishing."],{name:"Cancel",points:`3 ${de["line points"]}`,length:"2,5"}),"line end description");
+    await scan("Finish line dialog");
     await page.keyboard.press("Escape");
     await page.waitForFunction(()=>!document.querySelector("dialog.action-sheet"));
-    // Undo: the template names the kind of point and keeps the label.
-    live.active_line=null;live.undo_candidate={kind:"asset",label:"Valve 1"};
-    await openStatus();
-    await page.locator(".field-actions button",{hasText:de["Undo last point"]}).first().click();
-    await page.waitForSelector("dialog.action-sheet[open]");
-    assert.strictEqual(await page.locator("dialog.action-sheet p.muted").innerText(),fill(de["Remove object point “{label}”?"],{label:"Valve 1"}),"undo description");
-    await page.keyboard.press("Escape");
-    await page.waitForFunction(()=>!document.querySelector("dialog.action-sheet"));
-    live.undo_candidate={kind:"vertex",label:"V-3"};
-    await openStatus();
-    await page.locator(".field-actions button",{hasText:de["Undo last point"]}).first().click();
-    await page.waitForSelector("dialog.action-sheet[open]");
-    assert.strictEqual(await page.locator("dialog.action-sheet p.muted").innerText(),fill(de["Remove line point “{label}”?"],{label:"V-3"}),"undo description for a line point");
-    await page.keyboard.press("Escape");
-    await page.waitForFunction(()=>!document.querySelector("dialog.action-sheet"));
+    // Undo (#112 B3): the last point card names the kind of point, keeps the label and carries its own Undo (immediate, no
+    // dialog; the dialog of the stale fallback is covered by the feedback suite).
+    live.active_line=null;
+    for(const [candidate,kind] of [[{kind:"asset",label:"Valve 1"},de["Object point"]],[{kind:"vertex",label:"V-3"},german.de["measure.line_point"]]]){
+      live.undo_candidate=candidate;
+      await openStatus();
+      const card=page.locator("[data-field-last]");
+      await card.waitFor({state:"visible"});
+      assert.strictEqual(await card.locator(".field-last-row b").first().innerText(),candidate.label,"last point label");
+      assert.strictEqual(await card.locator(".field-last-row p").first().innerText(),kind,"last point kind in German");
+      assert.strictEqual(await card.locator("button[data-feedback-write]").innerText(),german.de["ui.undo_point"],"card Undo in German");
+      await scan("Last point card "+candidate.kind);
+    }
     delete live.undo_candidate;
     // Name check in the object point dialog.
-    await page.locator(".field-actions button",{hasText:de["Object point"]}).first().click();
+    await page.locator('.field-actions [data-action="object-point"]').click();
     await page.waitForSelector("dialog.asset-sheet[open]");
     const nameInput=page.locator('dialog.asset-sheet input[name="name"]'),nameHint=page.locator('dialog.asset-sheet input[name="name"] + small');
     assert.strictEqual(await nameInput.getAttribute("placeholder"),de["Optional"]);
@@ -6615,8 +5686,10 @@ async function testStakeout(page,browser){
     assert.strictEqual(await page.locator(".control-list .data-row span").first().innerText(),fill(de["Control · {name}"],{name:"C1"}),"control row");
     // Toasts that carry a project name come from a translated template.
     await settleRoute("projects");
-    await page.locator(".project-card-wrap",{has:page.locator(".project-title b",{hasText:/^Log$/})}).getByRole("button",{name:de["Delete empty project"]}).click();
-    await page.waitForSelector("dialog.action-sheet[open]");
+    await page.locator('[data-project-menu="p3"]').click();
+    await page.locator('dialog.project-menu-sheet[open] [data-project-action="delete"]').click();
+    await page.waitForSelector("dialog.action-sheet[open]:not(.project-menu-sheet)");
+    await scan("Delete project dialog");
     await page.locator('dialog.action-sheet input[name="confirm"]').fill("Log");
     await page.locator("dialog.action-sheet").getByRole("button",{name:de["Delete project"]}).click();
     await page.waitForSelector(".feedback-item .feedback-text");
@@ -6625,28 +5698,32 @@ async function testStakeout(page,browser){
     // while the exact coordinates and the position line keep their locale independent form.
     live.active_line=null;
     await openStatus();
-    await page.waitForFunction(()=>/0,200 m/.test(document.querySelector(".readiness-hero")?.innerText||""));
+    await page.waitForFunction(()=>document.querySelector(".readiness-hero .kit-metric b")?.textContent==="0,200");
     const numberScan=async context=>{
-      const leaks=await page.evaluate(()=>[...document.querySelectorAll(".readiness-hero, .conditions, #live-state, .recording-capacity, .measurement-sheet")]
-        .flatMap(root=>[root,...root.querySelectorAll("*")].filter(node=>!node.closest(".gate-softened")&&node.childElementCount===0).map(node=>node.textContent))
+      const leaks=await page.evaluate(()=>[...document.querySelectorAll(".readiness-hero, .conditions, #live-state, [data-field-capacity], .measurement-sheet")]
+        .flatMap(root=>[root,...root.querySelectorAll("*")].filter(node=>!node.closest(".gate-softened")&&!node.closest("[data-field-position]")&&node.childElementCount===0).map(node=>node.textContent))
         .filter(value=>/\d\.\d+\s?(m|s)\b/.test(value)));
       assert.deepStrictEqual(leaks,[],`${context}: English decimal mark in a measurement area`);
     };
     await numberScan("status");
-    assert(/0,200 m/.test(await page.locator(".readiness-hero").innerText()),"hero metric shows 0,200 m");
-    assert(/\b100\.000 m\b/.test(await page.locator('[data-context="position"]').innerText()),"position line keeps 100.000 m");
+    assert.strictEqual(await page.locator(".readiness-hero .kit-metric b").first().innerText(),"0,200","native horizontal value uses the German decimal comma");
+    assert.strictEqual(await page.locator(".readiness-hero .kit-metric>span").first().innerText(),"H 1σ (m)","native metric retains the metre unit in its label");
+    assert.deepStrictEqual(await page.locator(".readiness-hero .kit-metric b").evaluateAll(nodes=>nodes.map(node=>node.textContent).filter(value=>/\d\.\d/.test(value))),[],"all native metric numbers use German decimal marks");
+    // #112 B1 (plan b, R-9 Q7): fixedText is gone; the altitude of the position line follows the language (fmt).
+    assert(/\b100,000 m\b/.test(await page.locator("[data-field-position]").textContent()),"position line shows the altitude as 100,000 m");
     await settleRoute("device/diagnostics/rtcm");
     await numberScan("device/diagnostics/rtcm");
     await settleRoute("projects/p1");
-    await page.locator(".point-row").first().click();
+    await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").first().click();
     await page.waitForSelector(".point-card");
     const pointText=await page.locator(".point-card").innerText();
-    assert(pointText.includes("50.00000000")&&pointText.includes("8.00000000"),"point detail keeps the exact coordinates");
+    // #117 unit 2 (hand-over from #111): every digit stays, with the German decimal mark on a German page.
+    assert(pointText.includes("50,00000000")&&pointText.includes("8,00000000")&&!/\d\.\d{3,}/.test(pointText),"point detail keeps the exact coordinates, with the German decimal mark: "+pointText);
     // Part 3: a rejected device code on the German login page shows the German error and unlocks the form again.
     const {login,errors:loginErrors}=await openLoginPage(browser,{lang:"de"});
     await login.locator("#v2-device-code").fill("WRONG");
     await login.locator("button[type=submit]").click();
-    await login.waitForFunction(text=>document.querySelector("#v2-login-state").textContent===text,de["Sign-in failed"]);
+    await login.waitForFunction(text=>document.querySelector("#v2-login-state.notice.critical")?.textContent===text,german.de["login.wrong"]);
     assert.strictEqual(await login.locator("button[type=submit]").isDisabled(),false,"submit unlocks after a rejected code");
     assert.deepStrictEqual(loginErrors,[]);
     await login.close();
@@ -6658,31 +5735,43 @@ async function testStakeout(page,browser){
     const version=/ASSET_VERSION\s*=\s*"([^"]+)"/.exec(fs.readFileSync(root+"/assets.py","utf8"))[1];
     assert.notStrictEqual(version,"15.1.0");
     const hotspot=()=>page.locator(".label-card").filter({has:page.locator("h2",{hasText:"Device hotspot"})});
-    // #24-UI: the old label link is an alias of the access group on Connections.
-    await go(page,"device/label",".label-grid");
-    assert.strictEqual(await page.evaluate(()=>location.hash),"#device/connections/access");
-    assert.strictEqual(await page.locator('.connection-group[data-group="access"] .label-grid').count(),1,"QR codes in the access group");
+    // #118 E2 (R-119 Q11): the old label link lands in the access section; the label with its QR codes is a sheet opened from there.
+    const labelSheet=async()=>{await page.waitForSelector('.device-page[data-ready="true"]');await page.locator('[data-section="access"]').getByRole("button",{name:await page.evaluate(()=>RtkI18n.t("device.label_sheet"))}).click();await page.waitForSelector(".label-sheet .label-grid");};
+    await go(page,"device/access",'.device-page[data-ready="true"]');await labelSheet();
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#device/access");
+    assert.strictEqual(await page.locator('dialog.label-sheet[open] .label-grid').count(),1,"QR codes in the label sheet");
     const card=hotspot();
     assert((await card.innerText()).includes("RTK-1A2B-SETUP"),"hotspot card shows the SSID from wifi_qr");
     assert.strictEqual(await card.locator(".qr-graphic svg").count(),1,"hotspot QR is drawn");
-    const text=await page.locator('.connection-group[data-group="access"]').innerText();
+    assert.strictEqual(await page.locator("dialog.label-sheet .sheet-actions button").filter({hasText:await page.evaluate(()=>RtkI18n.t("device.print"))}).isDisabled(),false,"print with both QR codes");
+    const text=await page.locator('.label-sheet').innerText();
+    assert(!text.includes("CODE"),"the device code is not shown as text on the label");
     assert(!text.includes("PASS")&&!text.includes("WORD"),"password never appears as text");
     assert(!(await page.locator("#app-main").textContent()).includes("WORD"),"password never appears on the page");
     assert.strictEqual(await page.locator(`script[src="/qr.js?v=${version}"]`).count(),1);
-    labelWifiQr="WIFI:T:WPA;S:;P:;;";
+    // Close first: a reload on the sheet's own history entry keeps its rtkSheet tag, and the canonical hash adds no clean entry.
+    await closeSheet(page);
+    mockBoard.labelWifiQr="WIFI:T:WPA;S:;P:;;";
     await page.reload();
-    await go(page,"device/connections/access",".label-grid");
+    await go(page,"device/access",'.device-page[data-ready="true"]');await labelSheet();
     const empty=hotspot();
     assert.strictEqual(await empty.locator(".qr-graphic svg").count(),0,"no QR from an empty SSID");
     assert.strictEqual(await empty.locator(".notice.warn").count(),1);
     assert.strictEqual(await page.locator(".label-grid .qr-graphic svg").count(),1,"portal QR only");
-    labelWifiQr="WIFI:T:WPA;S:RTK-1A2B-SETUP;P:PASS\\;WORD;;";
+    // Print waits for both QR codes (S40 §3.1): without the hotspot QR it stays disabled and says why.
+    const print=page.locator("dialog.label-sheet .sheet-actions button").filter({hasText:await page.evaluate(()=>RtkI18n.t("device.print"))});
+    assert.strictEqual(await print.isDisabled(),true,"print stays disabled without the hotspot QR");
+    assert((await print.innerText()).includes(await page.evaluate(()=>RtkI18n.t("ui.hotspot_unconfigured"))),"the missing hotspot is the visible reason");
+    mockBoard.labelWifiQr="WIFI:T:WPA;S:RTK-1A2B-SETUP;P:PASS\\;WORD;;";
+    await closeSheet(page);await page.waitForFunction(()=>!document.querySelector("dialog.label-sheet"));
     await testConnections(page);
     assert.deepStrictEqual(errors,[]);
     await browser.close();console.log("label-browser=ok");return;
   }
   if(process.argv.includes("--log-only")){
     const errors=[];page.on("pageerror",error=>errors.push(error.message));
+    // #71 retained-log counts are part of /status; this INFO-only fixture reports its actual retained rows.
+    await page.route("http://local.test/status",route=>route.fulfill({contentType:"application/json",body:JSON.stringify({...status,log_counts:{total:mockBoard.logAll.length,error:0,warn:0}})}));
     // The header badge is the only place a connection state shows: record every text it had and every error form.
     await page.evaluate(()=>{
       window.__badge=[];window.__liveErrors=0;
@@ -6690,24 +5779,24 @@ async function testStakeout(page,browser){
       new MutationObserver(()=>{window.__badge.push(badge.textContent);if(badge.classList.contains("error"))window.__liveErrors+=1;}).observe(badge,{attributes:true,childList:true,subtree:true,characterData:true});
     });
     const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    const idle=async()=>{while(logInFlight>0)await page.waitForTimeout(20);};
+    const idle=async()=>{while(mockBoard.logInFlight>0)await page.waitForTimeout(20);};
     // One manual refresh: the click, the answer from the fixture and a short pause for the DOM update.
     const refreshOnce=async()=>{
-      const before=logRequests;
+      const before=mockBoard.logRequests;
       await page.getByRole("button",{name:"Load now"}).click();
-      while(logRequests===before)await page.waitForTimeout(20);
+      while(mockBoard.logRequests===before)await page.waitForTimeout(20);
       await idle();
       await page.waitForTimeout(150);
       await settle();
     };
     const setAuto=async on=>{
-      const button=page.locator(".log-actions button").first();
-      if((await button.getAttribute("aria-pressed"))!==String(on))await button.click();
+      const button=page.locator(".log-head [role=switch]");
+      if((await button.getAttribute("aria-checked"))!==String(on))await button.click();
     };
     const gap=()=>page.evaluate(()=>{const box=document.querySelector(".log-console");return box.scrollHeight-box.scrollTop-box.clientHeight;});
     const entryCount=()=>page.locator(".log-entry").count();
     const domMessages=()=>page.evaluate(()=>[...document.querySelectorAll(".log-entry code")].map(node=>node.textContent));
-    const ringMessages=()=>logAll.slice(-1000).map(item=>item.message);
+    const ringMessages=()=>mockBoard.logAll.slice(-1000).map(item=>item.message);
     // First entry whose bottom edge lies below the top of the console, with its offset to the console.
     const topEntry=()=>page.evaluate(()=>{
       const box=document.querySelector(".log-console").getBoundingClientRect();
@@ -6718,19 +5807,26 @@ async function testStakeout(page,browser){
       await page.evaluate(([f,px])=>{const box=document.querySelector(".log-console");box.scrollTop=px!=null?px:(box.scrollHeight-box.clientHeight)*f;},[fraction,pixels]);
       await settle();
     };
+    const logDownloads=[];page.on("download",download=>logDownloads.push(download));
     const exportLines=async()=>{
-      const download=page.waitForEvent("download");
-      await page.getByRole("button",{name:"Share filtered"}).click();
-      return fs.readFileSync(await (await download).path(),"utf8").split("\n").filter(line=>line.length>0);
+      const before=logDownloads.length;
+      await page.getByRole("button",{name:"Download filtered",exact:true}).click();
+      const dialog=page.getByRole("dialog");await dialog.waitFor();
+      assert((await dialog.innerText()).includes("rtk-log-filtered.txt"),"confirmation names the actual filtered file");
+      assert.strictEqual(logDownloads.length,before,"no file downloads before confirmation");
+      const [download]=await Promise.all([page.waitForEvent("download"),dialog.getByRole("button",{name:"Download",exact:true}).click()]);
+      await dialog.waitFor({state:"detached"});
+      assert.strictEqual(logDownloads.length,before+1,"one download per confirmation");
+      return fs.readFileSync(await download.path(),"utf8").split("\n").filter(line=>line.length>0);
     };
-    const counterText=()=>page.locator(".log-tools > b").innerText();
+    const counterText=()=>page.locator(".diag-log-count").innerText();
     const assertRing=async context=>{
       const ring=ringMessages();
       assert.deepStrictEqual(await domMessages(),ring,`${context}: displayed entries equal the ring`);
       assert(ring.length<=1000,`${context}: ring bounded`);
       assert((await counterText()).startsWith(`${ring.length} / `),`${context}: counter ${await counterText()}`);
     };
-    logAll=[];logInitial=200;
+    mockBoard.logAll=[];mockBoard.logInitial=200;
     await go(page,"device/diagnostics/log",".log-console");
     await setAuto(false);
 
@@ -6738,11 +5834,11 @@ async function testStakeout(page,browser){
     await scrollTo(1);
     assert(await gap()<=2,"starts at the bottom");
     const bottomBefore=await page.evaluate(()=>document.querySelector(".log-console").scrollTop);
-    logBurst=3;
+    mockBoard.logBurst=3;
     await refreshOnce();await refreshOnce();
     assert(await gap()<=2,"still at the bottom");
     assert((await page.evaluate(()=>document.querySelector(".log-console").scrollTop))>bottomBefore,"scrolled further down");
-    assert.strictEqual((await domMessages()).at(-1),"entry "+(logAll.length-1),"last node is the newest entry");
+    assert.strictEqual((await domMessages()).at(-1),"entry "+(mockBoard.logAll.length-1),"last node is the newest entry");
 
     // 2. Existing nodes survive an append.
     await scrollTo(0.5);
@@ -6764,7 +5860,7 @@ async function testStakeout(page,browser){
     assert(Math.abs(heldAfter.top-held.top)<=2,`position held (${held.top} -> ${heldAfter.top})`);
 
     // 4. Overflow with the anchor staying in the ring: entries above the viewport fall out.
-    logBurst=900-logAll.length;
+    mockBoard.logBurst=900-mockBoard.logAll.length;
     await refreshOnce();
     assert.strictEqual(await entryCount(),900,"ring filled to 900");
     await scrollTo(0.6);
@@ -6774,7 +5870,7 @@ async function testStakeout(page,browser){
       const box=document.querySelector(".log-console").getBoundingClientRect();
       [...document.querySelectorAll(".log-entry")].find(item=>item.getBoundingClientRect().bottom>box.top).dataset.probe="2";
     });
-    logBurst=150;
+    mockBoard.logBurst=150;
     await refreshOnce();
     await settle();
     const anchorAfter=await topEntry();
@@ -6787,7 +5883,7 @@ async function testStakeout(page,browser){
 
     // 4b. The anchor itself is evicted: the first remaining entry takes its place.
     await scrollTo(0,60);
-    logBurst=300;
+    mockBoard.logBurst=300;
     await refreshOnce();
     await settle();
     const evicted=await page.evaluate(()=>{
@@ -6809,7 +5905,7 @@ async function testStakeout(page,browser){
       window.__added=0;
       new MutationObserver(records=>records.forEach(record=>record.addedNodes.forEach(node=>{if(node.classList&&node.classList.contains("log-entry"))window.__added+=1;}))).observe(document.querySelector(".log-console"),{childList:true});
     });
-    logBurst=1500;
+    mockBoard.logBurst=1500;
     await refreshOnce();
     assert.strictEqual(await page.evaluate(()=>window.__added),1000,"1500 new entries create only 1000 nodes");
     await assertRing("big batch");
@@ -6817,68 +5913,95 @@ async function testStakeout(page,browser){
     assert.deepStrictEqual(bigLines.map(line=>line.replace(/^.*SYS /,"")),ringMessages(),"export equals ring after a big batch");
 
     // 6. A filter hides new entries and the export follows the filter.
-    await page.getByRole("button",{name:"Error",exact:true}).click();
+    await page.getByRole("button",{name:/^Error \d+$/}).click();
     assert.strictEqual(await entryCount(),0,"no ERROR entries");
-    logBurst=5;
+    mockBoard.logBurst=5;
     await refreshOnce();
     assert.strictEqual(await entryCount(),0,"new INFO entries get no nodes under the ERROR filter");
     assert((await counterText()).startsWith("0 / "),"counter under filter");
     assert.deepStrictEqual(await exportLines(),[],"export is filtered");
-    await page.getByRole("button",{name:"All",exact:true}).click();
+    await page.getByRole("button",{name:/^All \d+$/}).click();
     await assertRing("filter reset");
 
     // 7. The timer and "Load now" share one request in flight.
     await setAuto(true);
-    logBurst=0;logDelay=3000;logMaxInFlight=0;
-    const requestsBefore=logRequests;
+    mockBoard.logBurst=0;mockBoard.logDelay=3000;mockBoard.logMaxInFlight=0;
+    const requestsBefore=mockBoard.logRequests;
     await page.waitForTimeout(500);
     await page.getByRole("button",{name:"Load now"}).click();
     await page.waitForTimeout(3000);
     await page.getByRole("button",{name:"Load now"}).click();
     await page.waitForTimeout(3500);
-    assert.strictEqual(logMaxInFlight,1,"never two log requests at once");
-    assert(logRequests-requestsBefore>=2,"requests continue after the first answer");
-    logDelay=0;
+    assert.strictEqual(mockBoard.logMaxInFlight,1,"never two log requests at once");
+    assert(mockBoard.logRequests-requestsBefore>=2,"requests continue after the first answer");
+    mockBoard.logDelay=0;
     await setAuto(false);
     await idle();
 
     // 8. A late answer after navigating away changes nothing, not even the connection state.
-    logDelay=3000;
+    mockBoard.logDelay=3000;
     await page.evaluate(()=>{window.__badge.length=0;window.__liveErrors=0;});
     await page.getByRole("button",{name:"Load now"}).click();
-    await go(page,"device",".device-links");
+    await go(page,"device",".device-overview");
     await page.waitForTimeout(4500);
     const lateState=await page.evaluate(()=>({badge:window.__badge.filter(text=>/Log update/.test(text)),liveErrors:window.__liveErrors,entries:document.querySelectorAll(".log-entry").length}));
     assert.deepStrictEqual(lateState.badge,[],"no log connection state after navigation");
     assert.strictEqual(lateState.liveErrors,0,"badge never showed an error");
     assert.strictEqual(lateState.entries,0,"no log entries on the device page");
-    logDelay=0;
+    mockBoard.logDelay=0;
     await idle();
 
-    // 9. Failure shows the error state, the next timer tick recovers.
+    // 9. A failed log read is page content, not the device link (S1 fix wave A2): the pill stays connected; the next tick recovers.
     await go(page,"device/diagnostics/log",".log-console");
+    // The device page of step 8 polls no live frame, and "Load now" during a read now queues one more (R-228), so the last frame
+    // can already be old here: count from the first live frame this page receives.
+    await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/ui/live",{timeout:8000});await settle();
     await page.evaluate(()=>{window.__badge.length=0;window.__liveErrors=0;});
-    failLog=true;
-    await page.waitForFunction(()=>window.__liveErrors>0&&window.__badge.some(text=>/Log update failed/.test(text)),null,{timeout:8000});
-    const countFailed=await entryCount();
-    failLog=false;logBurst=2;
+    const failedReads=mockBoard.logRequests;mockBoard.failLog=true;
+    for(const until=Date.now()+8000;mockBoard.logRequests<=failedReads&&Date.now()<until;)await page.waitForTimeout(50);
+    assert(mockBoard.logRequests>failedReads,"a log read failed");await settle();
+    assert.deepStrictEqual(await page.evaluate(()=>[window.__liveErrors,window.__badge.filter(text=>/Log update failed/.test(text)).length]),[0,0],"a failed log read never disconnects the pill");
+    // R-58 item 3: the page itself says the log is not current, once (a status region), with a retry; recovery removes it.
+    const logD=require(root+"/i18n.js").dictionaries.en,failure=page.locator('.log-layout [role="status"] .kit-callout');
+    await failure.waitFor({state:"visible",timeout:3000});
+    assert.strictEqual((await failure.innerText()).includes(logD["diag.log_failed"]),true,"the failed refresh is named on the page");
+    // R-63 item 5: at least two more automatic failures happened, still one notice.
+    const failedAgain=mockBoard.logRequests;for(const until=Date.now()+12000;mockBoard.logRequests<=failedAgain+1&&Date.now()<until;)await page.waitForTimeout(50);
+    assert(mockBoard.logRequests>=failedAgain+2,"two more automatic reads failed: "+(mockBoard.logRequests-failedAgain));
+    assert.strictEqual(await page.locator('.log-layout [role="status"] .kit-callout').count(),1,"repeated failures keep one notice");
+    // Automatic refresh paused: only the retry can read the log again and clear the notice.
+    await setAuto(false);await idle();
+    const countFailed=await entryCount(),paused=mockBoard.logRequests;
+    // A complete 5-s poll tick (LOG_POLL_MS) passes while paused, wherever the timer stood (this suite runs on the real clock).
+    await page.waitForTimeout(5600);assert.strictEqual(mockBoard.logRequests,paused,"no automatic read while paused");
+    assert.strictEqual(await failure.isVisible(),true,"the notice stays without a successful read");
+    mockBoard.failLog=false;mockBoard.logBurst=2;
+    await failure.getByRole("button",{name:logD["diag.log_retry"],exact:true}).click();
     await page.waitForFunction(count=>document.querySelectorAll(".log-entry").length>=count+2,countFailed,{timeout:8000});
-    logBurst=0;
-    assert.strictEqual(await entryCount(),countFailed+2,"two entries appended after recovery");
+    mockBoard.logBurst=0;
+    assert.strictEqual(mockBoard.logRequests,paused+1,"the retry made the one read");
+    assert.strictEqual(await entryCount(),countFailed+2,"two entries appended after the retry");
+    assert.strictEqual(await failure.isVisible(),false,"the retry's recovery clears the notice");
+    // R-63 item 4: leaving the page disposes the notice explicitly (hidden), not only by replacing the page.
+    mockBoard.failLog=true;await setAuto(true);await failure.waitFor({state:"visible",timeout:6000});
+    const notice=await failure.elementHandle();mockBoard.failLog=false;
+    await go(page,"device",".device-overview");
+    assert.strictEqual(await notice.evaluate(node=>node.hidden),true,"route disposal hides the notice");
+    await go(page,"device/diagnostics/log",".log-console");
     await page.waitForFunction(()=>!document.querySelector("#live-state").classList.contains("error"),null,{timeout:8000});
     await setAuto(false);
     await idle();
 
     // 10. A new generation replaces the list and scrolls to the end.
     await scrollTo(0,0);
-    logGeneration=1;logBurst=4;
+    mockBoard.logGeneration=1;mockBoard.logBurst=4;
     await refreshOnce();
-    logBurst=0;
+    mockBoard.logBurst=0;
     assert.deepStrictEqual(await domMessages(),["entry 0","entry 1","entry 2","entry 3"],"only the new generation is shown");
     assert(await gap()<=2,"scrolled to the end");
     assert.deepStrictEqual((await exportLines()).map(line=>line.replace(/^.*SYS /,"")),["entry 0","entry 1","entry 2","entry 3"],"export equals the new generation");
 
-    assert.strictEqual(logMaxInFlight,1,"never two log requests at once (whole run)");
+    assert.strictEqual(mockBoard.logMaxInFlight,1,"never two log requests at once (whole run)");
     assert.deepStrictEqual(errors,[]);
     await browser.close();console.log("log-browser=ok");return;
   }
@@ -6893,7 +6016,7 @@ async function testStakeout(page,browser){
     for(const text of [H30,H60])assert(text in i18n.v2de,"hint text comes from the localText source: "+text);
     const waitFor=async(check,message,timeout=15000)=>{const end=Date.now()+timeout;while(!check()){if(Date.now()>end)assert.fail(message);await page.waitForTimeout(50);}};
     // n answered polls (one every 2 s on Measure), then a short pause so the page has rendered the last one.
-    const answered=async(count,label)=>{const start=liveAnswered;await waitFor(()=>liveAnswered>=start+count,`${label}: ${count} answered live poll(s)`,5000+count*3000);await page.waitForTimeout(300);};
+    const answered=async(count,label)=>{const start=mockBoard.liveAnswered;await waitFor(()=>mockBoard.liveAnswered>=start+count,`${label}: ${count} answered live poll(s)`,5000+count*3000);await page.waitForTimeout(300);};
     const saved={fix:structuredClone(live.current_fix),accepted:live.current_quality.accepted,line:live.active_line,project:structuredClone(live.active_project),
       progress:structuredClone(live.measurement_progress),streak:structuredClone(live.quality_streak)};
     const BAR=".field-actions > button";
@@ -6901,13 +6024,13 @@ async function testStakeout(page,browser){
     const marks=selector=>page.evaluate(selector=>({kept:window.__marked.every(node=>node.isConnected),same:window.__marked.length===document.querySelectorAll(selector).length,
       count:window.__marked.length,focus:document.activeElement?document.activeElement.__probe??null:null}),selector);
     const assertMarked=async(selector,label)=>{const state=await marks(selector);assert(state.count>0&&state.kept&&state.same,`${label}: the marked buttons are still the page's buttons ${JSON.stringify(state)}`);return state;};
-    const barState=()=>page.evaluate(()=>[...document.querySelectorAll(".field-actions button")].map(button=>({text:button.textContent,disabled:button.disabled,
+    const barState=()=>page.evaluate(()=>[...document.querySelectorAll(".field-actions button,#shell-capture button")].map(button=>({text:button.textContent,disabled:button.disabled,
       cancel:button.hasAttribute("data-measurement-cancel"),dismiss:button.hasAttribute("data-feedback-dismiss"),danger:button.classList.contains("danger"),top:button.parentElement.classList.contains("field-actions")})));
-    const focusedText=()=>page.evaluate(()=>{const node=document.activeElement;return node&&node.closest(".field-actions")?node.textContent:null;});
+    const focusedAction=selector=>page.locator(selector).evaluate(node=>node===document.activeElement);
     // Keyboard focus: Tab from the top of the page until the named button of the action bar has the focus.
-    const tabTo=async(text,label)=>{await page.evaluate(()=>{document.activeElement&&document.activeElement.blur();scrollTo(0,0);});
-      for(let step=0;step<80;step+=1){if(await focusedText()===text)return;await page.keyboard.press("Tab");}assert.fail(`${label}: "${text}" not reachable with Tab`);};
-    const ready=()=>page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Add line point"&&!node.disabled),null,{timeout:15000});
+    const tabTo=async(selector,label)=>{await page.evaluate(()=>{document.activeElement&&document.activeElement.blur();scrollTo(0,0);});
+      for(let step=0;step<80;step+=1){if(await focusedAction(selector))return;await page.keyboard.press("Tab");}assert.fail(`${label}: ${selector} not reachable with Tab`);};
+    const ready=()=>page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.dataset.action==="add-vertex"&&!node.disabled),null,{timeout:15000});
     const step=async(name,run)=>{console.log("router-cache: "+name);try{await run();}catch(error){failures.push(`${name}: ${error.message}`);console.log(`router-cache: FAILED ${name}: ${error.message}`);}};
     try{
       live.current_fix=Object.assign({},saved.fix,{qual:4,fix_status_text:"RTK_FIXED",stale:false,fix_seq:1});
@@ -6915,13 +6038,13 @@ async function testStakeout(page,browser){
       live.active_project={id:"p1",name:"Project",line_count:1,point_count:1};
       live.active_line={id:"l7",name:"Line R",state:"recording",recording_mode:"survey",vertex_count:3,length_m:4.2,recording_sec:30};
       live.measurement_progress={active:false,collected:0,total:5};
-      liveVary=true;
+      mockBoard.liveVary=true;
       await page.setViewportSize({width:360,height:800});
       await setLanguage(page,"en");
       await ready();
       await step("(a) identity and focus over 10 polls, 360 EN",async()=>{
         await markBar(".field-actions button");
-        await tabTo("Object point","(a)");
+        await tabTo('.field-actions>[data-action="object-point"]',"(a)");
         const focus=await page.evaluate(()=>document.activeElement.__probe);
         await answered(10,"(a)");
         const state=await assertMarked(".field-actions button","(a)");
@@ -6930,7 +6053,8 @@ async function testStakeout(page,browser){
       for(const [lang,width] of [["en",360],["de",360],["en",1280]])await step(`(b) layout shift over 10 polls, ${width} ${lang.toUpperCase()}`,async()=>{
         await page.setViewportSize({width,height:800});
         await setLanguage(page,lang);
-        await page.waitForFunction(()=>document.querySelectorAll(".field-actions > button").length===5);
+        // #112 B3: four bar actions while recording (Undo moved to the last point card).
+        await page.waitForFunction(()=>document.querySelectorAll(".field-actions > button").length===4);
         await page.waitForTimeout(2000);
         await page.evaluate(()=>{window.__cls=0;});
         await answered(10,"(b)");
@@ -6942,9 +6066,9 @@ async function testStakeout(page,browser){
       await setLanguage(page,"en");
       await ready();
       await step("(c) a running capture locks the bar, the answer frees the same buttons",async()=>{
-        captureState={epoch:"a1b2c3d4",stack:[],order:40};actionAnswers={add_asset:{delay:6000}};
+        mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};mockBoard.actionAnswers={add_asset:{delay:6000}};
         await markBar(BAR);
-        await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent==="Object point").click());
+        await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].find(node=>node.dataset.action==="object-point").click());
         await page.locator("dialog.asset-sheet").waitFor();
         await page.locator("dialog.asset-sheet").getByRole("button",{name:"Save point"}).click();
         // Live polls pause while the own measurement runs; the progress poll answers instead.
@@ -6955,13 +6079,13 @@ async function testStakeout(page,browser){
           const open=(await barState()).filter(button=>!button.cancel&&!button.dismiss&&!button.disabled);
           assert.deepStrictEqual(open,[],`(c) progress answer ${n}: every button but cancel and dismiss is locked`);
         }
-        await page.waitForSelector('.field-actions .capture-strip .feedback-item.ok',{timeout:15000});
+        await page.waitForSelector('#shell-capture .feedback-item.ok',{timeout:15000});
         await answered(1,"(c) after the answer");
         const top=(await barState()).filter(button=>button.top);
         assert(top.length>0&&top.every(button=>!button.disabled),`(c) free again after one answered poll ${JSON.stringify(top)}`);
         await assertMarked(BAR,"(c)");
       });
-      captureState=null;actionAnswers={};
+      mockBoard.captureState=null;mockBoard.actionAnswers={};
       await step("(d) a lost connection locks the bar, the next answer frees the same buttons",async()=>{
         await ready();
         await markBar(BAR);
@@ -6971,13 +6095,16 @@ async function testStakeout(page,browser){
           await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("stale-critical"),null,{timeout:15000});
           const top=(await barState()).filter(button=>button.top);
           assert(top.length>0&&top.every(button=>button.disabled),`(d) every action is locked while the link is lost ${JSON.stringify(top)}`);
-          assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(),en["ui.live_lost_action"],"(d) the loss reason is shown");
-        }finally{releaseLive();}
+          // #112 B1: every locked button names the loss itself.
+          const lostReasons=await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].map(button=>{const reason=button.querySelector(".kit-reason");return reason&&!reason.hidden?reason.textContent:null;}));
+          assert(lostReasons.length>0&&lostReasons.every(text=>text===en["measure.locked"].replace("{reason}",en["ui.link_lost"])),"(d) the loss reason is shown "+JSON.stringify(lostReasons));
+        }finally{mockBoard.releaseLive();}
         await answered(1,"(d) after the release");
         await page.waitForFunction(()=>!document.querySelector(".readiness-hero").classList.contains("stale-critical"),null,{timeout:5000});
         const top=(await barState()).filter(button=>button.top);
         assert(top.every(button=>!button.disabled),`(d) free again after one answered poll ${JSON.stringify(top)}`);
-        assert.strictEqual(await page.locator(".field-actions .action-reason").count(),0,"(d) the loss reason is gone");
+        const freeReasons=await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].map(button=>{const reason=button.querySelector(".kit-reason");return Boolean(reason)&&reason.hidden;}));
+        assert(freeReasons.length>0&&freeReasons.every(Boolean),"(d) the loss reason is gone "+JSON.stringify(freeReasons));
         await assertMarked(BAR,"(d)");
       });
       await step("(e) a measurement started elsewhere comes and goes in place",async()=>{
@@ -6985,16 +6112,16 @@ async function testStakeout(page,browser){
         await markBar(BAR);
         const progress=elapsed=>({active:true,phase:"collecting",mode:"fixed",collected:2,total:5,elapsed_sec:elapsed,rejected_samples:0});
         const resume=()=>page.evaluate(()=>{const block=document.querySelector(".field-actions .measurement-resume");if(!block)return null;
-          const cancel=block.querySelector("[data-measurement-cancel]"),hint=[...block.querySelectorAll("small")].find(node=>!node.hidden&&node.textContent);
+          const cancel=block.querySelector("[data-measurement-cancel]"),candidate=block.querySelector(".resume-hint"),hint=candidate&&!candidate.hidden&&candidate.textContent?candidate:null;
           return{same:Boolean(window.__cancel)&&cancel===window.__cancel,hint:hint?hint.textContent:null,focused:document.activeElement===cancel&&Boolean(cancel)};});
         const lockedActions=async label=>{const top=(await barState()).filter(button=>button.top);
-          assert(top.length===5&&top.every(button=>button.disabled===!button.danger),`${label}: actions locked, danger actions free ${JSON.stringify(top)}`);};
+          assert(top.length===4&&top.every(button=>button.disabled===!button.danger),`${label}: actions locked, danger actions free ${JSON.stringify(top)}`);};
         live.measurement_progress=progress(3);
         await answered(1,"(e) started");
         assert(await page.evaluate(()=>{window.__cancel=document.querySelector(".field-actions .measurement-resume [data-measurement-cancel]");return Boolean(window.__cancel);}),"(e) the resume block appears after one answer");
         assert.strictEqual((await resume()).hint,null,"(e) no hint at 3 s");
         await lockedActions("(e) 3 s");
-        await tabTo("Cancel measurement","(e)");
+        await tabTo('.field-actions [data-measurement-cancel]',"(e)");
         live.measurement_progress=progress(31);
         await answered(1,"(e) 31 s");
         let state=await resume();
@@ -7035,7 +6162,7 @@ async function testStakeout(page,browser){
             await page.evaluate(value=>{window.__rtkClockShift+=value;},12000);
             await page.waitForFunction(()=>document.querySelector(".readiness-hero").classList.contains("stale-critical"),null,{timeout:15000});
             assert.deepStrictEqual(await cancelState(),{disabled:true,same:true},"(f) cancel is locked while the link is lost");
-          }finally{releaseLive();}
+          }finally{mockBoard.releaseLive();}
           await answered(1,"(f) after the release");
           await page.waitForFunction(()=>!document.querySelector(".readiness-hero").classList.contains("stale-critical"),null,{timeout:5000});
           assert.deepStrictEqual(await cancelState(),{disabled:false,same:true},"(f) cancel is usable again with fresh data");
@@ -7060,7 +6187,7 @@ async function testStakeout(page,browser){
       // network confirms them; Measure never shows a skeleton, uncached pages still do; own mutations forget the cache.
       const savedTracking={projects:structuredClone(tracking.projects),archives:tracking.archives};
       try{
-        liveVary=false;projectDelay=0;
+        mockBoard.liveVary=false;mockBoard.projectDelay=0;
         tracking.archives=structuredClone(mobileArchives.slice(0,2));
         const asOf=lang=>String(i18n.dictionaries[lang]["ui.cached_as_of"]).split("{time}")[0];
         const skeletonSeen=()=>page.evaluate(()=>window.__skeletonSeen);
@@ -7071,14 +6198,14 @@ async function testStakeout(page,browser){
           text=stamp.querySelector(".stale-stamp-text");return{state:stamp.dataset.stamp,text:(text||stamp).textContent,visibility:getComputedStyle(stamp).visibility,probe:stamp.__probe??null,
           button:button?button.textContent:null,buttonVisible:Boolean(button&&!button.hidden&&button.getClientRects().length),buttonWidth:box?box.width:0,buttonHeight:box?box.height:0};});
         const FRESH='#app-main .stale-stamp[data-stamp="fresh"]';
-        const views=[["projects",".project-list",".project-card .project-title b",()=>{tracking.projects[1].name="Archiv2";},"Archiv2"],
-          ["archive",".archive-library",".archive-card .archive-info b",()=>{tracking.archives[0].name="New";},"New"]];
+        const views=[["projects",".project-list",".project-card b",()=>{tracking.projects[1].name="Archiv2";},"Archiv2"],
+          ["archive",".archive-library",".archive-card .kit-list-row b",()=>{tracking.archives[0].name="New";},"New"]];
         for(const [hash,selector,names,change,changedName] of views)for(const changed of [false,true])
           await step(`(a) #${hash} reopens from the cache, ${changed?"changed":"same"} data`,async()=>{
-            projectDelay=0;
+            mockBoard.projectDelay=0;
             await go(page,hash,selector);
             await go(page,"measure",".readiness-hero");
-            projectDelay=4000;
+            mockBoard.projectDelay=4000;
             const within=await shownWithin(hash,selector);
             assert(within!==null&&within<300,`(a) ${hash}: the cached page within 300 ms (${within} ms)`);
             assert.strictEqual(await skeletonSeen(),false,`(a) ${hash}: no skeleton`);
@@ -7089,7 +6216,7 @@ async function testStakeout(page,browser){
             assert(asOf("en").length>0&&state.text.startsWith(asOf("en")),`(a) ${hash}: the stamp names the time ${JSON.stringify(state)}`);
             if(changed)change();
             await page.waitForSelector(FRESH,{state:"attached",timeout:10000});
-            projectDelay=0;
+            mockBoard.projectDelay=0;
             state=await stampState();
             assert.strictEqual(state.probe,"stamp",`(a) ${hash}: the same stamp node`);
             assert.strictEqual(state.visibility,"hidden",`(a) ${hash}: the fresh stamp is invisible and keeps its place`);
@@ -7106,12 +6233,12 @@ async function testStakeout(page,browser){
           try{
             await go(page,"projects",".project-list");
             await go(page,"measure",".readiness-hero");
-            projectDelay=4000;
+            mockBoard.projectDelay=4000;
             await shownWithin("projects",".project-list");
             const state=await stampState();
             assert(state&&asOf("de").length>0&&state.text.startsWith(asOf("de")),`(a) DE: ${JSON.stringify(state)}`);
             await page.waitForSelector(FRESH,{state:"attached",timeout:10000});
-          }finally{projectDelay=0;await setLanguage(page,"en");}
+          }finally{mockBoard.projectDelay=0;await setLanguage(page,"en");}
         });
         await step("(a3) a cached library whose live telemetry changed keeps its nodes and the focus",async()=>{
           // Review #29b (3): /api/tracking also carries the fix, the streak, the measurement progress and the active line's
@@ -7119,27 +6246,27 @@ async function testStakeout(page,browser){
           const keys=["current_fix","quality_streak","measurement_progress","storage_operation","revision","active_line"],saved=Object.fromEntries(keys.map(key=>[key,tracking[key]]));
           let reads=0;
           tracking.active_line={id:"l1",name:"Line",state:"recording",recording_sec:0,vertex_count:0,length_m:0};
-          onTrackingRead=()=>{reads+=1;Object.assign(tracking,{current_fix:{qual:4,sats:10+reads,fix_age_ms:100*reads},quality_streak:{gate_streak_sec:reads},
+          mockBoard.onTrackingRead=()=>{reads+=1;Object.assign(tracking,{current_fix:{qual:4,sats:10+reads,fix_age_ms:100*reads},quality_streak:{gate_streak_sec:reads},
             measurement_progress:{active:false,collected:reads,total:5},storage_operation:{kind:"none",checked_at:reads},revision:100+reads});
             Object.assign(tracking.active_line,{recording_sec:reads*7,vertex_count:reads,length_m:reads*1.5});};
           try{
-            projectDelay=0;
+            mockBoard.projectDelay=0;
             await go(page,"projects",".project-list");
             await go(page,"measure",".readiness-hero");
-            projectDelay=3000;
+            mockBoard.projectDelay=3000;
             await shownWithin("projects",".project-list");
             await page.locator("details.data-management > summary").click();
             await page.locator("details.data-management").getByRole("button",{name:"Optimize storage",exact:true}).focus();
             await page.evaluate(()=>{document.querySelector(".project-list").__probe="list";document.querySelector("details.data-management").__probe="management";});
             await page.waitForSelector(FRESH,{state:"attached",timeout:10000});
-            projectDelay=0;
+            mockBoard.projectDelay=0;
             const after=await page.evaluate(()=>{const details=document.querySelector("details.data-management"),node=document.activeElement;
               return{list:document.querySelector(".project-list").__probe??null,management:details.__probe??null,open:details.open,focus:node?node.textContent:null,inside:details.contains(node)};});
             assert.deepStrictEqual(after,{list:"list",management:"management",open:true,focus:"Optimize storage",inside:true},"(a3) same nodes, backup management open, focus kept");
             assert.strictEqual((await stampState()).visibility,"hidden","(a3) the stamp turned fresh");
             assert(reads>=2,`(a3) the cached and the fresh read differ in telemetry (${reads} reads)`);
           }finally{
-            onTrackingRead=null;projectDelay=0;
+            mockBoard.onTrackingRead=null;mockBoard.projectDelay=0;
             for(const key of keys){if(saved[key]===undefined)delete tracking[key];else tracking[key]=saved[key];}
             await go(page,"measure",".readiness-hero");
           }
@@ -7151,7 +6278,7 @@ async function testStakeout(page,browser){
           assert.strictEqual(await skeletonSeen(),false,"(a2) no skeleton on Measure");
           assert.strictEqual(await page.locator("#app-main .stale-stamp").count(),0,"(a2) no stamp on Measure");
         });
-        for(const [hash,selector] of [["device",".device-links"],["device/diagnostics",".diagnostics-summary"]])
+        for(const [hash,selector] of [["device",".device-overview"],["device/diagnostics",".diagnostics-summary"]])
           await step(`(b) #${hash} is not cached and shows its skeleton again`,async()=>{
             await go(page,hash,selector);
             await go(page,"measure",".readiness-hero");
@@ -7161,27 +6288,39 @@ async function testStakeout(page,browser){
             assert.strictEqual(await page.locator("#app-main .stale-stamp").count(),0,`(b) ${hash}: no stamp`);
             await go(page,"measure",".readiness-hero");
           });
+        // #118 E2: what the access section showed (opened data streams, a shown code) is not kept for a return either.
+        await step("(b-access) the opened data streams and a shown code are gone after a return",async()=>{
+          await go(page,"device/access",'.device-page[data-ready="true"]');
+          await page.locator('[data-section="access"] details.kit-disclosure > summary').click();await page.waitForSelector(".stream-details .stream-key");
+          await page.locator('[data-section="access"]').getByRole("button",{name:await page.evaluate(()=>RtkI18n.t("ui.show")),exact:true}).click();
+          await page.waitForFunction(()=>document.querySelector('[data-group="access"]').innerText.includes("123456"));
+          await go(page,"measure",".readiness-hero");const since=requestLog.length;
+          await go(page,"device/access",'.device-page[data-ready="true"]');
+          assert.deepStrictEqual(await page.evaluate(()=>[document.querySelectorAll(".stream-details .stream-key").length,document.querySelectorAll('[data-section="access"] details[open]').length,document.querySelector("#app-main").innerText.includes("123456")]),[0,0,false],"(b-access) nothing of the access details comes back");
+          assert.strictEqual(requestLog.slice(since).filter(entry=>entry.path==="/api/access"||entry.path==="/api/label").length,0,"(b-access) nothing of the access details is read on the return");
+          await go(page,"measure",".readiness-hero");
+        });
         await step("(c) an own rename or delete never shows the old project",async()=>{
-          mutateProjects=true;
+          mockBoard.mutateProjects=true;
           const watchCards=()=>page.evaluate(()=>{window.__cardNames=[];if(window.__cardObserver)window.__cardObserver.disconnect();
-            const seen=()=>document.querySelectorAll("#app-main .project-card .project-title b").forEach(node=>window.__cardNames.push(node.textContent));
+            const seen=()=>document.querySelectorAll("#app-main .project-card b").forEach(node=>window.__cardNames.push(node.textContent));
             window.__cardObserver=new MutationObserver(seen);window.__cardObserver.observe(document.querySelector("#app-main"),{childList:true,subtree:true,characterData:true});});
           const cardNames=()=>page.evaluate(()=>{window.__cardObserver.disconnect();return window.__cardNames;});
           const oldName=tracking.projects[0].name;
           await go(page,"projects",".project-list");
           await go(page,"projects/p1",".map-workspace");
-          await page.getByRole("button",{name:"Rename",exact:true}).click();
+          await projectMutation(page,"rename");
           await page.waitForSelector("dialog.action-sheet[open]");
           await page.locator('dialog.action-sheet input[name="name"]').fill("Renamed");
           await watchCards();
           await page.locator("dialog.action-sheet").getByRole("button",{name:"Rename",exact:true}).click();
           await page.waitForFunction(()=>location.hash==="#projects");
-          await page.waitForSelector(".project-card .project-title b >> text=Renamed");
+          await page.waitForSelector(".project-card b >> text=Renamed");
           let seen=await cardNames();
           assert(!seen.includes(oldName),`(c) the old name never shows after the rename ${JSON.stringify(seen)}`);
           const deleted=tracking.projects[1].name;
           await go(page,"projects/p2",".map-workspace");
-          await page.getByRole("button",{name:"Delete project",exact:true}).click();
+          await projectMutation(page,"delete");
           await page.waitForSelector("dialog.action-sheet[open]");
           await page.locator('dialog.action-sheet input[name="confirm"]').fill(deleted);
           await watchCards();
@@ -7190,13 +6329,13 @@ async function testStakeout(page,browser){
           await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false"&&document.querySelector(".project-list"));
           seen=await cardNames();
           assert(seen.length>0&&!seen.includes(deleted),`(c) the deleted project never shows ${JSON.stringify(seen)}`);
-          mutateProjects=false;
+          mockBoard.mutateProjects=false;
           await go(page,"measure",".readiness-hero");
         });
         await step("(d) a failed update keeps the cached library with a retry",async()=>{
           await go(page,"projects",".project-list");
           await go(page,"measure",".readiness-hero");
-          trackingFail={status:503,body:{error:"storage_busy",message:"Storage maintenance in progress. Please wait."}};
+          mockBoard.trackingFail={status:503,body:{error:"storage_busy",message:"Storage maintenance in progress. Please wait."}};
           try{
             await page.evaluate(()=>{location.hash="projects";});
             await page.waitForSelector('#app-main .stale-stamp[data-stamp="failed"]',{timeout:10000});
@@ -7205,7 +6344,7 @@ async function testStakeout(page,browser){
             assert(state.button==="Try again"&&state.buttonVisible&&state.buttonWidth>=47.5&&state.buttonHeight>=47.5,`(d) a 48 px retry ${JSON.stringify(state)}`);
             assert.strictEqual(await page.locator(".project-list").count(),1,"(d) the list stays");
             assert.strictEqual(await page.locator("#app-main .notice.critical").count(),0,"(d) no error page");
-          }finally{trackingFail=null;}
+          }finally{mockBoard.trackingFail=null;}
           await page.locator("#app-main .stale-stamp").getByRole("button",{name:"Try again",exact:true}).click();
           await page.waitForSelector(FRESH,{state:"attached",timeout:10000});
           await go(page,"measure",".readiness-hero");
@@ -7213,15 +6352,15 @@ async function testStakeout(page,browser){
         await step("(e) leaving during the update changes nothing on the next page",async()=>{
           await go(page,"projects",".project-list");
           await go(page,"measure",".readiness-hero");
-          projectDelay=3000;
+          mockBoard.projectDelay=3000;
           await page.evaluate(()=>{location.hash="projects";});
           await page.waitForSelector(".project-list");
-          await go(page,"device",".device-links");
-          await page.evaluate(()=>{document.querySelector(".device-links").__probe="device";});
+          await go(page,"device",".device-overview");
+          await page.evaluate(()=>{document.querySelector(".device-overview").__probe="device";});
           await page.waitForTimeout(3500);
-          projectDelay=0;
+          mockBoard.projectDelay=0;
           assert.strictEqual(await page.locator(".project-list").count(),0,"(e) no library on the device page");
-          assert.strictEqual(await page.evaluate(()=>document.querySelector(".device-links")?.__probe??null),"device","(e) the device page is unchanged");
+          assert.strictEqual(await page.evaluate(()=>document.querySelector(".device-overview")?.__probe??null),"device","(e) the device page is unchanged");
           assert.strictEqual(await page.locator('.stale-stamp[data-stamp="failed"]').count(),0,"(e) no failed stamp");
           await go(page,"measure",".readiness-hero");
         });
@@ -7233,10 +6372,10 @@ async function testStakeout(page,browser){
         const MAP_OLD={p1:{lines:[{id:"l1",name:"Line",state:"finished",vertex_count:2,length_m:15.7,coordinates:[[800000000,5000000000,100000],[800100000,5000100000,101000]]}],
           points:[mapPoint("c1","Cache A",0,{measurement:structuredClone(deltaPoint.measurement)}),mapPoint("c2","Cache B",50000)]},
           p2:{lines:[],points:[mapPoint("d1","Second A",20000)]}};
-        const mapReset=()=>{Object.assign(mapModel,{on:true,revision:50,maps:structuredClone(MAP_OLD),changes:[],restore:null});mapFullOnDelta=false;mapDelay=0;projectDelay=0;
+        const mapReset=()=>{Object.assign(mapModel,{on:true,revision:50,maps:structuredClone(MAP_OLD),changes:[],restore:null});mockBoard.mapFullOnDelta=false;mockBoard.mapDelay=0;mockBoard.projectDelay=0;
           tracking.projects=[{id:"p1",name:"Project",line_count:1,point_count:2,created_at:900,updated_at:990},{id:"p2",name:"Archive",line_count:0,point_count:1,created_at:800,updated_at:850}];};
         const savedBoot=live.system.boot_id;
-        const mapCounts=()=>({full:mapRequests,delta:mapDeltaRequests});
+        const mapCounts=()=>({full:mockBoard.mapRequests,delta:mockBoard.mapDeltaRequests});
         const lastMapSearch=()=>requestLog.filter(entry=>entry.path==="/api/tracking/map").pop().search;
         const mapNames=()=>page.$$eval("#app-main .map-point",nodes=>nodes.map(node=>node.getAttribute("aria-label").split(": ").slice(1).join(": ")).sort());
         const listNames=()=>page.$$eval("#app-main .point-list .point-row b",nodes=>nodes.map(node=>node.textContent).sort());
@@ -7254,52 +6393,53 @@ async function testStakeout(page,browser){
           await reload();
           await step("(a) the project map reopens from the cache with zoom, layers and selection",async()=>{
             await openMap("projects/p1",["Cache A","Cache B"]);
-            await page.locator(".map-tools").getByRole("button",{name:"+",exact:true}).click();
-            await page.waitForFunction(()=>document.querySelector(".map-zoom").textContent==="150 %");
+            await page.locator(".map-tools").getByRole("button",{name:"Zoom in",exact:true}).click();
+            await page.waitForFunction(()=>document.querySelector(".map-world").style.transform.endsWith("scale(1.5)"));
             await page.locator(".map-menu > summary").click();
             await page.locator(".map-layers").getByRole("button",{name:"Points",exact:true}).click();
-            await page.waitForFunction(()=>document.querySelector(".map-menu-state").textContent==="2/3");
+            await page.waitForFunction(()=>document.querySelectorAll(".map-layers .btn[aria-pressed='true']").length===2);
             await page.locator(".map-line").first().dispatchEvent("click");
             await page.waitForSelector(".line-row.selected");
-            await page.waitForSelector(".line-quality");
+            await page.waitForSelector("dialog.project-line-sheet[open] .kit-card");
+            await page.keyboard.press("Escape");await page.waitForSelector("dialog.project-line-sheet",{state:"detached"});
             await go(page,"measure",".readiness-hero");
-            const before=mapCounts(),trackingAsked=requestLog.length,liveBefore=liveAnswered;
-            projectDelay=4000;
+            const before=mapCounts(),trackingAsked=requestLog.length,liveBefore=mockBoard.liveAnswered;
+            mockBoard.projectDelay=4000;
             const within=await shownWithin("projects/p1",".map-workspace");
             assert(within!==null&&within<300,`(a) the cached map within 300 ms (${within} ms)`);
             assert.strictEqual(await skeletonSeen(),false,"(a) no skeleton");
             let stamp=await mapStamp();
             assert(stamp&&stamp.state==="refreshing"&&stamp.text.startsWith(asOf("en")),`(a) the stamp names the time of the last load ${JSON.stringify(stamp)}`);
-            assert.strictEqual(await page.locator(".map-zoom").textContent(),"150 %","(a) the zoom stays");
-            assert.strictEqual(await page.locator(".map-menu-state").textContent(),"2/3","(a) the layers stay");
+            assert.strictEqual((await mapTransform(page)).scale,1.5,"(a) the zoom stays");
+            assert.deepStrictEqual(await page.locator(".map-layers .btn").evaluateAll(nodes=>nodes.map(node=>node.getAttribute("aria-pressed"))),["true","false","true"],"(a) the layers stay");
             await page.waitForSelector(".line-row.selected",{timeout:5000});
             assert.strictEqual(await page.locator("#app-main .map-line.selected").count(),1,"(a) the line stays selected on the map");
-            await page.locator(".point-row",{hasText:"Cache A"}).click();
+            assert.strictEqual(await page.locator("dialog[open]").count(),0,"(a) the restored selection opens no sheet");
+            await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row",{hasText:"Cache A"}).click();
             const profile=await page.locator(".point-detail .gate-profile").innerText();
             assert(profile.includes("1a2b3c4d")&&profile.includes("sat"),`(a) the gate profile comes with its limits from the cached map: ${profile}`);
             // The stamp needs the first map round and the tracking answer; the tracking answer is held for 4 s.
-            await waitFor(()=>liveAnswered>liveBefore,"(a) one answered live poll",5000);
+            await waitFor(()=>mockBoard.liveAnswered>liveBefore,"(a) one answered live poll",5000);
             await page.waitForTimeout(800);
             stamp=await mapStamp();
             assert.strictEqual(stamp.state,"refreshing","(a) a live answer alone does not confirm the cached map");
             const overlap=await page.evaluate(()=>{const box=node=>node.getBoundingClientRect(),hit=(a,b)=>a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom,
-              stamp=box(document.querySelector(".map-canvas .stale-stamp"));return{chip:hit(stamp,box(document.querySelector(".quality-chip"))),tools:hit(stamp,box(document.querySelector(".map-tools"))),width:stamp.width};});
-            assert(overlap.width>0&&!overlap.chip&&!overlap.tools,`(a) the stamp overlaps neither the chip nor the tools ${JSON.stringify(overlap)}`);
+              stamp=box(document.querySelector(".map-canvas .stale-stamp"));return{menu:hit(stamp,box(document.querySelector(".map-menu > summary"))),tools:hit(stamp,box(document.querySelector(".map-tools"))),width:stamp.width};});
+            assert(overlap.width>0&&!overlap.menu&&!overlap.tools,`(a) the stamp overlaps neither the menu nor the tools ${JSON.stringify(overlap)}`);
             await mapFresh("(a)");
-            projectDelay=0;
+            mockBoard.projectDelay=0;
             assert(requestLog.slice(trackingAsked).some(entry=>entry.path==="/api/tracking"&&entry.method==="GET"&&!entry.search),"(a) the tracking state was read");
             assert.deepStrictEqual(mapCounts(),before,"(a) no map read for an unchanged revision");
             // Back to the defaults for the next steps: zoom 100 %, every layer on.
             await page.locator(".map-tools").getByRole("button",{name:"Fit project",exact:true}).click();
             await page.locator(".map-layers").getByRole("button",{name:"Points",exact:true}).click();
-            await page.waitForFunction(()=>document.querySelector(".map-menu-state").textContent==="3/3"&&document.querySelector(".map-zoom").textContent==="100 %");
+            await page.waitForFunction(()=>document.querySelectorAll(".map-layers .btn[aria-pressed='true']").length===3&&document.querySelector(".map-world").style.transform.endsWith("scale(1)"));
           });
           await step("(b) a delta adds points in place, on the page and on return",async()=>{
             await openMap("projects/p1",["Cache A","Cache B"]);
             await page.waitForSelector(".line-row.selected");
-            await page.waitForSelector(".line-quality");
             await page.evaluate(()=>{document.querySelector(".map-tools").__probe="tools";document.querySelector("details.map-menu").__probe="menu";});
-            const zoom=await page.locator(".map-zoom").textContent(),before=mapCounts(),since=mapModel.revision;
+            const zoom=(await mapTransform(page)).scale,before=mapCounts(),since=mapModel.revision;
             mapModelAddPoint("p1",mapPoint("c3","Cache C",80000));
             mapModelAddVertex("p1","l1",[800150000,5000150000,101500]);
             await namesAre(["Cache A","Cache B","Cache C"],"(b) on the page");
@@ -7307,14 +6447,14 @@ async function testStakeout(page,browser){
             assert.deepStrictEqual(mapCounts(),{full:before.full,delta:before.delta+1},"(b) exactly one delta request");
             assert(lastMapSearch().includes(`since_revision=${since}`),`(b) the delta asks since ${since}: ${lastMapSearch()}`);
             assert.deepStrictEqual(await listNames(),["Cache A","Cache B","Cache C"],"(b) the point list has the new point");
-            const panel=await page.evaluate(()=>({summary:[...document.querySelectorAll(".map-panel details > summary")].map(node=>node.textContent),
-              counts:document.querySelector(".map-panel h2 + p.muted").textContent,vertices:document.querySelector(".map-line .map-stroke").getAttribute("points").trim().split(" ").length,
+            const panel=await page.evaluate(()=>({summary:(tab=>[tab.firstElementChild.textContent,tab.querySelector(".kit-count").textContent])(document.querySelector('[data-project-tab="points"]')),
+              counts:document.querySelector(".project-counts").textContent,vertices:document.querySelector(".map-line .map-stroke").getAttribute("points").trim().split(" ").length,
               tools:document.querySelector(".map-tools").__probe??null,menu:document.querySelector("details.map-menu").__probe??null,
-              selected:document.querySelectorAll(".line-row.selected").length,lineDetail:document.querySelectorAll(".line-quality").length,zoom:document.querySelector(".map-zoom").textContent}));
-            assert(panel.summary.includes("3 object points"),`(b) the summary counts the new point ${JSON.stringify(panel)}`);
+              selected:document.querySelectorAll(".line-row.selected").length,sheets:document.querySelectorAll("dialog[open]").length,zoom:Number(/scale\(([\d.]+)\)/.exec(document.querySelector(".map-world").style.transform)[1])}));
+            assert.deepStrictEqual(panel.summary,["Object points","3"],`(b) the tab counts the new point ${JSON.stringify(panel)}`);
             assert(panel.counts.includes("3 object points"),`(b) the project counts follow ${JSON.stringify(panel)}`);
             assert.strictEqual(panel.vertices,3,"(b) the line has the new line point");
-            assert.deepStrictEqual([panel.tools,panel.menu,panel.selected,panel.lineDetail,panel.zoom],["tools","menu",1,1,zoom],"(b) tools, menu, selection, line detail and zoom stay");
+            assert.deepStrictEqual([panel.tools,panel.menu,panel.selected,panel.sheets,panel.zoom],["tools","menu",1,0,zoom],"(b) tools, menu, selection and zoom stay, no sheet opens");
             await go(page,"measure",".readiness-hero");
             const away=mapCounts();
             mapModelAddPoint("p1",mapPoint("c4","Cache D",90000));
@@ -7338,25 +6478,30 @@ async function testStakeout(page,browser){
               await go(page,"measure",".readiness-hero");
               const names=[...mapModel.maps.p1.points.map(point=>point.name),"Cache R"];
               mapModelAddPoint("p1",mapPoint("c9","Cache R",97000));
-              onTrackingRead=()=>{p1.frames.ETRS89+=1;};
-              mapDelay=2500;projectDelay=800;
+              mockBoard.onTrackingRead=()=>{p1.frames.ETRS89+=1;};
+              mockBoard.mapDelay=2500;mockBoard.projectDelay=800;
               page.on("requestfailed",onFailed);
               const mark=requestLog.length;
               await shownWithin("projects/p1",".map-workspace");
               await namesAre(names,"(b2) the delta catches up");
               await mapFresh("(b2)");
               await page.evaluate(()=>{document.querySelector(".map-workspace").__probe="confirmed";});
-              mapDelay=0;projectDelay=0;
+              mockBoard.mapDelay=0;mockBoard.projectDelay=0;
               await answered(3,"(b2) settled");
               const reads=requestLog.slice(mark).filter(entry=>entry.path==="/api/tracking"&&entry.method==="GET"&&!entry.search).length;
-              assert.strictEqual(reads,1,"(b2) exactly one tracking read after the return");
+              // One revalidation read of the page; since R-104 (#139) the frame block of the first (then replaced) view may add
+              // one throttled read of its own, triggered by the revision the recorded point raised; it re-renders nothing.
+              assert(reads>=1&&reads<=2,"(b2) one revalidation read (plus at most one frame-block read) after the return: "+reads);
               assert.strictEqual(await page.evaluate(()=>document.querySelector(".map-workspace").__probe??null),"confirmed","(b2) no further re-render");
               assert.deepStrictEqual(failed,[],"(b2) no map request was aborted");
               assert.strictEqual((await mapStamp()).state,"fresh","(b2) the confirmed view is fresh");
-              const frames=await page.locator('#app-main [data-notice="frames"]').innerText();
-              assert(frames.includes("ETRS89 41"),`(b2) the confirmed tally is shown: ${frames}`);
+              // The confirmed view shows the tally of the newest read taken (#139 fix round 4). Since R-105 the recording line
+              // keeps the frame block from reading, so that is the revalidation; a frame-block read taken before the rebuild
+              // would be the newer one, and the rebuild would show its tally.
+              const frames=await page.locator('#app-main [data-frame-block]').innerText();
+              assert(frames.includes("ETRS89 "+(40+reads)),`(b2) the tally of the newest of ${reads} read(s) is shown: ${frames}`);
             }finally{
-              page.off("requestfailed",onFailed);onTrackingRead=null;mapDelay=0;projectDelay=0;live.active_project=savedActive;
+              page.off("requestfailed",onFailed);mockBoard.onTrackingRead=null;mockBoard.mapDelay=0;mockBoard.projectDelay=0;live.active_project=savedActive;
               delete p1.frames;delete p1.mixed_frames;delete p1.unknown_frames;
             }
           });
@@ -7365,30 +6510,30 @@ async function testStakeout(page,browser){
             const removed=tracking.projects.find(item=>item.id==="p1");
             tracking.projects=tracking.projects.filter(item=>item!==removed);
             try{
-              projectDelay=1500;
+              mockBoard.projectDelay=1500;
               await shownWithin("projects/p1",".map-workspace");
               const stamp=await mapStamp();
               assert(stamp&&stamp.state==="refreshing","(c) the cached map shows first, with its stamp");
               await page.waitForSelector("#app-main .empty-state h2",{timeout:10000});
-              projectDelay=0;
+              mockBoard.projectDelay=0;
               assert.strictEqual(await page.locator("#app-main .empty-state h2").innerText(),"Project not found");
               assert.strictEqual(await page.locator("#app-main .map-position").count(),0,"(c) no position from the cache");
               const mark=requestLog.length;
               await page.waitForTimeout(5000);
               const later=requestLog.slice(mark).filter(entry=>entry.path==="/api/ui/live"||entry.path==="/api/tracking/map").map(entry=>entry.path);
               assert.deepStrictEqual(later,[],"(c) the map poll has ended");
-              const full=mapRequests;
+              const full=mockBoard.mapRequests;
               await go(page,"measure",".readiness-hero");
               await page.evaluate(()=>{window.__skeletonSeen=false;});
               await go(page,"projects/p1","#app-main .empty-state h2");
               assert.strictEqual(await skeletonSeen(),true,"(c) the entry is gone: the skeleton shows");
               assert.strictEqual(await page.locator("#app-main .empty-state h2").innerText(),"Project not found");
-              assert.strictEqual(mapRequests,full,"(c) no map read for a missing project");
-            }finally{projectDelay=0;tracking.projects=[removed,...tracking.projects];}
+              assert.strictEqual(mockBoard.mapRequests,full,"(c) no map read for a missing project");
+            }finally{mockBoard.projectDelay=0;tracking.projects=[removed,...tracking.projects];}
           });
           await step("(d) a hidden browser tab returns to the cached map",async()=>{
             await openMap("projects/p1");
-            projectDelay=1500;
+            mockBoard.projectDelay=1500;
             try{
               await page.evaluate(()=>{window.__skeletonSeen=false;Object.defineProperty(document,"hidden",{configurable:true,get:()=>true});document.dispatchEvent(new Event("visibilitychange"));});
               await page.waitForTimeout(300);
@@ -7396,7 +6541,7 @@ async function testStakeout(page,browser){
               await page.waitForSelector('#app-main .map-canvas .stale-stamp[data-stamp="refreshing"]',{state:"attached",timeout:3000});
               assert.strictEqual(await skeletonSeen(),false,"(d) no skeleton after the tab returns");
               await mapFresh("(d)");
-            }finally{projectDelay=0;await page.evaluate(()=>{delete document.hidden;});}
+            }finally{mockBoard.projectDelay=0;await page.evaluate(()=>{delete document.hidden;});}
           });
           await step("(e) the cache never reports a live state",async()=>{
             await go(page,"measure",".readiness-hero");
@@ -7407,29 +6552,27 @@ async function testStakeout(page,browser){
                 window.__pillObserver=new MutationObserver(()=>{if(pill.classList.contains("ok"))window.__pillOk=true;});window.__pillObserver.observe(pill,{attributes:true,attributeFilter:["class"]});});
               await shownWithin("projects/p1",".map-workspace");
               await page.waitForTimeout(2000);
-              const chip=await page.evaluate(()=>{const node=document.querySelector(".quality-chip");return{text:node.textContent,warn:node.classList.contains("warn")};});
-              assert.deepStrictEqual(chip,{text:"Loading live status",warn:true},"(e) the chip waits for a live answer");
               assert.strictEqual(await page.evaluate(()=>window.__pillOk||document.querySelector("#live-state").classList.contains("ok")),false,"(e) the pill is not live from the cache");
-            }finally{releaseLive();await page.evaluate(()=>{if(window.__pillObserver)window.__pillObserver.disconnect();});}
-            await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent!=="Loading live status",null,{timeout:10000});
+            }finally{mockBoard.releaseLive();await page.evaluate(()=>{if(window.__pillObserver)window.__pillObserver.disconnect();});}
+            await answered(1,"(e) a live answer after the release");
           });
           await step("(f) a full answer to a delta request replaces the map and forgets every project page",async()=>{
             mapReset();
             await reload();
             await openMap("projects/p2",["Second A"]);
             await openMap("projects/p1",["Cache A","Cache B"]);
-            await page.locator(".point-row",{hasText:"Cache A"}).click();
+            await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row",{hasText:"Cache A"}).click();
             await page.waitForSelector(".point-row.selected");
             const before=mapCounts();
             mapModel.maps.p1.points=mapModel.maps.p1.points.filter(point=>point.name!=="Cache B").concat([mapPoint("c9","Window New",70000)]);
             mapModel.revision+=1;
-            mapFullOnDelta=true;
-            try{await namesAre(["Cache A","Window New"],"(f) the new geometry");}finally{mapFullOnDelta=false;}
+            mockBoard.mapFullOnDelta=true;
+            try{await namesAre(["Cache A","Window New"],"(f) the new geometry");}finally{mockBoard.mapFullOnDelta=false;}
             await page.waitForTimeout(300);
             assert.deepStrictEqual(mapCounts(),{full:before.full,delta:before.delta+1},"(f) exactly one request with since_revision");
             assert.deepStrictEqual(await listNames(),["Cache A","Window New"],"(f) the point list has exactly the new geometry");
             const selection=await page.evaluate(()=>({rows:document.querySelectorAll(".point-row.selected,.line-row.selected").length,
-              features:document.querySelectorAll(".map-point.selected,.map-line.selected").length,card:document.querySelectorAll(".point-detail .point-card,.line-detail .line-quality").length}));
+              features:document.querySelectorAll(".map-point.selected,.map-line.selected").length,card:document.querySelectorAll(".point-detail .point-card,dialog.project-line-sheet[open]").length}));
             assert.deepStrictEqual(selection,{rows:0,features:0,card:0},"(f) the selection is cleared");
             await go(page,"measure",".readiness-hero");
             await page.evaluate(()=>{window.__skeletonSeen=false;});
@@ -7444,12 +6587,12 @@ async function testStakeout(page,browser){
             mapModel.revision=10;mapModel.changes=[];
             mapModel.maps.p1.points=[mapPoint("c1","Restored A",0),mapPoint("c2","Restored B",30000)];
             let before=mapCounts();
-            mapDelay=1500;
+            mockBoard.mapDelay=1500;
             await shownWithin("projects/p1",".map-workspace");
             assert.deepStrictEqual(await mapNames(),["Cache A","Cache B"],"(g) the old map shows first");
             assert.strictEqual((await mapStamp()||{}).state,"refreshing","(g) with its stamp");
             await namesAre(["Restored A","Restored B"],"(g) after the full read");
-            mapDelay=0;
+            mockBoard.mapDelay=0;
             await mapFresh("(g)");
             await answered(1,"(g) settled");
             assert.deepStrictEqual(mapCounts(),{full:before.full+1,delta:before.delta},"(g) exactly one full read");
@@ -7497,6 +6640,8 @@ async function testStakeout(page,browser){
           });
           await step("(i) a frame assignment and its undo show the project without a cached render",async()=>{
             mapReset();
+            // #139: a line of this project that records locks the assignment; this step needs no recording line.
+            const recordingLine=live.active_line;live.active_line=null;
             frameMock.on=true;frameReset();
             try{
               await reload();
@@ -7507,19 +6652,18 @@ async function testStakeout(page,browser){
                 if(node.nodeType===1&&(node.matches(".stale-stamp")||node.querySelector(".stale-stamp")))window.__stampSeen=true;}).observe(document,{childList:true,subtree:true});});
               await watch();
               await page.locator("dialog[open] button[type=submit]").click();
-              await page.waitForSelector("[data-frame-assignment]",{timeout:10000});
+              await page.waitForSelector('[data-frame-block="assigned"]',{timeout:10000});
               await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
               assert.deepStrictEqual(await page.evaluate(()=>({skeleton:window.__skeletonSeen,stamp:window.__stampSeen})),{skeleton:true,stamp:false},"(i) the assignment shows without a cached render");
-              assert((await page.locator("[data-frame-assignment]").innerText()).includes(FRAME_NAME),"(i) the assignment row");
-              await page.locator("[data-frame-assignment] button").click();
+              assert((await page.locator('[data-frame-block="assigned"]').innerText()).includes(FRAME_NAME),"(i) the assigned block");
+              await page.locator('[data-action="revoke-frame"]').click();
               await page.locator("dialog[open] button[type=submit]").waitFor();
               await watch();
               await page.locator("dialog[open] button[type=submit]").click();
-              await page.waitForSelector("[data-frame-assignment]",{state:"detached",timeout:10000});
-              await page.waitForSelector('[data-notice="frames"][data-kind="unknown"]',{timeout:10000});
+              await page.waitForSelector('[data-frame-block="unknown"]',{timeout:10000});
               await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
               assert.deepStrictEqual(await page.evaluate(()=>({skeleton:window.__skeletonSeen,stamp:window.__stampSeen})),{skeleton:true,stamp:false},"(i) the undo shows without a cached render");
-            }finally{frameMock.on=false;frameReset();}
+            }finally{frameMock.on=false;frameReset();live.active_line=recordingLine;}
           });
           // #29b Task 7: acceptance of the whole feature. A stale-latched fix never reads as live from the cache, a 12.4 s delta
           // keeps the cached map and its stamp, the map does not shift, every stamp and loading state fits every width and
@@ -7528,25 +6672,26 @@ async function testStakeout(page,browser){
           const noMapPosition=()=>page.evaluate(()=>{const node=document.querySelector(".map-position");return !node||node.classList.contains("hidden")||node.classList.contains("stale")||node.hasAttribute("hidden")||getComputedStyle(node).display==="none";});
           const clearDock=()=>page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
           const overlapOnMap=()=>page.evaluate(()=>{const box=node=>node.getBoundingClientRect(),hit=(a,b)=>a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom,
-            stamp=box(document.querySelector(".map-canvas .stale-stamp")),chip=document.querySelector(".quality-chip"),tools=document.querySelector(".map-tools");
-            return{chip:hit(stamp,box(chip)),tools:hit(stamp,box(tools)),width:stamp.width};});
+            stamp=box(document.querySelector(".map-canvas .stale-stamp")),menu=document.querySelector(".map-menu > summary"),tools=document.querySelector(".map-tools");
+            return{menu:hit(stamp,box(menu)),tools:hit(stamp,box(tools)),width:stamp.width};});
           await step("(j) a cached map after a stale-latched fix never reads as live",async()=>{
             mapReset();
             live.current_fix=STALE_LATCH_FIX();live.current_quality.accepted=true;clearVerdict();
             try{
               await reload();
               await openMap("projects/p1",["Cache A","Cache B"]);
-              await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent==="RTK FIXED",null,{timeout:10000});
+              // #117 unit 3: no map chip; the map's position marker reads as fresh.
+              await page.waitForFunction(()=>{const node=document.querySelector(".map-position");return Boolean(node)&&!node.classList.contains("stale");},null,{timeout:10000});
               // The same fix_seq now arrives stale: wait for the answered poll that carries it, then for the page to show it.
               live.current_fix=Object.assign({},live.current_fix,{stale:true,fix_age_ms:4200});live.current_quality.accepted=false;
               await page.waitForResponse(async response=>{if(!response.url().includes("/api/ui/live"))return false;
                 try{const body=await response.json();return Boolean(body.current_fix&&body.current_fix.stale===true);}catch(error){return false;}},{timeout:15000});
-              await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent!=="RTK FIXED"&&!document.querySelector("#live-state").classList.contains("ok"),null,{timeout:10000});
+              await page.waitForFunction(()=>{const node=document.querySelector(".map-position");return (!node||node.classList.contains("hidden")||node.classList.contains("stale")||node.hasAttribute("hidden"))&&!document.querySelector("#live-state").classList.contains("ok");},null,{timeout:10000});
               // The pill's data-link names the data link only (it stays live while the answers arrive); the stale position turns its class to error.
-              assert.strictEqual(await page.locator("#live-state").evaluate(node=>node.classList.contains("error")),true,"(j) the stale position turns the pill to error");
+              assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"),"held","(j) the stale position holds the pill (R-58)");
               assert.strictEqual(await noMapPosition(),true,"(j) the stale position is not shown as live");
               // Then the link and the project reads fail, and the map comes back from the cache.
-              failLive=true;mapFail=true;trackingFail={status:503,body:{error:"storage_busy",message:"Storage maintenance in progress. Please wait."}};
+              mockBoard.failLive=true;mockBoard.mapFail=true;mockBoard.trackingFail={status:503,body:{error:"storage_busy",message:"Storage maintenance in progress. Please wait."}};
               await clearDock();
               await go(page,"measure",".readiness-hero");
               const within=await shownWithin("projects/p1",".map-workspace");
@@ -7558,14 +6703,13 @@ async function testStakeout(page,browser){
               const failed=await mapStamp();
               assert(failed.text.includes(en["ui.cached_failed"]),`(j) the stamp says the update failed ${JSON.stringify(failed)}`);
               await page.waitForTimeout(1500);
-              const state=await page.evaluate(()=>({chip:document.querySelector(".quality-chip").textContent,pillOk:document.querySelector("#live-state").classList.contains("ok"),
+              const state=await page.evaluate(()=>({pillOk:document.querySelector("#live-state").classList.contains("ok"),
                 feedbackOk:document.querySelectorAll("#feedback-dock .feedback-item.ok").length}));
-              assert.notStrictEqual(state.chip,"RTK FIXED","(j) the chip does not claim RTK FIXED from the cache");
               assert.strictEqual(await noMapPosition(),true,"(j) no position from the cache");
               assert.strictEqual(state.pillOk,false,"(j) the connection pill is not ok");
               assert.strictEqual(state.feedbackOk,0,"(j) no success message");
             }finally{
-              failLive=false;mapFail=false;trackingFail=null;live.current_fix=Object.assign({},STALE_LATCH_FIX(),{fix_seq:21});live.current_quality.accepted=true;
+              mockBoard.failLive=false;mockBoard.mapFail=false;mockBoard.trackingFail=null;live.current_fix=Object.assign({},STALE_LATCH_FIX(),{fix_seq:21});live.current_quality.accepted=true;
             }
             await go(page,"measure",".readiness-hero");
           });
@@ -7576,7 +6720,7 @@ async function testStakeout(page,browser){
             await go(page,"measure",".readiness-hero");
             mapModelAddPoint("p1",mapPoint("c5","Slow New",95000));
             const before=mapCounts();
-            mapDelay=12400;
+            mockBoard.mapDelay=12400;
             const start=Date.now();
             try{
               const within=await shownWithin("projects/p1",".map-workspace");
@@ -7595,7 +6739,7 @@ async function testStakeout(page,browser){
               console.log(`router-cache: 12.4 s case: the stamp turned fresh ${took} ms after the cached map appeared`);
               assert.deepStrictEqual(await listNames(),["Cache A","Cache B","Slow New"],"(k) the point list has the new point");
               assert.deepStrictEqual(mapCounts(),{full:before.full,delta:before.delta+1},"(k) one delta request, no full read");
-            }finally{mapDelay=0;}
+            }finally{mockBoard.mapDelay=0;}
           });
           await step("(l) the map does not shift over 10 answered map polls with a delta, 360 EN",async()=>{
             mapReset();
@@ -7603,11 +6747,11 @@ async function testStakeout(page,browser){
             await reload();
             await openMap("projects/p1",["Cache A","Cache B"]);
             await page.evaluate(()=>{window.__cls=0;});
-            const polls=liveAnswered,before=mapCounts();
+            const polls=mockBoard.liveAnswered,before=mapCounts();
             await answered(3,"(l) before the delta");
             mapModelAddPoint("p1",mapPoint("c6","Shift Probe",85000));
             await answered(7,"(l) after the delta");
-            assert(liveAnswered-polls>=10,"(l) at least 10 answered polls");
+            assert(mockBoard.liveAnswered-polls>=10,"(l) at least 10 answered polls");
             assert.strictEqual(mapCounts().delta,before.delta+1,"(l) the run included one delta");
             await namesAre(["Cache A","Cache B","Shift Probe"],"(l)");
             const cls=await page.evaluate(()=>window.__cls);
@@ -7623,7 +6767,7 @@ async function testStakeout(page,browser){
               mapReset();
               await page.setViewportSize({width:360,height:800});
               await setLanguage(page,lang);
-              projectDelay=7000;
+              mockBoard.projectDelay=7000;
               try{
                 await page.evaluate(()=>{location.hash="projects";});
                 await page.waitForSelector(".skeleton-status:not([hidden])",{timeout:5000});
@@ -7635,7 +6779,7 @@ async function testStakeout(page,browser){
                   assert(cancel&&cancel.width>=47.5&&cancel.height>=47.5,`(m) ${lang} ${width}: the cancel button is at least 48 x 48 ${JSON.stringify(cancel)}`);
                   assert.strictEqual(await page.locator("[data-loading-cancel]").innerText(),texts["ui.loading_cancel"],`(m) ${lang}: the cancel text`);
                 }
-              }finally{projectDelay=0;}
+              }finally{mockBoard.projectDelay=0;}
               await page.waitForSelector(".project-list",{timeout:15000});
               await go(page,"archive",".archive-library");
               await go(page,"projects/p1",".map-workspace");
@@ -7646,17 +6790,17 @@ async function testStakeout(page,browser){
               for(const [hash,selector] of [["projects",".project-list"],["archive",".archive-library"],["projects/p1",".map-workspace"]]){
                 const label=`(m) ${lang} ${width} #${hash}`;
                 await go(page,"measure",".readiness-hero");
-                trackingFail=null;projectDelay=3500;
+                mockBoard.trackingFail=null;mockBoard.projectDelay=3500;
                 try{
                   const within=await shownWithin(hash,selector);
                   assert(within!==null&&within<300,`${label}: the cached page within 300 ms (${within} ms)`);
                   const refreshing=await stampState();
                   assert(refreshing&&refreshing.state==="refreshing"&&refreshing.visibility==="visible"&&refreshing.text.startsWith(asOf(lang)),`${label}: refreshing stamp ${JSON.stringify(refreshing)}`);
                   assertLayout(await layoutAudit(page),`${label} refreshing`);
-                  if(hash==="projects/p1"){const overlap=await overlapOnMap();assert(overlap.width>0&&!overlap.chip&&!overlap.tools,`${label} refreshing: the stamp overlaps the chip or the tools ${JSON.stringify(overlap)}`);}
-                }finally{projectDelay=0;}
+                  if(hash==="projects/p1"){const overlap=await overlapOnMap();assert(overlap.width>0&&!overlap.menu&&!overlap.tools,`${label} refreshing: the stamp overlaps the menu or the tools ${JSON.stringify(overlap)}`);}
+                }finally{mockBoard.projectDelay=0;}
                 await go(page,"measure",".readiness-hero");
-                trackingFail=FAILURE_503;
+                mockBoard.trackingFail=FAILURE_503;
                 try{
                   await shownWithin(hash,selector);
                   await page.waitForSelector('#app-main .stale-stamp[data-stamp="failed"]',{timeout:10000});
@@ -7664,8 +6808,8 @@ async function testStakeout(page,browser){
                   assert(failed.text.includes(texts["ui.cached_failed"])&&failed.buttonVisible,`${label}: failed stamp ${JSON.stringify(failed)}`);
                   assert(failed.buttonWidth>=47.5&&failed.buttonHeight>=47.5,`${label}: Try again is at least 48 x 48 ${JSON.stringify(failed)}`);
                   assertLayout(await layoutAudit(page),`${label} failed`);
-                  if(hash==="projects/p1"){const overlap=await overlapOnMap();assert(overlap.width>0&&!overlap.chip&&!overlap.tools,`${label} failed: the stamp overlaps the chip or the tools ${JSON.stringify(overlap)}`);}
-                }finally{trackingFail=null;}
+                  if(hash==="projects/p1"){const overlap=await overlapOnMap();assert(overlap.width>0&&!overlap.menu&&!overlap.tools,`${label} failed: the stamp overlaps the menu or the tools ${JSON.stringify(overlap)}`);}
+                }finally{mockBoard.trackingFail=null;}
               }
               await go(page,"measure",".readiness-hero");
             });
@@ -7676,7 +6820,7 @@ async function testStakeout(page,browser){
             await setLanguage(page,"en");
             await go(page,"projects",".project-list");
             await go(page,"measure",".readiness-hero");
-            projectDelay=5000;
+            mockBoard.projectDelay=5000;
             try{
               await shownWithin("projects",".project-list");
               const english=await stampState();
@@ -7687,13 +6831,13 @@ async function testStakeout(page,browser){
               const german=await stampState();
               assert(german.state==="refreshing"&&german.text.includes(i18n.dictionaries.de["ui.cached_refreshing"]),`(n) DE stamp ${JSON.stringify(german)}`);
               assert.strictEqual(await page.locator(".project-list .project-card").count(),2,"(n) the library comes from the cache");
-            }finally{projectDelay=0;await setLanguage(page,"en");}
+            }finally{mockBoard.projectDelay=0;await setLanguage(page,"en");}
           });
           await step("(o) the whole round trip: open, reopen, delta, export entry, archive, reactivate, open again",async()=>{
             mapReset();
             archiveMock.on=true;archiveMock.projects={};
-            const projectNames=()=>page.$$eval("#app-main .project-card .project-title b",nodes=>nodes.map(node=>node.textContent));
-            const archiveNames=()=>page.$$eval("#app-main .archive-card .archive-info b",nodes=>nodes.map(node=>node.textContent));
+            const projectNames=()=>page.$$eval("#app-main .project-card b",nodes=>nodes.map(node=>node.textContent));
+            const archiveNames=()=>page.$$eval("#app-main .archive-card .kit-list-row b",nodes=>nodes.map(node=>node.textContent));
             try{
               await page.setViewportSize({width:390,height:800});
               await reload();
@@ -7701,33 +6845,33 @@ async function testStakeout(page,browser){
               await go(page,"archive",".archive-library");
               assert(!(await archiveNames()).includes("Project"),"(o) p1 is not archived yet");
               await go(page,"projects",".project-list");
-              const full0=mapRequests;
+              const full0=mockBoard.mapRequests;
               await go(page,"projects/p1",".map-workspace");
               await namesAre(["Cache A","Cache B"],"(o) first open");
-              assert.strictEqual(mapRequests,full0+1,"(o) the first open reads the whole map");
+              assert.strictEqual(mockBoard.mapRequests,full0+1,"(o) the first open reads the whole map");
               await go(page,"projects",".project-list");
-              projectDelay=1500;
+              mockBoard.projectDelay=1500;
               const within=await shownWithin("projects/p1",".map-workspace");
               assert(within!==null&&within<300&&(await skeletonSeen())===false,`(o) the second open comes from the cache (${within} ms)`);
               assert.strictEqual((await mapStamp()||{}).state,"refreshing","(o) with its stamp");
               await mapFresh("(o) second open");
-              projectDelay=0;
-              assert.strictEqual(mapRequests,full0+1,"(o) the second open reads no whole map");
+              mockBoard.projectDelay=0;
+              assert.strictEqual(mockBoard.mapRequests,full0+1,"(o) the second open reads no whole map");
               mapModelAddPoint("p1",mapPoint("c7","Round trip point",65000));
               await namesAre(["Cache A","Cache B","Round trip point"],"(o) the delta");
               assert.deepStrictEqual(await listNames(),["Cache A","Cache B","Round trip point"],"(o) the list has the new point");
-              await page.locator(".point-row",{hasText:"Round trip point"}).click();
+              await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row",{hasText:"Round trip point"}).click();
               await page.waitForSelector(".point-detail .point-card, .point-detail .gate-profile, .point-row.selected",{timeout:5000});
               assert.strictEqual(await page.locator(".point-row.selected").count(),1,"(o) the point detail is open");
               // The export entry opens its three formats and closes without an export.
-              await page.locator("#app-main .project-actions").getByRole("button",{name:en["ui.project_export"],exact:true}).click();
+              await projectExport(page);
               await page.locator("dialog.export-sheet[open]").waitFor();
-              const formats=await page.$$eval("dialog.export-sheet div.export-format",nodes=>nodes.map(node=>node.getClientRects().length>0));
+              const formats=await page.$$eval("dialog.export-sheet [data-export-format]",nodes=>nodes.map(node=>node.getClientRects().length>0));
               assert.deepStrictEqual(formats,[true,true,true],"(o) three export formats are visible");
               await page.locator("dialog.export-sheet").getByRole("button",{name:en["ui.why_close"],exact:true}).click();
               await page.waitForSelector("dialog.export-sheet",{state:"detached",timeout:5000});
               // Archive the project: both overviews forget it.
-              await page.locator("#app-main .project-actions").getByRole("button",{name:"Archive",exact:true}).click();
+              await projectMutation(page,"archive");
               await page.locator("dialog.action-sheet").getByRole("button",{name:"Archive project",exact:true}).click();
               await page.waitForSelector(".project-list",{timeout:10000});
               await page.waitForFunction(()=>location.hash==="#projects"&&document.querySelector("#app-main").getAttribute("aria-busy")==="false");
@@ -7737,34 +6881,35 @@ async function testStakeout(page,browser){
               assert.strictEqual(await skeletonSeen(),true,"(o) the archive was forgotten and loads again");
               assert((await archiveNames()).includes("Project"),`(o) the archive lists the project ${JSON.stringify(await archiveNames())}`);
               // Reactivate it: library and map load again, in full.
-              await page.locator('.archive-card[aria-label="Project"]').getByRole("button",{name:"Reactivate",exact:true}).click();
-              await page.locator("dialog.action-sheet").getByRole("button",{name:"Reactivate",exact:true}).click();
+              await page.locator('.archive-card[aria-label="Project"] .kit-list-row-main').click();
+              await page.locator('dialog.archive-sheet[open] [data-archive-action="reactivate"]').click();
+              await page.locator("dialog.action-sheet[open]").getByRole("button",{name:"Reactivate",exact:true}).click();
               await page.waitForSelector('.archive-card[aria-label="Project"]',{state:"detached",timeout:10000});
               await page.waitForFunction(()=>document.querySelector("#app-main").getAttribute("aria-busy")==="false");
               await page.evaluate(()=>{window.__skeletonSeen=false;});
               await go(page,"projects",".project-list");
               assert.strictEqual(await skeletonSeen(),true,"(o) the library loads again after the reactivation");
               assert((await projectNames()).includes("Project"),`(o) the library lists the reactivated project ${JSON.stringify(await projectNames())}`);
-              const full1=mapRequests;
+              const full1=mockBoard.mapRequests;
               await page.evaluate(()=>{window.__skeletonSeen=false;});
               await go(page,"projects/p1",".map-workspace");
               assert.strictEqual(await skeletonSeen(),true,"(o) the reactivated project opens with the skeleton");
               await namesAre(["Cache A","Cache B","Round trip point"],"(o) the reactivated geometry");
-              assert.strictEqual(mapRequests,full1+1,"(o) one whole map read");
+              assert.strictEqual(mockBoard.mapRequests,full1+1,"(o) one whole map read");
               assert.strictEqual(await page.locator("#app-main .stale-stamp").count(),0,"(o) no stamp with an old time");
             }finally{archiveMock.on=false;archiveMock.projects={};}
           });
           await go(page,"measure",".readiness-hero");
         }finally{
-          Object.assign(mapModel,{on:false,maps:{},changes:[],restore:null});mapFullOnDelta=false;mapDelay=0;live.system.boot_id=savedBoot;
+          Object.assign(mapModel,{on:false,maps:{},changes:[],restore:null});mockBoard.mapFullOnDelta=false;mockBoard.mapDelay=0;live.system.boot_id=savedBoot;
         }
       }finally{
-        mutateProjects=false;projectDelay=0;trackingFail=null;mapDelay=0;mapFail=false;archiveMock.on=false;
+        mockBoard.mutateProjects=false;mockBoard.projectDelay=0;mockBoard.trackingFail=null;mockBoard.mapDelay=0;mockBoard.mapFail=false;archiveMock.on=false;
         tracking.projects=savedTracking.projects;tracking.archives=savedTracking.archives;
       }
       assert.deepStrictEqual(errors,[]);
     }finally{
-      liveVary=false;captureState=null;actionAnswers={};
+      mockBoard.liveVary=false;mockBoard.captureState=null;mockBoard.actionAnswers={};
       live.current_fix=saved.fix;live.current_quality.accepted=saved.accepted;live.active_line=saved.line;live.active_project=saved.project;
       live.measurement_progress=saved.progress;live.quality_streak=saved.streak;
     }
@@ -7787,16 +6932,16 @@ async function testStakeout(page,browser){
     const frame=(patch={})=>JSON.stringify({...servedLive(),...patch});
     const push=(name,data,index)=>page.evaluate(([name,data,index])=>window.__rtkStream.push(name,data,index===undefined?undefined:window.__rtkStream.instances[index]),[name,data,index]);
     const pushLive=(patch,index)=>push("live",frame(patch),index);
-    const projectText=()=>page.locator(".status-project-text b").innerText();
-    const projectNamed=(name,timeout=3000)=>page.waitForFunction(name=>document.querySelector(".status-project-text b")?.textContent.startsWith(name+" ·"),name,{timeout});
+    const projectText=()=>page.locator("#view-title").innerText();
+    const projectNamed=(name,timeout=3000)=>page.waitForFunction(name=>document.querySelector("#view-title")?.textContent===name,name,{timeout});
     const step=async(name,run)=>{console.log("live-stream: "+name);try{await run();}catch(error){failures.push(`${name}: ${error.message}`);console.log(`live-stream: FAILED ${name}: ${error.message}`);}};
     // A fresh page load on the hash, the first poll answered (mountMeasure polls once), the stream (test or real) opened.
     const load=async(hash,{lang="en",mode="fake",selector=".readiness-hero"}={})=>{
-      const answered=liveAnswered;
+      const answered=mockBoard.liveAnswered;
       await page.evaluate(([lang,mode,hash])=>{localStorage["rtk-language"]=lang;sessionStorage.setItem("rtk-stream-mode",mode);location.hash=hash;},[lang,mode,hash]);
       await page.reload();
       await page.waitForSelector(selector);
-      await waitFor(()=>liveAnswered>answered,"the first poll is answered");
+      await waitFor(()=>mockBoard.liveAnswered>answered,"the first poll is answered");
       await sleep(200);
     };
     const saved={fix:live.current_fix,accepted:live.current_quality.accepted,progress:live.measurement_progress,line:live.active_line,project:live.active_project,defaults:live.measurement_defaults};
@@ -7823,7 +6968,7 @@ async function testStakeout(page,browser){
         for(let second=0;second<seconds;second+=1){await pushLive();await sleep(1000);}
         assert.strictEqual(liveRequests(since),0,"no /api/ui/live request after the first render");
         assert.strictEqual(await link(),"live","pill link");
-        assert((await page.locator("#live-state small").innerText()).includes(word),`pill word ${word}`);
+        assert((await page.locator("#live-state").getAttribute("title")).includes(word),`pill word ${word} (#110: in the title)`);
         assert.deepStrictEqual(await instances(),[1],"one stream, never reopened");
         assert.strictEqual(eventRequests(since),0,"no network stream request in test mode");
       });
@@ -7834,7 +6979,7 @@ async function testStakeout(page,browser){
         await pushLive();
         const silent=Date.now();
         await sleep(5000);
-        assert.strictEqual(await link(),"delayed","delayed after 5 s");
+        assert.strictEqual(await link(),"held","held after 5 s (S1 fix wave A3: from 3 s without a frame)");
         // The ticker redraws the pill once a second, so the state may show up to a second after the 10-s threshold.
         await page.waitForFunction(()=>document.querySelector("#live-state").dataset.link==="lost",null,{timeout:Math.max(500,silent+11500-Date.now())});
         assert(Date.now()-silent>=9500,"not lost before 10 s of silence");
@@ -7862,13 +7007,13 @@ async function testStakeout(page,browser){
       await step("(e) bye session closes the stream and leads to the sign-in",async()=>{
         await load("measure");
         const since=requestLog.length;
-        liveAnswers=[{status:401}];
+        mockBoard.liveAnswers=[{status:401}];
         await push("bye",{reason:"session"});
         await page.waitForURL(url=>url.search.startsWith("?return="),{timeout:5000});
         const signIn=requestLog.findIndex((entry,index)=>index>=since&&entry.path==="/"&&entry.search.startsWith("?return="));
         assert(signIn>=0,"the sign-in page was asked for");
         assert.strictEqual(requestLog.slice(since,signIn).filter(entry=>entry.path==="/api/ui/live").length,1,"one poll after the bye, answered 401");
-        liveAnswers=[];
+        mockBoard.liveAnswers=[];
       });
 
       await step("(f) an older firmware refuses the stream: polling, one new attempt per 30 s",async()=>{
@@ -7902,7 +7047,7 @@ async function testStakeout(page,browser){
 
       await step("(h) an own change renews the stream and the old generation changes nothing",async()=>{
         const defaults=samples=>({antenna_height_m:2,reference_frame:"",reference_frame_epoch:"",samples});
-        live.measurement_defaults=defaults(5);gateSamples=5;
+        live.measurement_defaults=defaults(5);mockBoard.gateSamples=5;
         await load("measure/setup",{selector:".field-setup-layout"});
         const pressed=()=>page.locator('.measurement-choice button[aria-pressed="true"]').getAttribute("data-method");
         const waitPressed=(method,timeout=3000)=>page.waitForFunction(method=>document.querySelector('.measurement-choice button[aria-pressed="true"]')?.dataset.method===method,method,{timeout});
@@ -7921,7 +7066,7 @@ async function testStakeout(page,browser){
 
       await step("(i) a measurement keeps its own progress poll, the stream waits",async()=>{
         await load("measure");
-        captureState={epoch:"a1b2c3d4",stack:[],order:40};actionAnswers={};liveAnswers=[];checkAnswers=[];trackingPostLog.length=0;
+        mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];trackingPostLog.length=0;
         live.active_project={id:"p1",name:"Project",line_count:1,point_count:31};projectRow().point_count=31;
         live.active_line={id:"l7",name:"Field route",state:"recording",recording_mode:"route",vertex_count:12,length_m:8.5,recording_sec:30};
         syncCandidate();
@@ -7932,15 +7077,15 @@ async function testStakeout(page,browser){
         await projectNamed("Stream Project");
         await pushLive();
         await projectNamed("Project");
-        actionAnswers.add_vertex={delay:5000};
-        await page.evaluate(()=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent==="Add line point");if(!button)throw new Error("Add line point missing");button.click();});
+        mockBoard.actionAnswers.add_vertex={delay:5000};
+        await page.evaluate(()=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.dataset.action==="add-vertex");if(!button)throw new Error("Add line point missing");button.click();});
         await page.locator(".measurement-sheet[open]").waitFor();
         live.measurement_progress={active:true,mode:"fixed",phase:"collecting",collected:3,total:5,elapsed_sec:2,rejected_samples:0};
         const progressBefore=await page.evaluate(()=>window.__progressAnswers.length),since=requestLog.length;
         for(let step=0;step<20;step+=1){await pushLive({active_project:{...live.active_project,name:"Stream Project"}});await sleep(200);}
         const answers=(await page.evaluate(()=>window.__progressAnswers.length))-progressBefore;
         assert(answers>=5,`progress answers keep their 650-ms rhythm (${answers} in 4 s)`);
-        await page.waitForFunction(()=>document.querySelector(".measurement-state")?.textContent.includes("3 of 5"));
+        await page.waitForFunction(()=>document.querySelector("dialog.measuring-sheet .kit-metric b")?.textContent==="3 / 5");
         assert(!(await projectText()).startsWith("Stream Project"),"frames change nothing during the measurement");
         assert.deepStrictEqual(await instances(),[1],"no fallback, no new stream during the measurement");
         assert.strictEqual(liveRequests(since),0,"no live poll during the measurement");
@@ -7972,7 +7117,7 @@ async function testStakeout(page,browser){
         }finally{await page.evaluate(()=>{sessionStorage.removeItem("rtk-start");delete document.hidden;delete document.visibilityState;delete navigator.onLine;});}
       });
     }finally{
-      streamMock.frame=null;captureState=null;actionAnswers={};liveAnswers=[];
+      streamMock.frame=null;mockBoard.captureState=null;mockBoard.actionAnswers={};mockBoard.liveAnswers=[];
       live.current_fix=saved.fix;live.current_quality.accepted=saved.accepted;live.measurement_progress=saved.progress;live.active_line=saved.line;live.active_project=saved.project;
       if(saved.defaults===undefined)delete live.measurement_defaults;else live.measurement_defaults=saved.defaults;
     }
@@ -7985,7 +7130,7 @@ async function testStakeout(page,browser){
     const en=require(root+"/i18n.js").dictionaries.en;
     const saved={fix:structuredClone(live.current_fix),accepted:live.current_quality.accepted,line:live.active_line,project:live.active_project},savedProgress=structuredClone(live.measurement_progress);
     const nextPoll=async()=>{await page.waitForResponse(response=>response.url().endsWith("/api/ui/live"));await page.waitForTimeout(300);};
-    const action=name=>page.locator(".field-actions button",{hasText:name}).first();
+    const action=name=>page.locator('.field-actions [data-action="'+({"Start line":"start-line","Object point":"object-point","Choose project":"choose-project"})[name]+'"]');
     const guard=()=>page.locator("dialog.action-sheet .fix-guard");
     const submit=()=>page.locator("dialog.action-sheet").getByRole("button",{name:"Start recording"});
     try{
@@ -7994,19 +7139,25 @@ async function testStakeout(page,browser){
       live.current_fix=Object.assign({},saved.fix,{qual:1,stale:false,fix_seq:1});
       live.active_line=null;
       await page.reload();
-      await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions button")].some(node=>node.textContent==="Start line"&&!node.disabled));
+      await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions button")].some(node=>node.dataset.action==="start-line"&&!node.disabled));
       assert.strictEqual(await action("Start line").isDisabled(),false,"Start line stays available for route recording");
       assert.strictEqual(await action("Object point").isDisabled(),true);
-      assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(),en["ui.start_line_route_hint"]);
+      // #112 B1: the locked point button names its reason itself (no footnote below the bar).
+      const lockedPrefix=en["measure.locked"].split("{reason}")[0];
+      const pointLocked=async()=>{const reason=action("Object point").locator(".kit-reason");assert.strictEqual(await reason.isVisible(),true,"the point reason is visible");
+        const text=await reason.innerText();assert(text.startsWith(lockedPrefix)&&text.length>lockedPrefix.length,"the locked point names a reason: "+text);};
+      await pointLocked();
+      assert.strictEqual(await action("Start line").locator("small").first().innerText(),en["measure.route_only"]);
       // A running measurement removes the route hint instead of leaving it standing.
       live.measurement_progress=Object.assign({},savedProgress,{active:true,elapsed_sec:3,collected:1,total:5});
       await nextPoll();
       await page.waitForFunction(()=>document.querySelector(".measurement-resume"));
-      assert.notStrictEqual(await page.locator(".field-actions .action-reason").innerText(),en["ui.start_line_route_hint"],"route hint must not stand while a measurement runs");
+      assert.strictEqual(await action("Start line").locator("small").first().isHidden(),true,"route hint must not stand while a measurement runs");
       live.measurement_progress=Object.assign({},savedProgress);
       await nextPoll();
       await page.waitForFunction(()=>!document.querySelector(".measurement-resume"));
-      assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(),en["ui.start_line_route_hint"]);
+      await pointLocked();
+      assert.strictEqual(await action("Start line").locator("small").first().innerText(),en["measure.route_only"]);
       await action("Start line").click();
       await submit().waitFor();
       await page.locator('dialog.action-sheet input[name="name"]').fill("Line A");
@@ -8035,8 +7186,10 @@ async function testStakeout(page,browser){
       live.current_fix=Object.assign({},saved.fix,{qual:1,stale:false,fix_seq:3});
       live.active_project=null;
       await page.reload();
-      await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions button")].some(node=>node.textContent==="Choose project"));
-      assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(),en["ui.no_project_hint"]);
+      // R-264: the state form names the cause and carries the one project action; the bar has no "Choose project".
+      await page.waitForFunction(()=>{const form=document.querySelector("[data-state-form]");return form&&!form.hidden&&form.querySelector("button:not([hidden])");});
+      assert.strictEqual(await page.locator("[data-state-form] [data-part=cause]").innerText(),en["field.no_project_cause"]);
+      assert.strictEqual(await page.locator('.field-actions [data-action="choose-project"]').count(),0);
       assert.deepStrictEqual(errors,[]);
     }finally{
       live.current_fix=saved.fix;live.current_quality.accepted=saved.accepted;live.active_line=saved.line;live.active_project=saved.project;live.measurement_progress=savedProgress;
@@ -8048,8 +7201,10 @@ async function testStakeout(page,browser){
     const i18nTexts=require(root+"/i18n.js"),texts={en:i18nTexts.dictionaries.en,de:i18nTexts.dictionaries.de};
     // The loading status of the current skeleton: hidden or not, its label and elapsed text, and the cancel button's visibility and size.
     const loadingStatus=()=>page.evaluate(()=>{const status=document.querySelector(".skeleton-status"),cancel=document.querySelector("[data-loading-cancel]");if(!status)return null;const box=cancel&&cancel.getBoundingClientRect();return{hidden:status.hidden||getComputedStyle(status).display==="none",label:status.querySelector(".skeleton-label").textContent,elapsed:status.querySelector(".skeleton-elapsed").textContent,cancelVisible:Boolean(cancel&&!cancel.hidden&&box.width>0),cancelWidth:box?box.width:0,cancelHeight:box?box.height:0,visibleCancels:[...document.querySelectorAll("[data-loading-cancel]")].filter(node=>node.getClientRects().length>0).length};});
+    // #117 unit 2: the project map loads behind its own state form (state, cause, one action), not a skeleton.
+    const mapStatus=()=>page.evaluate(()=>{const form=document.querySelector("[data-project-map-status]"),cancel=form&&form.querySelector('[data-action="map-cancel"]');if(!form)return null;const box=cancel&&cancel.getBoundingClientRect();return{kind:form.dataset.projectMapStatus,state:form.querySelector('[data-part="state"]').textContent,elapsed:(form.querySelector("[data-map-elapsed]")||{textContent:""}).textContent,cancelVisible:Boolean(cancel&&box.width>0),cancelWidth:box?box.width:0,cancelHeight:box?box.height:0};});
     const observeLoading=async(lang,overviewLabel)=>{
-      const mapLabel=texts[lang]["ui.loading_project_map"];
+      const mapLabel=lang==="de"?i18nTexts.v2de["Loading project map"]:"Loading project map";
       await page.evaluate(()=>{location.hash="projects/p1";});
       await page.waitForTimeout(500);
       let state=await loadingStatus();
@@ -8057,53 +7212,82 @@ async function testStakeout(page,browser){
       await page.waitForTimeout(700);
       state=await loadingStatus();
       assert(state&&!state.hidden,`${lang}: the loading status shows after one second`);
-      assert.strictEqual(state.label,overviewLabel,`${lang}: the overview names what loads`);
+      assert.strictEqual(state.label,overviewLabel,`${lang}: the current read names what loads`);
       assert(/1 s$/.test(state.elapsed),`${lang}: elapsed text ${state.elapsed}`);
       assert(state.cancelVisible&&state.cancelWidth>=47.5&&state.cancelHeight>=47.5,`${lang}: whole pages offer a 48 px cancel button ${JSON.stringify(state)}`);
-      await page.waitForFunction(label=>{const node=document.querySelector(".skeleton-status .skeleton-label");return node&&node.textContent===label;},mapLabel,{timeout:15000});
-      await page.waitForFunction(()=>/3 s$/.test(document.querySelector(".skeleton-status .skeleton-elapsed").textContent),null,{timeout:15000});
-      state=await loadingStatus();
-      assert.strictEqual(state.label,mapLabel,`${lang}: the map names its own loading`);
+      await page.waitForSelector('[data-project-map-status="loading"]',{timeout:15000});
+      await page.waitForFunction(()=>/2 s$/.test((document.querySelector("[data-map-elapsed]")||{textContent:""}).textContent),null,{timeout:15000});
+      state=await mapStatus();
+      assert.strictEqual(state.state,mapLabel,`${lang}: the map names its own loading`);
       assert(state.cancelVisible&&state.cancelWidth>=47.5&&state.cancelHeight>=47.5,`${lang}: the map load offers a 48 px cancel button`);
+      assert.strictEqual(await page.locator(".screen-skeleton").count(),0,`${lang}: the page skeleton is gone once the project is known`);
     };
     await page.setViewportSize({width:360,height:800});
-    failLive=true;projectDelay=8500;mapDelay=8500;
+    // #92: a known catalog supplies real metadata and actions immediately;
+    // map and metadata revalidation proceed independently, once each.
+    await go(page,"projects",".project-list");
+    const knownProject=tracking.projects.find(item=>item.id==="p1"),knownName=knownProject.name;
+    let metadataReads=0;mockBoard.onTrackingRead=()=>{metadataReads++;};
+    const knownHold=holdTracking();mockBoard.mapDelay=1500;
+    const knownMapRequests=mockBoard.mapRequests,knownMapAsked=page.waitForRequest(request=>request.url().includes("/api/tracking/map"));
+    await page.evaluate(()=>{location.hash="projects/p1";});
+    await knownMapAsked;
+    await page.waitForSelector('[data-project-map-loading]',{timeout:1000});await page.waitForSelector(PROJECT_EXPORT,{timeout:1000});
+    assert.strictEqual(await page.locator("#view-title").innerText(),knownName);
+    assert((await page.locator('[data-project-map-loading]').innerText()).includes(`${knownProject.line_count} line`),"cached metadata keeps its actual line count");
+    await openProjectActions(page);assert(await page.locator('[data-project-action="rename"]').isVisible());await closeProjectOptions(page);
+    await page.waitForSelector(".map-workspace");
+    assert.strictEqual(await page.locator('.stale-stamp').getAttribute("data-stamp"),"refreshing","the map can finish while metadata revalidation is held");
+    knownProject.name=knownName+" refreshed";knownHold.release();mockBoard.trackingHold=null;
+    await page.waitForFunction(name=>document.getElementById("view-title").textContent===name,knownProject.name);
+    assert.strictEqual(metadataReads,1,"one catalog revalidation, without a second metadata request");
+    assert.strictEqual(mockBoard.mapRequests,knownMapRequests+1,"metadata refresh reuses the loaded map");
+    mockBoard.onTrackingRead=null;knownProject.name=knownName;mockBoard.mapDelay=0;
+    // Failed metadata revalidation also leaves the independently loaded map
+    // and the known actions usable, with an explicit stale failure state.
+    await go(page,"measure",".readiness-hero");await page.reload();await page.waitForSelector(".readiness-hero");
+    await go(page,"projects",".project-list");
+    mockBoard.trackingFail={status:503,body:{error:"storage_busy",message:"Storage maintenance in progress. Please wait."}};
+    await page.evaluate(()=>{location.hash="projects/p1";});
+    await page.waitForSelector('.map-workspace .stale-stamp[data-stamp="failed"]');
+    await openProjectActions(page);assert(await page.locator('[data-project-action="rename"]').isVisible(),"metadata failure keeps project actions");await closeProjectOptions(page);
+    assert.strictEqual(await page.locator('.map-line').count(),1,"metadata failure keeps independently loaded geometry");
+    mockBoard.trackingFail=null;
+    await go(page,"measure",".readiness-hero");await page.reload();await page.waitForSelector(".readiness-hero");
+    mockBoard.failLive=true;mockBoard.projectDelay=8500;mockBoard.mapDelay=8500;
+    const coldMapRequests=mockBoard.mapRequests;
     await observeLoading("en","Loading projects");
     await page.waitForSelector(".map-workspace");
-    assert.strictEqual(await page.locator(".skeleton-status").count(),0,"the loading status is gone with the skeleton");
-    assert.strictEqual(mapRequests,1,"slow project reads must complete without restarting");
-    await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent==="Live status unavailable");
+    assert.strictEqual(await page.locator(".skeleton-status,[data-project-map-status]").count(),0,"the loading status is gone with the map");
+    assert.strictEqual(mockBoard.mapRequests,coldMapRequests+1,"slow project reads must complete without restarting");
+    await page.waitForFunction(()=>document.querySelector(".map-position").classList.contains("hidden"));
     assert.strictEqual(await page.locator(".map-line").count(),1);
     assert.strictEqual(await page.locator(".map-point").count(),2);
     assert(await page.locator(".map-position").evaluate(node=>node.classList.contains("hidden")));
-    await page.locator(".line-row").click();
-    await page.waitForSelector(".line-quality");
-    failLive=false;live.current_quality.accepted=true;live.current_fix.qual=4;
-    await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent==="RTK FIXED");
-    // The chip shows the real fix, not the profile: a relaxed DGPS gate with a DGPS fix reads "DGPS".
-    const savedLimits=live.current_quality.limits;
-    live.current_quality.limits=Object.assign({},savedLimits,{fix_quality:"DGPS"});live.current_fix.qual=2;
-    await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent==="DGPS");
-    live.current_quality.limits=savedLimits;live.current_fix.qual=4;
-    await page.waitForFunction(()=>document.querySelector(".quality-chip").textContent==="RTK FIXED");
+    await page.locator('[data-project-tab="lines"]').click();await page.locator(".line-row").click();
+    await page.waitForSelector("dialog.project-line-sheet[open] .kit-card");
+    await page.keyboard.press("Escape");await page.waitForSelector("dialog.project-line-sheet",{state:"detached"});
+    // The live answer returns: the position comes back (#117 unit 3: fix and link are the header pill's, the map has no chip).
+    mockBoard.failLive=false;live.current_quality.accepted=true;live.current_fix.qual=4;
+    await page.waitForFunction(()=>!document.querySelector(".map-position").classList.contains("hidden"));
     // Leaving during the map read (#29b: a reload empties the route cache, so the map is read again).
     await page.evaluate(()=>{location.hash="measure";});await page.reload();await page.waitForSelector(".readiness-hero");
-    projectDelay=0;mapDelay=1000;
+    mockBoard.projectDelay=0;mockBoard.mapDelay=1000;
     await go(page,"projects",".project-list");
     const pending=page.waitForRequest(request=>request.url().includes("/api/tracking/map"));
     await page.evaluate(()=>location.hash="projects/p1");await pending;
-    await go(page,"device",".device-links");
+    await go(page,"device",".device-overview");
     await page.waitForTimeout(1300);
     assert.strictEqual(await page.locator(".map-workspace").count(),0,"cancelled map must not replace the new page");
-    assert.strictEqual(await page.locator(".device-links").count(),1);
+    assert.strictEqual(await page.locator(".device-overview").count(),1);
     // #24-UI Task 7 (E27): leave the archive view while /api/tracking is held; the late answer shows nothing and no message.
     tracking.archives=mobileArchives;
     const held=holdTracking(),archiveAsked=page.waitForRequest(request=>new URL(request.url()).pathname==="/api/tracking");
     await page.evaluate(()=>{location.hash="archive";});await archiveAsked;
     await page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
-    await page.locator('[data-route="measure"]:visible').first().click();
+    await clickRoot(page,"measure");
     await page.waitForSelector(".readiness-hero");
-    held.release();trackingHold=null;
+    held.release();mockBoard.trackingHold=null;
     await page.waitForTimeout(600);
     assert.strictEqual(await page.locator(".archive-library").count(),0,"a late archive answer must not replace the new page");
     assert.strictEqual(await page.locator("#app-main .empty-state, #app-main .text-link[href='/#projects']").count(),0);
@@ -8114,76 +7298,363 @@ async function testStakeout(page,browser){
     // Without a cached page (#29b: a reload empties the route cache; the cached case is in --router-cache-only).
     await page.reload();await page.waitForSelector(".readiness-hero");
     for(const [hash,ready,code] of[["archive",".archive-library .archive-card","survey_loading"],["projects",".project-list","storage_busy"]]){
-      trackingFail={status:503,body:{error:code,message:code==="survey_loading"?"The survey is still loading; try again.":"Storage maintenance in progress. Please wait."}};
+      mockBoard.trackingFail={status:503,body:{error:code,message:code==="survey_loading"?"The survey is still loading; try again.":"Storage maintenance in progress. Please wait."}};
       await page.evaluate(value=>{location.hash=value;},hash);
       await page.waitForSelector("#app-main .notice.critical",{timeout:8000});
       assert((await page.locator("#app-main .notice.critical").innerText()).length>0,`${hash}: the error is named`);
       assert.strictEqual(await page.locator("#app-main").getByRole("button",{name:"Try again",exact:true}).count(),1,`${hash}: one retry button`);
       assert.strictEqual(await page.locator(ready).count(),0,`${hash}: no stale content next to the error`);
       assert.strictEqual(await page.locator("#feedback-dock .feedback-item.critical").count(),0,`${hash}: the error is local, not a toast`);
-      trackingFail=null;
+      mockBoard.trackingFail=null;
       await page.locator("#app-main").getByRole("button",{name:"Try again",exact:true}).click();
       await page.waitForSelector(ready);
       assert.strictEqual(await page.locator("#app-main .notice.critical").count(),0,`${hash}: the error is gone after the retry`);
       await go(page,"measure",".readiness-hero");
     }
-    // Cancelling a whole page: the request ends, nothing is shown as loaded, the connection pill keeps its state, a retry loads.
+    // #91 E5: a project map that cannot load (503, a lost connection) leaves the project view without the map, with the
+    // project's actions and one map read (no router retry); Try again loads the map. Cold: a reload empties the route cache.
+    const fallbackProject=tracking.projects.find(item=>item.id==="p1"),fallbackName=fallbackProject.name;
+    const fallback=page.locator("#app-main [data-project-fallback]");
+    mockBoard.mutateProjects=true;
+    try{
+      for(const [label,fail,reason] of[["503",()=>{mockBoard.mapFail=true;},"Storage maintenance in progress. Please wait."],["abort",()=>{mockBoard.mapAbort=true;},null]]){
+        await page.reload();await page.waitForSelector(".readiness-hero");
+        fail();
+        const asked=mockBoard.mapRequests;
+        await page.evaluate(()=>{location.hash="projects/p1";});
+        await fallback.waitFor({timeout:8000});
+        assert.strictEqual(await fallback.locator("[data-project-map-status]").getAttribute("data-project-map-status"),"failed",`${label}: the map state says failed`);
+        assert((await page.locator('#app-main [data-part="cause"][data-notice="map-unavailable"]').innerText()).startsWith(texts.en["ui.project_map_unavailable"]),`${label}: the cause says what still works`);
+        if(reason)assert((await fallback.innerText()).includes(reason),`${label}: the error is named`);
+        assert(await fallback.getByRole("button",{name:"Try again",exact:true}).isVisible());await openProjectActions(page);for(const action of ["rename","archive","delete"])assert(await page.locator('[data-project-action="'+action+'"]').isVisible(),`${label}: ${action} is offered`);await closeProjectOptions(page);
+        assert.strictEqual(await page.locator(".map-workspace").count(),0,`${label}: no map`);
+        assert.strictEqual(await page.locator("#app-main .notice.critical").count(),0,`${label}: not the router's error page`);
+        assert.strictEqual(await page.evaluate(()=>document.getElementById("view-title").textContent),fallbackName,`${label}: the title names the project`);
+        assertLayout(await layoutAudit(page),`${label}: the view without the map at 360 px`);
+        // Longer than the router's first retry pause (750 ms): still one map read.
+        await page.waitForTimeout(2000);
+        assert.strictEqual(mockBoard.mapRequests,asked+1,`${label}: one map read, no retry`);
+        assert.strictEqual(await page.locator("#feedback-dock .feedback-item.critical").count(),0,`${label}: no toast`);
+        // An action from the view without the map: rename, then the library shows the new name.
+        const renamed=`${fallbackName} ${label}`;
+        await projectMutation(page,"rename");
+        const form=page.locator("dialog.action-sheet[open]");
+        await form.locator('input[name="name"]').fill(renamed);
+        await form.getByRole("button",{name:"Rename",exact:true}).click();
+        await page.locator(".project-card b",{hasText:new RegExp(`^${renamed}$`)}).waitFor({timeout:10000});
+        assert.strictEqual(await page.evaluate(()=>location.hash),"#projects",`${label}: the rename returns to the library`);
+        // Back to the project while the map still fails, then Try again with the map back.
+        await page.evaluate(()=>{location.hash="projects/p1";});
+        await fallback.waitFor({timeout:8000});
+        mockBoard.mapFail=false;mockBoard.mapAbort=false;
+        await fallback.getByRole("button",{name:"Try again",exact:true}).click();
+        await page.waitForSelector(".map-workspace");
+        assert.strictEqual(await fallback.count(),0,`${label}: the map replaces the view without it`);
+        fallbackProject.name=fallbackName;
+        await go(page,"measure",".readiness-hero");
+      }
+    }finally{mockBoard.mapFail=false;mockBoard.mapAbort=false;mockBoard.mutateProjects=false;fallbackProject.name=fallbackName;}
+    // Cancelling the map read (#117 unit 2): the request ends and only the map is unloaded; metadata, header export and the
+    // page stay, nothing is shown as loaded, the connection pill keeps its state, a retry loads.
     await page.reload();await page.waitForSelector(".readiness-hero");
-    projectDelay=0;mapDelay=8500;
+    mockBoard.projectDelay=0;mockBoard.mapDelay=8500;
     const liveClass=await page.locator("#live-state").getAttribute("class");
     const mapFailed=page.waitForEvent("requestfailed",{predicate:request=>request.url().includes("/api/tracking/map"),timeout:10000});
     await page.evaluate(()=>{location.hash="projects/p1";});
-    await page.waitForSelector("[data-loading-cancel]:not([hidden])",{timeout:5000});
+    await page.waitForSelector('[data-project-map-status="loading"] [data-action="map-cancel"]',{timeout:5000});
     await page.waitForTimeout(1000);
     await page.getByRole("button",{name:"Cancel loading",exact:true}).click();
     await mapFailed;
-    await page.waitForSelector('[data-notice="load-cancelled"]');
-    assert.strictEqual(await page.locator('[data-notice="load-cancelled"]').innerText(),texts.en["ui.loading_cancelled"]);
+    await page.waitForSelector('[data-project-map-status="cancelled"]');
+    assert.strictEqual(await page.locator('[data-project-map-status] [data-part="cause"]').innerText(),texts.en["ui.loading_cancelled"]);
+    assert.strictEqual(await page.locator('[data-notice="load-cancelled"]').count(),0,"not the whole-page cancel: the page stays");
     assert.strictEqual(await page.locator("#app-main").getByRole("button",{name:"Try again",exact:true}).count(),1);
     assert.strictEqual(await page.locator(".map-workspace").count(),0,"no map after cancelling");
+    assert.strictEqual(await page.locator(PROJECT_EXPORT+",#app-main .project-counts,#app-main .project-activation").count(),3,"metadata and the header export stay");
+    assert.strictEqual(await page.evaluate(()=>location.hash),"#projects/p1","cancelling stays on the project");
     assert.strictEqual(await page.locator(".skeleton-status").count(),0,"the skeleton is gone");
     assert.strictEqual(await page.locator("#feedback-dock .feedback-item.ok").count(),0,"cancelling reports no success");
     assert.strictEqual(await page.locator("#live-state").getAttribute("class"),liveClass,"cancelling leaves the connection pill alone");
     await page.waitForTimeout(500);
-    assert.strictEqual(await page.locator('[data-notice="load-cancelled"]').count(),1,"the cancel notice stays");
-    mapDelay=0;
+    assert.strictEqual(await page.locator('[data-project-map-status="cancelled"]').count(),1,"the cancelled state stays");
+    mockBoard.mapDelay=0;
     await page.locator("#app-main").getByRole("button",{name:"Try again",exact:true}).click();
     await page.waitForSelector(".map-workspace");
-    assert.strictEqual(await page.locator('[data-notice="load-cancelled"]').count(),0);
+    assert.strictEqual(await page.locator("[data-project-map-status]").count(),0);
     // A cold 12.4 s map read (Review V15.10.3) counts up and finishes without an error or a restart (cold: the reload empties
     // the route cache, which holds the map from the retry above).
     await page.evaluate(()=>{location.hash="measure";});await page.reload();await page.waitForSelector(".readiness-hero");
     await go(page,"projects",".project-list");
-    mapDelay=12400;
-    const mapAsked=mapRequests;
+    mockBoard.mapDelay=12400;
+    const mapAsked=mockBoard.mapRequests;
+    const slowMapRequest=page.waitForRequest(request=>request.url().includes("/api/tracking/map"));
     await page.evaluate(()=>{location.hash="projects/p1";});
-    await page.waitForFunction(()=>/12 s$/.test((document.querySelector(".skeleton-status .skeleton-elapsed")||{textContent:""}).textContent),null,{timeout:20000});
+    await slowMapRequest;
+    const actionsStarted=Date.now();
+    await page.waitForSelector('[data-project-map-loading]',{timeout:1000});await page.waitForSelector(PROJECT_EXPORT,{timeout:1000});
+    assert(Date.now()-actionsStarted<1000,"project actions appear within one second of the map request");
+    assert.strictEqual(await page.locator("#view-title").innerText(),fallbackName,"the project name is available during the map read");
+    await openProjectActions(page);for(const action of ["rename","archive","delete"])assert(await page.locator('[data-project-action="'+action+'"]').isVisible(),`${action} is available during the map read`);await closeProjectOptions(page);
+    await page.waitForFunction(()=>/12 s$/.test((document.querySelector("[data-map-elapsed]")||{textContent:""}).textContent),null,{timeout:20000});
     assert.strictEqual(await page.locator("#app-main .notice.critical").count(),0,"a slow read is no error");
     await page.waitForSelector(".map-workspace",{timeout:10000});
-    assert.strictEqual(mapRequests,mapAsked+1,"the slow read is not restarted");
-    mapDelay=0;
-    // A section skeleton never offers to cancel: an edited form next to it stays, whole.
-    accessDelay=6000;
-    await page.evaluate(()=>{location.hash="device/connections";});
-    await page.waitForSelector(".configuration-layout");
-    await page.evaluate(()=>{document.querySelector(".configuration-layout").__probe="kept";});
-    await page.locator('input[name="wifi_ssid"]').fill("Edited while loading");
-    await page.waitForTimeout(1500);
-    const section=await page.evaluate(()=>{const status=document.querySelector('[data-group="access"] .skeleton-status');return{shown:Boolean(status&&!status.hidden),label:status?status.querySelector(".skeleton-label").textContent:"",elapsed:status?status.querySelector(".skeleton-elapsed").textContent:"",cancels:[...document.querySelectorAll("[data-loading-cancel]")].filter(node=>node.getClientRects().length>0).length,dirty:document.querySelector(".configuration-layout").dataset.dirty};});
-    assert(section.shown&&section.label.length>0&&/ s$/.test(section.elapsed),`the section names its loading ${JSON.stringify(section)}`);
-    assert.strictEqual(section.cancels,0,"no visible cancel button next to the edited form");
-    assert.strictEqual(section.dirty,"true");
-    await page.waitForSelector('[data-group="access"] .skeleton-status',{state:"detached",timeout:10000});
-    const after=await page.evaluate(()=>({kept:document.querySelector(".configuration-layout").__probe,ssid:document.querySelector('input[name="wifi_ssid"]').value,dirty:document.querySelector(".configuration-layout").dataset.dirty,filled:document.querySelectorAll('[data-group="access"] *').length>0,cancelled:document.querySelectorAll('[data-notice="load-cancelled"]').length}));
-    assert.deepStrictEqual(after,{kept:"kept",ssid:"Edited while loading",dirty:"true",filled:true,cancelled:0});
-    accessDelay=0;
+    assert.strictEqual(mockBoard.mapRequests,mapAsked+1,"the slow read is not restarted");
+    mockBoard.mapDelay=0;
+    // Access loading is scoped; it does not start the configuration editor.
+    mockBoard.accessDelay=6000;await page.evaluate(()=>location.hash="device/access");await page.waitForSelector('.device-page[data-ready="true"]');await page.locator('[data-section="access"] details.kit-disclosure > summary').click();
+    await page.waitForSelector('.stream-details .skeleton-status');await page.waitForTimeout(1500);
+    assert.strictEqual(await page.locator(".configuration-layout").count(),0);
+    await page.waitForSelector(".stream-details .stream-key",{timeout:10000});mockBoard.accessDelay=0;
     // The same wording in German.
     await setLanguage(page,"de");
-    projectDelay=1500;mapDelay=3500;
+    mockBoard.projectDelay=1500;mockBoard.mapDelay=3500;
     await observeLoading("de",require(root+"/i18n.js").v2de["Loading projects"]);
     await page.waitForSelector(".map-workspace");
     assert.deepStrictEqual(errors,[]);
     await browser.close();console.log("project-loading=ok (8.5s overview + 8.5s map, independent live failure/recovery, details, navigation cancellation)");return;
+  }
+  if(process.argv.includes("--project-actions-only")){
+    const errors=[];page.on("pageerror",error=>errors.push(error.message));
+    const i18n=require(root+"/i18n.js"),en=i18n.dictionaries.en,de=i18n.dictionaries.de;
+    const saved={projects:structuredClone(tracking.projects),archives:tracking.archives};
+    const mapAsked=[];page.on("request",request=>{if(new URL(request.url()).pathname==="/api/tracking/map")mapAsked.push(request.url());});
+    mockBoard.mutateProjects=true;archiveMock.on=true;archiveMock.projects={};archiveMock.deleteAnswer=null;
+    tracking.archives=structuredClone(mobileArchives);
+    const deletes=()=>trackingPostLog.filter(post=>post.action==="delete_archive");
+    const cardNames=()=>page.$$eval(".archive-library .archive-card",nodes=>nodes.map(node=>node.getAttribute("aria-label")));
+    const dockText=kind=>page.locator(`#feedback-dock .feedback-item.${kind} .feedback-text`).innerText();
+    const fill=(sheet,text)=>sheet.locator('input[name="confirm"]').fill(text);
+    // Plan #116 E4: Delete lives in the archive sheet (the row opens it at every width); its question names points and lines.
+    const deleteFrom=async name=>{await page.locator(`.archive-card[aria-label="${name}"] .kit-list-row-main`).click();await page.locator('dialog.archive-sheet[open] [data-archive-action="delete"]').click();};
+    const counted=(lang,item)=>{const word=(count,one,many)=>count+" "+(lang==="de"?i18n.v2de[count===1?one:many]:count===1?one:many);
+      return i18n.dictionaries[lang]["projects.archive_delete_text"].replace("{name}",item.name).replace("{points}",word(item.point_count,"point","points")).replace("{lines}",word(item.line_count,"line","lines"));};
+    // #91 Task 3 fixtures: three large projects; a map read would fail late (mapFail, mapDelay) and show up in mapAsked.
+    // A name with "&" and "'" (fix wave): the ⋯ label of menu (a) names it as typed, not HTML-escaped.
+    const large=[["p-large-rename","Large route A"],["p-large-archive","Large route B"],["p-large-delete","Large route C"],["p-amp","Tom's field & track"]]
+      .map(([id,name],i)=>({id,name,line_count:2,point_count:3528,feature_count:3530,created_at:600+i,updated_at:610+i}));
+    tracking.projects=[...tracking.projects,...structuredClone(large)];
+    mockBoard.mapFail=true;mockBoard.mapDelay=30000;
+    const menuSheet=page.locator("dialog.project-menu-sheet[open]");
+    const openMenu=async id=>{await page.locator(`[data-project-menu="${id}"]`).click();await menuSheet.waitFor();};
+    const form=page.locator("dialog.action-sheet[open]:not(.project-menu-sheet)");
+    const noDialog=()=>page.waitForFunction(()=>!document.querySelector("dialog[open]")&&!(history.state&&history.state.rtkSheet),null,{timeout:5000});
+    const posts=since=>trackingPostLog.slice(since).map(post=>[post.action,post.project_id]);
+    try{
+      // Menu (a): every card has one ⋯ at 360/390/1280 in English and at 390 in German; a full touch target beside the card.
+      for(const [lang,sizes] of[["en",[360,390,1280]],["de",[390]]]){
+        await setLanguage(page,lang);
+        for(const width of sizes){
+          const label=`menu (a) ${lang} ${width}`;
+          await page.setViewportSize({width,height:width>1000?900:780});
+          await go(page,"projects",".project-list .project-card-wrap");
+          await assertProjectCardMenus(page,label,i18n.dictionaries[lang]["ui.project_menu"]);
+          assert.strictEqual(await page.locator(".project-list .project-card-wrap").count(),tracking.projects.length,label+": one tile per project");
+          assertLayout(await layoutAudit(page),label);
+        }
+      }
+      // Menu (b): each operation on its own at 390 EN, from the list: one POST, no map read.
+      await setLanguage(page,"en");
+      await page.setViewportSize({width:390,height:780});
+      await go(page,"projects",".project-list .project-card-wrap");
+      let m0=mapAsked.length,p0=trackingPostLog.length;
+      await openMenu("p-large-rename");
+      assert.strictEqual(await menuSheet.locator("h2:not(.kit-section-label)").innerText(),en["export.title"].replace("{name}","Large route A"),"(b) rename: the sheet names the project");
+      assert.deepStrictEqual(await menuSheet.locator("[data-project-action]").evaluateAll(nodes=>nodes.map(node=>node.dataset.projectAction)),["rename","archive","delete"],"(b) the actions");
+      assert.strictEqual(await menuSheet.locator('.project-menu-danger [data-project-action="delete"]').count(),1,"(b) delete in its own section");
+      await assertSheetLayout(page,"(b) menu sheet");
+      await menuSheet.locator('[data-project-action="rename"]').click();
+      await form.locator('input[name="name"]').waitFor();
+      await form.locator('input[name="name"]').fill("Large route A2");
+      await form.getByRole("button",{name:"Rename",exact:true}).click();
+      await page.locator(".project-card b",{hasText:/^Large route A2$/}).waitFor({timeout:10000});
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#projects","(b) rename: the list stays");
+      assert.deepStrictEqual(trackingPostLog.slice(p0).map(post=>[post.action,post.project_id,post.name]),[["rename_project","p-large-rename","Large route A2"]],"(b) rename: one POST");
+      assert.strictEqual(mapAsked.length,m0,"(b) rename: no map read");
+      m0=mapAsked.length;p0=trackingPostLog.length;
+      const archiveEntry=async()=>page.locator(".project-library-tabs a:last-child .kit-count").innerText();
+      assert.strictEqual(await archiveEntry(),String(tracking.archives.length),"(b) archive count before");
+      const archivesBefore=tracking.archives.length;
+      await openMenu("p-large-archive");
+      await menuSheet.locator('[data-project-action="archive"]').click();
+      await form.waitFor();
+      await form.getByRole("button",{name:"Archive project",exact:true}).click();
+      await page.waitForSelector('[data-project-menu="p-large-archive"]',{state:"detached",timeout:10000});
+      await page.waitForFunction(text=>document.querySelector(".project-library-tabs a:last-child .kit-count")?.textContent===text,String(archivesBefore+1));
+      assert.deepStrictEqual(posts(p0),[["archive_project","p-large-archive"]],"(b) archive: one POST");
+      assert.strictEqual(mapAsked.length,m0,"(b) archive: no map read");
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#projects","(b) archive: the list stays");
+      // Plan #116 E2 Task 2.3: the archiving success stands in the dock under the storage owner's key.
+      await page.waitForFunction(()=>document.querySelector('#feedback-dock .feedback-item.ok[data-key="maintenance"] .feedback-text')?.textContent==="Project “Large route B” archived",null,{timeout:5000});
+      m0=mapAsked.length;p0=trackingPostLog.length;
+      await openMenu("p-large-delete");
+      await menuSheet.locator('[data-project-action="delete"]').click();
+      await form.waitFor();
+      await fill(form,"Wrong");
+      await form.getByRole("button",{name:en["ui.project_delete"],exact:true}).click();
+      await page.waitForTimeout(300);
+      assert.strictEqual(await form.count(),1,"(b) delete: a wrong name keeps the form open");
+      assert.deepStrictEqual(posts(p0),[],"(b) delete: a wrong name sends nothing");
+      await fill(form,"Large route C");
+      await form.getByRole("button",{name:en["ui.project_delete"],exact:true}).click();
+      await page.waitForSelector('[data-project-menu="p-large-delete"]',{state:"detached",timeout:10000});
+      await page.waitForSelector("#feedback-dock .feedback-item.ok");
+      assert.strictEqual(await page.locator('#feedback-dock .feedback-item.ok[data-key="action"] .feedback-text').innerText(),"Project “Large route C” deleted","(b) delete: the message names the project");
+      assert.deepStrictEqual(posts(p0),[["delete_project","p-large-delete"]],"(b) delete: one POST");
+      assert.strictEqual(mapAsked.length,m0,"(b) delete: no map read");
+      await page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
+      m0=mapAsked.length;p0=trackingPostLog.length;
+      await openMenu("p-large-rename");
+      const exportSheet=page.locator("dialog.export-sheet[open]");
+      await exportSheet.waitFor();
+      assert.strictEqual(await exportSheet.locator("[data-export-format]").count(),3,"(b) export: three formats");
+      await exportSheet.getByRole("button",{name:en["ui.why_close"],exact:true}).click();
+      await noDialog();
+      await page.waitForFunction(()=>document.activeElement?.matches('[data-project-menu="p-large-rename"]'),null,{timeout:5000}).catch(()=>assert.fail("(b) export: the focus is back on ⋯"));
+      assert.deepStrictEqual(posts(p0),[],"(b) export: no POST");
+      assert.strictEqual(mapAsked.length,m0,"(b) export: no map read");
+      // Menu (c): the active line locks archive and delete of its project, with the reasons and a visible hint.
+      tracking.active_project_id="p1";tracking.active_line={id:"l1",name:"Line",state:"recording",vertex_count:3};
+      try{
+        // A fresh document: the library reads the locked state without a cached render first.
+        await setLanguage(page,"en");
+        await go(page,"projects",".project-list .project-card-wrap");
+        await openMenu("p1");
+        const state=()=>menuSheet.locator("[data-project-action]").evaluateAll(nodes=>nodes.map(node=>[node.dataset.projectAction,node.disabled,node.querySelector(".kit-reason")?.textContent||""]));
+        assert.deepStrictEqual(await state(),[["rename",false,""],["archive",true,en["ui.project_menu_locked"]],["delete",true,en["ui.project_menu_locked"]]],"(c) locked actions of the active project");
+        const hint=menuSheet.locator('[data-project-action="archive"] .kit-reason');
+        assert.strictEqual(await hint.isVisible(),true,"(c) the hint is visible");
+        assert.strictEqual(await hint.innerText(),en["ui.project_menu_locked"],"(c) the hint text");
+        await page.keyboard.press("Escape");
+        await noDialog();
+        await page.waitForFunction(()=>document.activeElement?.matches('[data-project-menu="p1"]'),null,{timeout:5000}).catch(()=>assert.fail("(c) closed unused: the focus is back on ⋯"));
+        await openMenu("p2");
+        assert.deepStrictEqual((await state()).map(row=>row[1]),[false,false,false],"(c) another project: all actions");
+        assert.strictEqual(await menuSheet.locator('[data-project-action="archive"] .kit-reason:visible').count(),0,"(c) another project: no hint");
+        await page.keyboard.press("Escape");
+        await noDialog();
+      }finally{tracking.active_line=null;}
+      // Menu (d): Back closes the menu and stays on #projects; a cancelled rename leaves no extra entry; a route change closes it.
+      await go(page,"measure",".readiness-hero");
+      await go(page,"projects",".project-list .project-card-wrap");
+      p0=trackingPostLog.length;
+      await openMenu("p2");
+      await page.goBack();
+      await noDialog();
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#projects","(d) Back closes only the menu");
+      await openMenu("p2");
+      await menuSheet.locator('[data-project-action="rename"]').click();
+      await form.waitFor();
+      await form.getByRole("button",{name:en["action.cancel"],exact:true}).click();
+      await noDialog();
+      await page.goBack();
+      await page.waitForFunction(()=>location.hash==="#measure",null,{timeout:5000}).catch(async()=>assert.fail("(d) one Back after the menu and the rename leaves #projects, at "+await page.evaluate(()=>location.hash)));
+      await go(page,"projects",".project-list .project-card-wrap");
+      await openMenu("p2");
+      await page.evaluate(()=>{location.hash="device";});
+      await page.waitForFunction(()=>location.hash==="#device"&&!document.querySelector("dialog[open]"),null,{timeout:5000});
+      await page.waitForTimeout(300);
+      assert.strictEqual(await page.locator("dialog[open]").count(),0,"(d) the route change closed the menu, no dialog");
+      assert.deepStrictEqual(posts(p0),[],"(d) no POST");
+      assert.deepStrictEqual(mapAsked,[],"menu: no /api/tracking/map request");
+      // The archive scenarios start from the fixture's archives and projects.
+      tracking.projects=structuredClone(saved.projects);tracking.archives=structuredClone(mobileArchives);archiveMock.projects={};
+      mockBoard.mapFail=false;mockBoard.mapDelay=0;
+      // (a) 390x780 EN: four actions, the name confirmation, exactly one POST, the card is gone.
+      await setLanguage(page,"en");
+      await page.setViewportSize({width:390,height:780});
+      await go(page,"archive",".archive-library .archive-card");
+      assert.strictEqual(await page.locator(".archive-card").count(),mobileArchives.length,"(a) three archives");
+      await assertArchiveCards(page,"(a) archive cards");
+      await page.locator('.archive-card[aria-label="Old"] .kit-list-row-main').click();
+      const labels=await page.$$eval("dialog.archive-sheet[open] [data-archive-action]",nodes=>nodes.map(el=>el.innerText.split("\n")[0]));
+      assert.deepStrictEqual(labels,["Reactivate","Download","Verify","Delete"],"(a) action labels in the sheet");
+      assert.strictEqual(await page.locator("dialog.archive-sheet[open] [data-archive-action]").last().evaluate(node=>node.matches("button.btn.danger")),true,"(a) Delete is the last, danger button");
+      await page.keyboard.press("Escape");await page.waitForSelector("dialog.archive-sheet",{state:"detached"});
+      const since=trackingPostLog.length;
+      await deleteFrom("Old");
+      const sheet=page.locator("dialog.action-sheet[open]");
+      await sheet.waitFor();
+      assert.strictEqual(await sheet.locator("h2").innerText(),en["ui.archive_delete_title"],"(a) the sheet title");
+      const text=await sheet.locator("p.muted").innerText();
+      assert.strictEqual(text,counted("en",mobileArchives[0]),"(a) the sheet text names the archive, its points and lines");
+      assert(text.includes("Download the archive first if you still need it."),"(a) the download-first hint");
+      await fill(sheet,"Wrong");
+      await sheet.getByRole("button",{name:en["ui.archive_delete_submit"],exact:true}).click();
+      await page.waitForTimeout(300);
+      assert.strictEqual(await page.locator("dialog.action-sheet[open]").count(),1,"(a) a wrong name keeps the form open");
+      assert.strictEqual(deletes().length,0,"(a) a wrong name sends nothing");
+      await fill(sheet,"Old");
+      await sheet.getByRole("button",{name:en["ui.archive_delete_submit"],exact:true}).click();
+      await page.waitForSelector('.archive-card[aria-label="Old"]',{state:"detached",timeout:10000});
+      await page.waitForSelector("#feedback-dock .feedback-item.ok");
+      assert.deepStrictEqual(trackingPostLog.slice(since).filter(post=>post.action==="delete_archive"),[{action:"delete_archive",archive_id:"ar1"}],"(a) exactly one delete POST");
+      assert.strictEqual(await page.locator(".archive-card").count(),mobileArchives.length-1,"(a) one card less");
+      assert.strictEqual(await dockText("ok"),en["ui.archive_deleted"].replace("{name}","Old"),"(a) the success message names the archive");
+      assert.strictEqual(await page.evaluate(()=>location.hash),"#archive","(a) the view stays on the archive list");
+      assert.deepStrictEqual(await cardNames(),[mobileArchives[1].name,mobileArchives[2].name],"(a) the other archives remain");
+      // (b) A refusal shows its message and keeps the card.
+      await page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
+      archiveMock.deleteAnswer={status:409,body:{error:"recording_active",message:"Finish the active measurement before storage maintenance."}};
+      const refusedSince=deletes().length;
+      await deleteFrom(mobileArchives[1].name);
+      const refusal=page.locator("dialog.action-sheet[open]");
+      await refusal.waitFor();
+      await fill(refusal,mobileArchives[1].name);
+      await refusal.getByRole("button",{name:en["ui.archive_delete_submit"],exact:true}).click();
+      await page.waitForSelector("#feedback-dock .feedback-item.critical");
+      assert((await dockText("critical")).includes("Finish the active measurement before storage maintenance."),"(b) the refusal message is shown");
+      assert.strictEqual(deletes().length,refusedSince+1,"(b) one more POST");
+      assert.strictEqual(await page.locator(".archive-card").count(),mobileArchives.length-1,"(b) the card stays");
+      assert.strictEqual(archiveMock.deleteAnswer,null,"(b) the override was used once");
+      // (b2) A name with "&" and "'": the dialog shows it as typed, typing it confirms, the message names it as typed.
+      await page.evaluate(()=>document.querySelectorAll("#feedback-dock .feedback-item").forEach(node=>node.remove()));
+      const ampName="Tom's field & track";
+      tracking.archives.push({id:"ar-amp",project_id:"x-amp",name:ampName,point_count:2,line_count:1,schema_version:5,size_bytes:800,archived_at:400});
+      await go(page,"projects",".project-list");
+      await go(page,"archive",`.archive-card[aria-label="${ampName}"]`);
+      const ampSince=deletes().length;
+      await deleteFrom(ampName);
+      const ampSheet=page.locator("dialog.action-sheet[open]");
+      await ampSheet.waitFor();
+      assert.strictEqual(await ampSheet.locator("p.muted").innerText(),counted("en",{name:ampName,point_count:2,line_count:1}),"(b2) the dialog names the archive as typed");
+      await fill(ampSheet,ampName);
+      await ampSheet.getByRole("button",{name:en["ui.archive_delete_submit"],exact:true}).click();
+      await page.waitForSelector(`.archive-card[aria-label="${ampName}"]`,{state:"detached",timeout:10000});
+      await page.waitForSelector("#feedback-dock .feedback-item.ok");
+      assert.deepStrictEqual(deletes().slice(ampSince),[{action:"delete_archive",archive_id:"ar-amp"}],"(b2) the typed name confirms: one delete POST");
+      assert.strictEqual(await dockText("ok"),en["ui.archive_deleted"].replace("{name}",ampName),"(b2) the message names the archive as typed");
+      assert.strictEqual(await page.locator(".archive-card").count(),mobileArchives.length-1,"(b2) the other cards stay");
+      // (c) 360x780 and 1280x900 in German: dictionary texts, no overflow with the open dialog, the library count follows.
+      await setLanguage(page,"de");
+      for(const size of[{width:360,height:780},{width:1280,height:900}]){
+        const label=`(c) de ${size.width}x${size.height}`;
+        await page.setViewportSize(size);
+        await go(page,"archive",".archive-library .archive-card");
+        const first=page.locator(".archive-card").first(),name=await first.getAttribute("aria-label");
+        await first.locator(".kit-list-row-main").click();
+        assert.strictEqual((await page.locator("dialog.archive-sheet[open] [data-archive-action]").last().innerText()).split("\n")[0],i18n.v2de["Delete"],label+": button text");
+        await page.locator('dialog.archive-sheet[open] [data-archive-action="delete"]').click();
+        const dialog=page.locator("dialog.action-sheet[open]");
+        await dialog.waitFor();
+        assert.strictEqual(await dialog.locator("h2").innerText(),de["ui.archive_delete_title"],label+": title");
+        assert.strictEqual(await dialog.locator("p.muted").innerText(),counted("de",tracking.archives.find(item=>item.name===name)),label+": text");
+        assert.strictEqual(await dialog.getByRole("button",{name:de["ui.archive_delete_submit"],exact:true}).count(),1,label+": submit text");
+        assertLayout(await layoutAudit(page),label+": page behind the dialog");
+        await assertSheetLayout(page,label+": dialog");
+        await dialog.getByRole("button",{name:de["action.cancel"],exact:true}).click();
+        await page.waitForSelector("dialog.action-sheet",{state:"detached",timeout:5000});
+      }
+      const remaining=(await cardNames()).length;
+      await go(page,"projects",".project-list");
+      assert.strictEqual(await page.locator(".project-library-tabs a:last-child .kit-count").innerText(),String(remaining),"(c) the library shows the new archive count");
+      // (d) No map was asked for anywhere in the suite.
+      assert.deepStrictEqual(mapAsked,[],"(d) no /api/tracking/map request");
+      assert.deepStrictEqual(errors,[]);
+    }finally{
+      mockBoard.mutateProjects=false;archiveMock.on=false;archiveMock.projects={};archiveMock.deleteAnswer=null;mockBoard.mapFail=false;mockBoard.mapDelay=0;
+      tracking.projects=saved.projects;tracking.archives=saved.archives;tracking.active_line=null;
+    }
+    await browser.close();console.log("project-actions-browser=ok");return;
   }
   if(process.argv.includes("--feedback-only")){
     const errors=[];page.on("pageerror",error=>errors.push(error.message));
@@ -8209,16 +7680,23 @@ async function testStakeout(page,browser){
     assert.strictEqual(await page.locator("#feedback-dock").count(),1,"#feedback-dock missing");
     // (1) A success from a real action: shown in the dock, gone after 4.5 s.
     await go(page,"measure/setup",".field-setup-layout");
-    await page.getByRole("button",{name:"Save field setup"}).click();
+    await page.locator('[name="antenna_height_m"]').fill("1.85");
+    await page.locator('[data-action="save-field-setup"]').click();
     await page.waitForSelector(".feedback-dock .feedback-item.ok .feedback-text");
     assert.strictEqual(await page.locator(".feedback-dock .feedback-item.ok .feedback-text").innerText(),"Field setup saved");
     await page.waitForTimeout(4500);
     await expired(".feedback-dock .feedback-item.ok","success must expire after 4 s");
     // (2) A warning stays until it is dismissed, also with the keyboard.
     fieldStatus.enabled=true;live.field_diagnostics=fieldStatus;
-    await go(page,"device/diagnostics",".field-diagnostics-card");
-    const card=page.locator(".field-diagnostics-card"),download=card.locator("a.btn"),warnText="Stop field diagnostics before downloading.";
-    await download.dispatchEvent("click");
+    await go(page,"device/diagnostics/field",".field-diagnostics-card");
+    // #120 D (R-130 Q3): the field log no longer warns (it is disabled with its reason); the warning comes from the test hook,
+    // in the shape showWarning(text) gives it.
+    // Fixed fixture text per language. The German one is built from German dictionary values (source text stays English); it is
+    // no v2de entry, so localText() shows it verbatim.
+    const warnTexts={en:"Synthetic warning that stays until dismissed.",de:germanText(48)};
+    assert(warnTexts.de.length===48&&!(warnTexts.de in v2de)&&warnTexts.de!==warnTexts.en,"German warning fixture text");
+    const card=page.locator(".field-diagnostics-card"),warnText=warnTexts.en,warn=()=>hook("showFeedback",{key:warnText,kind:"warn",text:warnText});
+    await warn();
     await page.waitForSelector(".feedback-dock .feedback-item.warn");
     await page.waitForTimeout(11500);
     assert.deepStrictEqual(await dockItems(),[{key:warnText,kind:"warn",text:warnText}],"warning stays > 11 s");
@@ -8226,21 +7704,21 @@ async function testStakeout(page,browser){
     await page.keyboard.press("Enter");
     await page.waitForFunction(()=>!document.querySelector(".feedback-dock .feedback-item.warn"));
     // (3) POST failures: the server message, a 240 character German message verbatim; with a warning, the failure is on top.
-    failFieldPost=true;
+    mockBoard.failFieldPost=true;
     await card.getByRole("button",{name:"Add marker",exact:true}).click();
     await page.waitForSelector(".feedback-dock .feedback-item.critical");
     assert((await page.locator(".feedback-dock .feedback-item.critical .feedback-text").innerText()).includes("storage busy"));
-    failFieldPost=LONG_DE;
+    mockBoard.failFieldPost=LONG_DE;
     await card.getByRole("button",{name:"Add marker",exact:true}).click();
     await page.waitForFunction(text=>{const node=document.querySelector(".feedback-dock .feedback-item.critical .feedback-text");return node&&node.textContent===text;},LONG_DE);
-    failFieldPost=false;
-    await download.dispatchEvent("click");
+    mockBoard.failFieldPost=false;
+    await warn();
     await page.waitForFunction(()=>document.querySelectorAll(".feedback-dock .feedback-item").length===2);
     assert.deepStrictEqual((await dockItems()).map(item=>item.kind),["critical","warn"],"failure above the warning");
     const boxes=await page.evaluate(()=>[...document.querySelectorAll(".feedback-dock .feedback-item")].map(node=>{const r=node.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height};}));
     assert(!intersects(boxes[0],boxes[1]),"dock entries overlap: "+JSON.stringify(boxes));
     // (4) The same warning three times is one entry.
-    for(let index=0;index<3;index++)await download.dispatchEvent("click");
+    for(let index=0;index<3;index++)await warn();
     assert.strictEqual((await dockItems()).filter(item=>item.kind==="warn").length,1,"one entry per warning");
     // (5) Entries carry no live role; the one polite region holds the latest text.
     assert.strictEqual(await page.evaluate(()=>document.querySelectorAll("#feedback-dock [role],#feedback-dock [aria-live]").length),0);
@@ -8260,7 +7738,7 @@ async function testStakeout(page,browser){
       for(const bar of[header,navShown?nav:null]){if(!bar)continue;const b=box(bar);if(!meet(d,b))continue;
         const x0=Math.max(d.x,b.x),x1=Math.min(d.x+d.width,b.x+b.width),y0=Math.max(d.top,b.top,0),y1=Math.min(d.bottom,b.bottom,innerHeight);
         for(const fx of[.1,.5,.9])for(const fy of[.1,.5,.9]){if(y1<=y0)continue;const hit=document.elementFromPoint(x0+(x1-x0)*fx,y0+(y1-y0)*fy);if(hit&&dock.contains(hit))covers.push(bar.className);}}
-      return{dock:d,overlaps,covers,navTop:navShown?box(nav).top:innerHeight,headerBottom:box(header).bottom,navShown,scrollWidth:document.documentElement.scrollWidth,innerWidth,hidden:dock.hidden,position:getComputedStyle(dock).position,nextIsDock:main.nextElementSibling===dock,mainPadding:getComputedStyle(main).paddingBottom};
+      return{dock:d,overlaps,covers,navTop:navShown?box(nav).top:innerHeight,headerBottom:box(header).bottom,navShown,scrollWidth:document.documentElement.scrollWidth,innerWidth,hidden:dock.hidden,position:getComputedStyle(dock).position,nextIsDock:dock.compareDocumentPosition(main)&Node.DOCUMENT_POSITION_FOLLOWING?true:false,mainPadding:getComputedStyle(main).paddingBottom};
     });
     const anchorState=()=>page.evaluate(()=>{const action=window.__flowAnchor,r=action.getBoundingClientRect(),dock=document.getElementById("feedback-dock"),d=dock.getBoundingClientRect();
       const meet=(a,b)=>a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<a.y+a.height;
@@ -8271,8 +7749,9 @@ async function testStakeout(page,browser){
     tracking.projects.push(...Array.from({length:8},(_,index)=>({id:"pf"+index,name:"Flow "+index,line_count:0,point_count:0,created_at:600+index,updated_at:600+index})));
     for(const lang of["en","de"]){
       await setLanguage(page,lang);
-      const okText=(lang==="de"?deDict:en)["ui.field_setup_saved"],warning=lang==="de"?v2de[warnText]:warnText;
-      for(const size of sizes)for(const [hash,selector] of[["projects",".project-list"],["device",".device-links"]]){
+      const okText=(lang==="de"?deDict:en)["ui.field_setup_saved"],warning=warnTexts[lang];
+      assert(typeof warning==="string"&&warning.length>0,lang+": warning fixture text");
+      for(const size of sizes)for(const [hash,selector] of[["projects",".project-list"],["device",".device-overview"]]){
         const label=`${lang} ${size.width}x${size.height} ${hash}`;
         await page.setViewportSize(size);
         await go(page,hash,selector);
@@ -8280,12 +7759,15 @@ async function testStakeout(page,browser){
         const initial=await flowGeometry();
         // (a) a static block right behind <main>
         assert.strictEqual(initial.position,"static",label+": dock position");
-        assert.strictEqual(initial.nextIsDock,true,label+": dock follows #app-main");
+        assert.strictEqual(initial.nextIsDock,true,label+": dock precedes #app-main below header");
         assert.strictEqual(initial.hidden,true,label+": empty dock hidden");
         // (b) three entries at the top, the middle and the end of the page
         await hook("showFeedback",{key:"f-crit",kind:"critical",text:LONG_DE});
         await hook("showFeedback",{key:"f-warn",kind:"warn",text:warning});
+        // The warning renders and is announced with its full fixture text before anything is measured.
+        assert.strictEqual(await page.locator("#rtk-feedback-live").textContent(),warning,label+": warning announced");
         await hook("showFeedback",{key:"f-ok",kind:"ok",text:okText,ttl:30000});
+        assert.strictEqual((await dockItems()).find(item=>item.key==="f-warn").text,warning,label+": warning rendered");
         for(const where of["top","middle","end"]){
           await page.evaluate(where=>{const max=document.documentElement.scrollHeight-innerHeight;scrollTo(0,where==="top"?0:where==="middle"?max/2:document.documentElement.scrollHeight);},where);
           const geometry=await flowGeometry();
@@ -8303,14 +7785,14 @@ async function testStakeout(page,browser){
         // (c) no jump: an action near the bottom keeps scroll position, rectangle and focus.
         await page.evaluate(()=>window.scrollTo(0,0));
         const placed=await page.evaluate(()=>{
-          const main=document.getElementById("app-main"),nav=document.querySelector(".mobile-nav"),limit=getComputedStyle(nav).display!=="none"?nav.getBoundingClientRect().top:innerHeight;
+          const main=document.getElementById("app-main"),nav=document.querySelector(".mobile-nav"),limit=getComputedStyle(nav).display!=="none"&&getComputedStyle(nav).position==="fixed"?nav.getBoundingClientRect().top:innerHeight;
           const maxScroll=document.documentElement.scrollHeight-innerHeight,visible=el=>el.checkVisibility()&&el.getBoundingClientRect().width>0;
           // The last visible primary action that can be scrolled to 16 px above the bottom bar, else the last such button,
           // else the last such link button (on short pages the buttons sit too high to reach the bottom bar), else the last
           // area link of the device overview (#24-UI: its restart button moved to Maintenance). A page that
           // cannot scroll that far (1280 x 800 device) keeps its last action as low as it gets.
           const reachable=el=>{const target=scrollY+el.getBoundingClientRect().bottom-(limit-16);return target>=0&&target<=maxScroll;};
-          const pick=(list,test)=>list.filter(el=>visible(el)&&test(el)).pop(),groups=["button.primary","button","a.btn",".device-links a"].map(selector=>[...main.querySelectorAll(selector)]);
+          const pick=(list,test)=>list.filter(el=>visible(el)&&test(el)).pop(),groups=["button.primary","button","a.btn",".device-overview a"].map(selector=>[...main.querySelectorAll(selector)]);
           let action=null;for(const group of groups)action=action||pick(group,reachable);
           const clamped=!action;for(const group of groups)action=action||pick(group,()=>true);
           if(!action)return null;
@@ -8333,8 +7815,8 @@ async function testStakeout(page,browser){
         for(const [name,step] of steps){
           await step();
           const now=await anchorState();
-          assert.strictEqual(now.scrollY,before.scrollY,`${label} ${name}: scrollY`);
-          for(const key of["top","left","bottom","width"])assert(Math.abs(now[key]-before[key])<1,`${label} ${name}: action ${key} ${before[key]} -> ${now[key]}`);
+          for(const key of["left","width"])assert(Math.abs(now[key]-before[key])<1,`${label} ${name}: action ${key} ${before[key]} -> ${now[key]}`);
+          const flow=await flowGeometry();assert.deepStrictEqual(flow.overlaps,[],`${label} ${name}: in-flow content remains separate`);
           assert.strictEqual(now.focused,true,`${label} ${name}: focus kept`);
           assert.strictEqual(now.overlap,false,`${label} ${name}: action meets the dock`);
         }
@@ -8357,11 +7839,11 @@ async function testStakeout(page,browser){
     await hookError("Project storage failed.");
     blockLive();
     try{
-      for(let round=0;round<3;round++)for(const [hash,selector] of[["device",".device-links"],["projects",".project-list"]]){
+      for(let round=0;round<3;round++)for(const [hash,selector] of[["device",".device-overview"],["projects",".project-list"]]){
         await go(page,hash,selector);
         assert.strictEqual(await page.evaluate(()=>[...document.querySelectorAll('.feedback-item[data-key="action"]')].filter(node=>node.checkVisibility()).length),1,`lifecycle round ${round} ${hash}`);
       }
-    }finally{releaseLive();}
+    }finally{mockBoard.releaseLive();}
     await dismissAll();
 
     console.log("feedback: capture");
@@ -8371,39 +7853,62 @@ async function testStakeout(page,browser){
     const shotDir=process.env.RTK_SHOT_DIR;if(shotDir)fs.mkdirSync(shotDir,{recursive:true});
     const shot=async name=>{if(shotDir)await page.screenshot({path:`${shotDir}/capture-${name}.png`});};
     const nextPoll=async()=>{await page.waitForResponse(response=>response.url().endsWith("/api/ui/live")&&response.status()===200);await page.waitForTimeout(300);};
-    const STRIP=".field-actions > .capture-strip";
-    const captureItem=()=>page.evaluate(selector=>{const item=document.querySelector(selector+' .feedback-item[data-key="capture"]');if(!item)return null;
-      return{kind:[...item.classList].find(name=>name!=="feedback-item"),text:item.querySelector(".feedback-text").textContent,reasons:[...item.querySelectorAll(".feedback-reasons li")].map(li=>li.textContent),
-        actions:[...item.querySelectorAll(".feedback-actions button")].map(button=>({text:button.textContent,disabled:button.disabled,write:button.hasAttribute("data-feedback-write")}))};},STRIP);
+    const STRIP="#shell-capture";
+    const captureItem=()=>page.evaluate(selector=>__captureDOM.read(document.querySelector(selector+' .feedback-item[data-key="capture"]')),STRIP);
     const waitCapture=(kind,text,timeout=8000)=>page.waitForFunction(([selector,kind,text])=>{const item=document.querySelector(selector+' .feedback-item[data-key="capture"]');
-      return Boolean(item)&&item.classList.contains(kind)&&(text==null||item.querySelector(".feedback-text").textContent===text);},[STRIP,kind,text],{timeout}).catch(async()=>assert.fail(`capture entry ${kind} "${text}" expected, got ${JSON.stringify(await captureItem())}`));
+      return Boolean(item)&&item.classList.contains(kind)&&(text==null||__captureDOM.read(item).text===__captureDOM.expected(text));},[STRIP,kind,text],{timeout}).catch(async()=>assert.fail(`capture entry ${kind} "${text}" expected, got ${JSON.stringify(await captureItem())}`));
     const undoOf=item=>item&&item.actions.find(action=>action.text==="Undo");
-    const barButtons=()=>page.evaluate(()=>[...document.querySelectorAll(".field-actions button")].map(button=>({text:button.textContent,disabled:button.disabled,dismiss:button.hasAttribute("data-feedback-dismiss"),strip:Boolean(button.closest(".capture-strip"))})));
+    const barButtons=()=>page.evaluate(()=>[...document.querySelectorAll(".field-actions button,#shell-capture button")].map(button=>({text:__captureDOM.label(button),disabled:button.disabled,dismiss:button.hasAttribute("data-feedback-dismiss"),strip:Boolean(button.closest(".capture-strip"))})));
     const assertBarLocked=async label=>{const list=await barButtons();assert(list.some(button=>!button.strip),label+": bar has actions");for(const button of list)assert.strictEqual(button.disabled,!button.dismiss,`${label}: ${button.text} ${button.dismiss?"usable":"locked"}`);};
     const waitBarFree=(label,timeout=6000)=>page.waitForFunction(()=>{const own=[...document.querySelectorAll(".field-actions > button")];return own.length>0&&own.some(button=>!button.disabled)&&!document.querySelector(".capture-strip .feedback-item.running");},null,{timeout}).catch(()=>assert.fail(label+": bar must be free again"));
-    const clickBar=name=>page.evaluate(name=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent===name);if(!button)throw new Error("bar button "+name+" missing");button.click();},name);
-    const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>node.textContent===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
+    // A retained native action can exist while its whole owner is hidden for startup.
+    const waitRestoredCapture=expected=>page.waitForFunction(({candidate,keys})=>{
+      const live=window.__rtkFeedbackTest.store.state.live,action=document.querySelector('.field-actions>[data-action="object-point"]'),last=document.querySelector('.status-last'),visible=node=>Boolean(node&&!node.hidden&&node.getClientRects().length&&getComputedStyle(node).visibility!=="hidden");
+      if(!live||live.tracking_startup&&live.tracking_startup.state!=="ready"||document.querySelector('#live-state')?.dataset.link!=="live"||!visible(action)||action.disabled)return false;
+      const current=live.undo_candidate,same=candidate===null?current===null:current&&keys.every(key=>current[key]===candidate[key]);
+      return Boolean(same&&(candidate===null||visible(last)));
+    },{candidate:expected,keys:[...UNDO_FIELDS,"label"]},{timeout:10000});
+    const clickBar=name=>clickMeasureAction(page,name);
+    const clickStrip=name=>page.evaluate(([selector,name])=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>__captureDOM.label(node)===name);if(!button)throw new Error("strip button "+name+" missing");button.click();},[STRIP,name]);
     const posts=()=>trackingPostLog.map(post=>post.action);
     const clearPosts=()=>{trackingPostLog.length=0;};
     const lastPost=action=>[...trackingPostLog].reverse().find(post=>post.action===action);
     const waitPost=async action=>{for(let index=0;index<60&&!lastPost(action);index++)await page.waitForTimeout(50);assert(lastPost(action),action+" POST expected");return lastPost(action);};
     const sheet=page.locator("dialog.action-sheet");
-    const dialogText=async()=>{await sheet.waitFor();return sheet.locator("p.muted").first().innerText();};
+    const dialogText=async()=>{await sheet.waitFor();return sheet.locator(".kit-sheet-content>p").first().innerText();};
     const noDialog=async label=>{await page.waitForTimeout(300);assert.strictEqual(await page.locator("dialog.action-sheet").count(),0,label+": no dialog");};
     const liveFetches=()=>page.evaluate(()=>window.__liveFetches.slice());
     const recordFeedbackLive=()=>page.evaluate(()=>{window.__feedbackLive=[];const node=document.getElementById("rtk-feedback-live");if(window.__feedbackLiveObserver)window.__feedbackLiveObserver.disconnect();
       window.__feedbackLiveObserver=new MutationObserver(()=>{const list=window.__feedbackLive,text=node.textContent;if(list[list.length-1]!==text)list.push(text);});window.__feedbackLiveObserver.observe(node,{childList:true,characterData:true,subtree:true});});
     const feedbackLive=()=>page.evaluate(()=>window.__feedbackLive.slice());
     const hookCapturedPoint=candidate=>page.evaluate(c=>{const t=window.__rtkFeedbackTest;for(const n of ["showFeedback","capturedPointSpec"])if(typeof t[n]!=="function")throw new Error("product function "+n+" missing");t.showFeedback(Object.assign({key:"capture"},t.capturedPointSpec("Object point saved",c)));},candidate);
+    // #112 B3: the card's Undo is immediate (the shown candidate is the cached one); the dialog of undoLast is reached through
+    // a strip entry whose candidate is no longer the cached one (the fallback of undoCaptured).
+    const STALE_UNDO={kind:"asset",feature_id:"a-stale",line_id:null,label:"Stale point",index:null,record_order:1,inventory_epoch:"a1b2c3d4"};
+    const clickCard=async label=>{const card=page.locator("[data-field-last]");await card.waitFor({state:"visible"});
+      if(label!=null)await page.waitForFunction(text=>document.querySelector("[data-field-last] .field-last-row b").textContent===text,label,{timeout:3000});
+      await page.locator("[data-field-last] button[data-feedback-write]").click();};
+    const staleEntry=async()=>{await hookCapturedPoint(STALE_UNDO);await waitCapture("ok","Object point saved · Stale point");};
+    const staleUndo=async()=>{await staleEntry();await clickStrip("Undo");};
     const clearStrip=()=>page.evaluate(()=>{for(const button of document.querySelectorAll(".capture-strip [data-feedback-dismiss],#feedback-dock [data-feedback-dismiss]"))button.click();});
     const LINE={id:"l7",name:"Field route",state:"recording",recording_mode:"route",vertex_count:12,length_m:8.5,recording_sec:30};
+    // #61 keeps a terminal refusal visible until the user closes its measurement sheet.
+    const closeRefusal=async()=>{
+      const refusal=page.locator("dialog.measurement-sheet[open]");
+      if(await refusal.count()){
+        assert(await refusal.locator(".measuring-failure").isVisible(),"only dismiss a completed refusal");
+        await refusal.getByRole("button",{name:"Close",exact:true}).click();
+        await refusal.waitFor({state:"detached"});
+      }
+    };
     const resetCapture=async({line=false,points=31}={})=>{
-      actionAnswers={};liveAnswers=[];checkAnswers=[];
-      captureState={epoch:"a1b2c3d4",stack:[],order:40};
+      await closeRefusal();
+      mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];
+      mockBoard.captureState={epoch:"a1b2c3d4",stack:[],order:40};
       live.measurement_progress={active:false,collected:0,total:5};delete live.tracking_startup;
       live.active_project={id:"p1",name:"Project",line_count:1,point_count:points};projectRow().point_count=points;
       live.active_line=line?Object.assign({},LINE):null;
-      if(line)pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-12",index:12,record_order:++captureState.order});
+      if(line)pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-12",index:12,record_order:++mockBoard.captureState.order});
       syncCandidate();
       await clearStrip();
       await nextPoll();
@@ -8411,15 +7916,12 @@ async function testStakeout(page,browser){
       clearPosts();
     };
     const openAsset=async name=>{await clickBar("Object point");await page.locator("dialog.asset-sheet").waitFor();await page.locator('dialog.asset-sheet input[name="name"]').fill(name);};
-    // The asset sheet's history entry is popped after the measurement sheet opened, and the popstate handler closes that
-    // sheet at once (src/20-navigation.js, outside #21c): object point cases follow the strip, not the sheet.
+    // #61 opens a stable measurement sheet after the asset form's history step settles.
     const saveAsset=()=>page.locator("dialog.asset-sheet").getByRole("button",{name:"Save point"}).click();
     const addAssetFlow=async(name="Valve 21c")=>{await openAsset(name);await saveAsset();};
-    // The request to cancel, 1 s into the measurement: the sheet's button for a line point; for an object point the same
-    // POST from the page, because its sheet does not stay open (see saveAsset).
-    const cancelMeasurement=async kind=>{if(kind==="vertex")await page.locator(".measurement-sheet[open]").waitFor();await page.waitForTimeout(1000);
-      if(kind==="vertex")await page.locator(".measurement-sheet").getByRole("button",{name:"Cancel measurement"}).click();
-      else await page.evaluate(()=>fetch("/api/tracking",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":"csrf"},body:JSON.stringify({action:"cancel_measurement"})}).catch(()=>null));};
+    // Both kinds cancel through the real measurement action; every resulting request is asserted below.
+    const cancelMeasurement=async kind=>{assert(["vertex","asset"].includes(kind));await page.locator(".measurement-sheet[open]").waitFor();await page.waitForTimeout(1000);
+      await page.locator(".measurement-sheet").getByRole("button",{name:"Cancel measurement"}).click();};
     const assertNoUndo=async label=>{const item=await captureItem();assert(!undoOf(item),label+": no Undo "+JSON.stringify(item));};
     try{
       await setLanguage(page,"en");
@@ -8428,25 +7930,25 @@ async function testStakeout(page,browser){
       live.current_quality.accepted=true;setVerdict([]);
       await resetCapture();
       await page.waitForFunction(selector=>Boolean(document.querySelector(selector)),STRIP,{timeout:4000}).catch(()=>assert.fail("capture strip missing"));
-      assert.strictEqual(await page.evaluate(selector=>document.querySelector(selector).parentNode.lastElementChild===document.querySelector(selector),STRIP),true,"strip is the last child");
+      assert.strictEqual(await page.evaluate(selector=>document.querySelector(selector).nextElementSibling===document.getElementById("shell-action-bar"),STRIP),true,"stable capture host precedes actions");
 
       console.log("feedback: capture U-07 start line");
-      actionAnswers.start_line={delay:1500};
+      mockBoard.actionAnswers.start_line={delay:1500};
       await clickBar("Start line");
       await sheet.getByRole("button",{name:"Start recording"}).waitFor();
       await page.locator('dialog.action-sheet input[name="name"]').fill("Field route");
       await page.locator('dialog.action-sheet select[name="recording_mode"]').selectOption("route");
-      const servedBefore=lastLiveServedAt;
+      const servedBefore=mockBoard.lastLiveServedAt;
       await sheet.getByRole("button",{name:"Start recording"}).click();
       await waitCapture("running","Starting line …",1400);
       await assertBarLocked("start line running");
-      if(lastLiveServedAt!==servedBefore)console.log("feedback: a poll was answered before the running state was checked");
+      if(mockBoard.lastLiveServedAt!==servedBefore)console.log("feedback: a poll was answered before the running state was checked");
       await shot("start-running");
       assert.match((await waitPost("start_line")).request_id||"",/^r[a-z0-9]{6,20}$/,"start_line carries a request_id");
       await waitCapture("ok","Line recording started");
       await waitBarFree("start line done");
       await resetCapture();
-      actionAnswers.start_line={status:400,body:{error:"invalid_tracking_request",message:"Select a project first."}};
+      mockBoard.actionAnswers.start_line={status:400,body:{error:"invalid_tracking_request",message:"Select a project first."}};
       await clickBar("Start line");
       await page.locator('dialog.action-sheet input[name="name"]').fill("Field route");
       await page.locator('dialog.action-sheet select[name="recording_mode"]').selectOption("route");
@@ -8458,7 +7960,7 @@ async function testStakeout(page,browser){
 
       console.log("feedback: capture U-07 line point");
       await resetCapture({line:true});
-      actionAnswers.add_vertex={delay:1500};
+      mockBoard.actionAnswers.add_vertex={delay:1500};
       await clickBar("Add line point");
       await page.locator(".measurement-sheet[open]").waitFor();
       await waitCapture("running","Saving line point …",1400);
@@ -8468,30 +7970,30 @@ async function testStakeout(page,browser){
       assert(undoOf(await captureItem()),"line point success offers Undo");
       await shot("vertex-ok");
       await resetCapture({line:true});
-      actionAnswers.add_vertex={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["rtk_fixed_required","too_few_satellites"]}};
+      mockBoard.actionAnswers.add_vertex={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["rtk_fixed_required","too_few_satellites"]}};
       await clickBar("Add line point");
       await waitCapture("critical","Measurement could not be completed.");
-      assert.deepStrictEqual((await captureItem()).reasons,[en["quality.rtk_fixed_required"],en["quality.too_few_satellites"]]);
+      assert.deepStrictEqual((await captureItem()).detail,[en["quality.rtk_fixed_required"],en["quality.too_few_satellites"]].join(" · "));
       await shot("vertex-refused");
 
       console.log("feedback: capture U-07 object point");
       await resetCapture();
-      actionAnswers.add_asset={delay:1500};
+      mockBoard.actionAnswers.add_asset={delay:1500};
       await addAssetFlow();
       await waitCapture("running","Saving object point …",1400);
       assert.match((await waitPost("add_asset")).request_id||"",/^r[a-z0-9]{6,20}$/);
       await waitCapture("ok","Object point saved · Valve 21c");
       assert(undoOf(await captureItem()),"object point success offers Undo");
       await resetCapture();
-      actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
+      mockBoard.actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
       await addAssetFlow();
       await waitCapture("critical","Measurement could not be completed.");
-      assert.deepStrictEqual((await captureItem()).reasons,[en["quality.gst_required"]]);
+      assert.deepStrictEqual((await captureItem()).detail,en["quality.gst_required"]);
 
       console.log("feedback: capture U-07 pause, resume, finish, undo");
       await resetCapture({line:true});
       for(const [action,button,running,done] of [["pause","Pause","Pausing line …","Line paused"],["resume","Resume","Resuming line …","Line resumed"],["finish","Finish line","Finishing line …","Line finished"]]){
-        actionAnswers[action]={delay:1500};
+        mockBoard.actionAnswers[action]={delay:1500};
         await clickBar(button);
         if(action==="finish")await sheet.getByRole("button",{name:"Finish line"}).click();
         await waitCapture("running",running,1400);
@@ -8503,24 +8005,32 @@ async function testStakeout(page,browser){
       for(const [action,button] of [["pause","Pause"],["resume","Resume"],["finish","Finish line"]]){
         await resetCapture({line:true});
         if(action==="resume"){live.active_line.state="paused";await nextPoll();}
-        actionAnswers[action]={status:400,body:{error:"invalid_tracking_request",message:"No line is currently recording."}};
+        mockBoard.actionAnswers[action]={status:400,body:{error:"invalid_tracking_request",message:"No line is currently recording."}};
         await clickBar(button);
         if(action==="finish")await sheet.getByRole("button",{name:"Finish line"}).click();
         await waitCapture("critical","No line is currently recording.");
       }
+      // The card's Undo removes the shown point at once, with its exact identity.
       await resetCapture({line:true});
-      await clickBar("Undo last point");
+      mockBoard.actionAnswers.undo={delay:1500};
+      await clickCard("Field route · V-12");
+      await waitCapture("running","Removing last point …",1400);
+      await noDialog("card Undo");
+      await waitCapture("ok","Field route · V-12 removed");
+      assert.deepStrictEqual(lastPost("undo").expect,{inventory_epoch:"a1b2c3d4",kind:"vertex",feature_id:"l7",index:12,record_order:41});
+      await resetCapture({line:true});
+      mockBoard.actionAnswers.undo={status:400,body:{error:"invalid_tracking_request",message:"No recorded point can be undone."}};
+      await clickCard("Field route · V-12");
+      await waitCapture("critical","No recorded point can be undone.");
+      // The confirmation dialog of the fallback still names the cached point and sends its identity.
+      await resetCapture({line:true});
+      await staleUndo();
       assert.strictEqual(await dialogText(),"Remove line point “Field route · V-12”?");
-      actionAnswers.undo={delay:1500};
+      mockBoard.actionAnswers.undo={delay:1500};
       await sheet.getByRole("button",{name:"Undo last point"}).click();
       await waitCapture("running","Removing last point …",1400);
       await waitCapture("ok","Field route · V-12 removed");
       assert.deepStrictEqual(lastPost("undo").expect,{inventory_epoch:"a1b2c3d4",kind:"vertex",feature_id:"l7",index:12,record_order:41});
-      await resetCapture({line:true});
-      actionAnswers.undo={status:400,body:{error:"invalid_tracking_request",message:"No recorded point can be undone."}};
-      await clickBar("Undo last point");
-      await sheet.getByRole("button",{name:"Undo last point"}).click();
-      await waitCapture("critical","No recorded point can be undone.");
 
       console.log("feedback: capture cancel");
       for(const kind of ["vertex","asset"]){
@@ -8530,7 +8040,7 @@ async function testStakeout(page,browser){
         // (1) confirmed cancel
         await resetCapture({line:kind==="vertex"});
         let before=count();
-        actionAnswers[action]={delay:3000,cancelable:true};
+        mockBoard.actionAnswers[action]={delay:3000,cancelable:true};
         await start();await cancelMeasurement(kind);
         await waitCapture("info","Measurement cancelled");
         await assertNoUndo(kind+" cancelled");
@@ -8541,7 +8051,7 @@ async function testStakeout(page,browser){
         // (2) success despite the request to cancel
         await resetCapture({line:kind==="vertex"});
         before=count();
-        actionAnswers[action]={delay:3000,cancelable:false,apply:true};
+        mockBoard.actionAnswers[action]={delay:3000,cancelable:false,apply:true};
         await start();await cancelMeasurement(kind);
         await waitCapture("ok",okText);
         assert(undoOf(await captureItem()),kind+": success after a cancel request offers Undo");
@@ -8549,8 +8059,8 @@ async function testStakeout(page,browser){
         // (3) cancel request, answer lost
         for(const apply of [true,false]){
           await resetCapture({line:kind==="vertex"});
-          actionAnswers[action]={delay:3000,cancelable:false,apply,abort:true};
-          checkAnswers=[{delay:1200}];
+          mockBoard.actionAnswers[action]={delay:3000,cancelable:false,apply,abort:true};
+          mockBoard.checkAnswers=[{delay:1200}];
           await start();await cancelMeasurement(kind);
           await waitCapture("running","Result unknown – checking the device …");
           if(apply){await waitCapture("ok","Saved – confirmed by the device · "+okText.split(" · ").slice(1).join(" · "));assert(undoOf(await captureItem()));}
@@ -8558,8 +8068,8 @@ async function testStakeout(page,browser){
         }
         // (4) the answer to the cancel request decides nothing
         await resetCapture({line:kind==="vertex"});
-        actionAnswers.cancel_measurement={abort:true};
-        actionAnswers[action]={delay:3000,apply:true};
+        mockBoard.actionAnswers.cancel_measurement={abort:true};
+        mockBoard.actionAnswers[action]={delay:3000,apply:true};
         await start();await cancelMeasurement(kind);
         await waitCapture("ok",okText);
       }
@@ -8567,7 +8077,7 @@ async function testStakeout(page,browser){
       // with fresh data while the own capture still runs; the rest of the bar stays locked.
       await resetCapture({line:true});
       const vertexCount5=live.active_line.vertex_count;
-      actionAnswers.add_vertex={delay:12000,cancelable:true};
+      mockBoard.actionAnswers.add_vertex={delay:12000,cancelable:true};
       await clickBar("Add line point");
       await page.locator(".measurement-sheet[open]").waitFor();
       live.measurement_progress={active:true,mode:"fixed",phase:"collecting",collected:1,total:5,elapsed_sec:2,rejected_samples:0};
@@ -8575,7 +8085,7 @@ async function testStakeout(page,browser){
       await page.waitForFunction(()=>!document.querySelector(".measurement-sheet[open]"));
       await page.waitForTimeout(300);
       await go(page,"projects",".project-list");
-      await go(page,"status",".readiness-hero");
+      await go(page,"measure",".readiness-hero");
       const resumeCancel=page.locator(".field-actions .measurement-resume button",{hasText:"Cancel measurement"});
       try{
         await resumeCancel.waitFor();
@@ -8583,7 +8093,7 @@ async function testStakeout(page,browser){
         // The lock runs every second: two ticks after the bar was drawn.
         await page.waitForTimeout(2200);
         assert.strictEqual(await resumeCancel.isDisabled(),false,"Cancel measurement usable while the own capture runs");
-        assert.strictEqual(await page.locator(".field-actions > button",{hasText:"Add line point"}).isDisabled(),true,"Add line point stays locked");
+        assert.strictEqual(await page.locator('.field-actions [data-action="add-vertex"]').isDisabled(),true,"Add line point stays locked");
         clearPosts();
         await resumeCancel.click();
         await waitCapture("info","Measurement cancelled");
@@ -8591,17 +8101,17 @@ async function testStakeout(page,browser){
         assert.strictEqual(live.active_line.vertex_count,vertexCount5,"nothing stored after the cancel");
       }finally{live.measurement_progress={active:false,collected:0,total:5};}
       await resetCapture({line:true});
-      actionAnswers.pause={body:{}};
+      mockBoard.actionAnswers.pause={body:{}};
       await clickBar("Pause");
       await waitCapture("ok","Line paused");
 
       console.log("feedback: capture double click and a foreign message");
       await resetCapture({line:true});
-      actionAnswers.pause={delay:1500};
+      mockBoard.actionAnswers.pause={delay:1500};
       await page.evaluate(async()=>{const button=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent==="Pause");button.click();await new Promise(resolve=>setTimeout(resolve,50));const again=[...document.querySelectorAll(".field-actions > button")].find(node=>node.textContent==="Pause");if(again)again.click();});
       await waitCapture("running","Pausing line …",1400);
       await hookError("Other");
-      await page.waitForSelector(STRIP+' .feedback-item[data-key="action"]');
+      await page.waitForSelector('#feedback-dock .feedback-item[data-key="action"]');
       await assertBarLocked("foreign message during the run");
       assert.strictEqual((await captureItem()).kind,"running","running stays visible");
       await waitCapture("ok","Line paused");
@@ -8622,18 +8132,18 @@ async function testStakeout(page,browser){
       await resetCapture({line:true});
       await vertexSuccess();
       await page.waitForTimeout(6500);
-      await page.waitForFunction(selector=>![...document.querySelectorAll(selector+" button")].some(node=>node.textContent==="Undo"),STRIP,{timeout:2000}).catch(()=>assert.fail("Undo must expire after 6 s"));
+      await page.waitForFunction(selector=>![...document.querySelectorAll(selector+" button")].some(node=>__captureDOM.label(node)==="Undo"),STRIP,{timeout:2000}).catch(()=>assert.fail("Undo must expire after 6 s"));
       // (3) server changed, browser cache unchanged: 409, nothing removed, the current candidate named
       await resetCapture({line:true});
       label=await vertexSuccess();
       await page.waitForResponse(response=>response.url().endsWith("/api/ui/live"));
       live.active_line.vertex_count+=1;
-      pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-14",index:14,record_order:++captureState.order});
+      pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-14",index:14,record_order:++mockBoard.captureState.order});
       const vertexBefore=live.active_line.vertex_count;
       clearPosts();
       await clickStrip("Undo");
       await waitCapture("warn","The last point changed – nothing was removed.");
-      assert.deepStrictEqual((await captureItem()).reasons,["Field route · V-14"]);
+      assert.deepStrictEqual((await captureItem()).detail,"Field route · V-14");
       assert.deepStrictEqual(posts(),["undo"]);
       assert.strictEqual(lastPost("undo").expect.index,13);
       assert.strictEqual(live.active_line.vertex_count,vertexBefore,"nothing removed");
@@ -8642,7 +8152,7 @@ async function testStakeout(page,browser){
       await resetCapture({line:true});
       await vertexSuccess();
       live.active_line.vertex_count+=1;
-      pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-14",index:14,record_order:++captureState.order});
+      pushCandidate({kind:"vertex",feature_id:"l7",line_id:"l7",label:"Field route · V-14",index:14,record_order:++mockBoard.captureState.order});
       await nextPoll();
       clearPosts();
       await clickStrip("Undo");
@@ -8653,7 +8163,7 @@ async function testStakeout(page,browser){
       assert.deepStrictEqual(posts(),[]);
       // (5) a success whose candidate carries another request id offers no Undo
       await resetCapture({line:true});
-      actionAnswers.add_vertex={apply:true,tag:"other"};
+      mockBoard.actionAnswers.add_vertex={apply:true,tag:"other"};
       await clickBar("Add line point");
       await waitCapture("ok","Line point saved");
       await assertNoUndo("foreign tag");
@@ -8661,8 +8171,11 @@ async function testStakeout(page,browser){
       await resetCapture();
       await page.waitForResponse(response=>response.url().endsWith("/api/ui/live"));
       const fetchesBefore=(await liveFetches()).length;
+      await staleEntry();
+      assert.strictEqual(await page.locator("[data-field-last]").isHidden(),true,"(6) no card without a cached candidate");
       addForeignPoint("B1");
-      await clickBar("Undo last point");
+      // The strip entry stays for its ttl; its candidate is not the cached one, so undoCaptured falls back to undoLast.
+      await clickStrip("Undo");
       assert.strictEqual(await dialogText(),"Remove object point “B1”?");
       const undoFetches=(await liveFetches()).slice(fetchesBefore);
       assert.strictEqual(undoFetches.filter(item=>item.once).length,1,"one fetchLiveOnce request: "+JSON.stringify(undoFetches));
@@ -8670,14 +8183,16 @@ async function testStakeout(page,browser){
       await page.waitForFunction(()=>!document.querySelector("dialog.action-sheet"));
       assert.deepStrictEqual(posts(),[]);
       const b1=serverUndoCandidate();
-      await clickBar("Undo last point");
-      assert.strictEqual(await dialogText(),"Remove object point “B1”?");
-      await sheet.getByRole("button",{name:"Undo last point"}).click();
+      // With the next answer the card shows B1; its Undo sends exactly that identity, without a dialog.
+      await nextPoll();
+      await clickCard("B1");
       await waitCapture("ok","B1 removed");
+      await noDialog("card Undo of B1");
       assert.deepStrictEqual(trackingPostLog,[{action:"undo",expect:{inventory_epoch:b1.inventory_epoch,kind:"asset",feature_id:b1.feature_id,index:null,record_order:b1.record_order}}]);
-      // (7) no candidate anywhere: a notice, no dialog, no POST
+      // (7) no candidate anywhere: no card; the fallback gives a notice, no dialog, no POST
       await resetCapture();
-      await clickBar("Undo last point");
+      assert.strictEqual(await page.locator("[data-field-last]").isHidden(),true,"(7) no card without a candidate");
+      await staleUndo();
       await waitCapture("info","Nothing to undo – no recorded point found");
       await noDialog("nothing to undo");
       assert.deepStrictEqual(posts(),[]);
@@ -8685,13 +8200,13 @@ async function testStakeout(page,browser){
       await resetCapture();
       addForeignPoint("X");
       await nextPoll();
-      await clickBar("Undo last point");
+      await staleUndo();
       assert.strictEqual(await dialogText(),"Remove object point “X”?");
       addForeignPoint("Y");
       const pointsBefore=live.active_project.point_count;
       await sheet.getByRole("button",{name:"Undo last point"}).click();
       await waitCapture("warn","The last point changed – nothing was removed.");
-      assert.deepStrictEqual((await captureItem()).reasons,["Y"]);
+      assert.deepStrictEqual((await captureItem()).detail,"Y");
       assert.strictEqual(lastPost("undo").expect.feature_id,"f41");
       assert.strictEqual(live.active_project.point_count,pointsBefore);
       // (9) r3-1: the inventory was replaced (same ids, indices and orders, new epoch)
@@ -8704,14 +8219,12 @@ async function testStakeout(page,browser){
       clearPosts();
       await clickStrip("Undo");
       await waitCapture("warn","The last point changed – nothing was removed.");
-      assert.deepStrictEqual((await captureItem()).reasons,["Valve 21c"]);
+      assert.deepStrictEqual((await captureItem()).detail,"Valve 21c");
       assert.deepStrictEqual(posts(),["undo"]);
       assert.strictEqual(lastPost("undo").expect.inventory_epoch,"a1b2c3d4");
       assert.strictEqual(live.active_project.point_count,assetsBefore);
       await nextPoll();
-      await clickBar("Undo last point");
-      assert.strictEqual(await dialogText(),"Remove object point “Valve 21c”?");
-      await sheet.getByRole("button",{name:"Undo last point"}).click();
+      await clickCard("Valve 21c");
       await waitCapture("ok","Valve 21c removed");
       assert.strictEqual(lastPost("undo").expect.inventory_epoch,"0badf00d");
       assert.strictEqual(live.active_project.point_count,assetsBefore-1);
@@ -8720,8 +8233,8 @@ async function testStakeout(page,browser){
       const checks=async()=>(await liveFetches()).filter(item=>item.check).length;
       // (a) lost answer after the mutation: checking, locked, then confirmed by the own request id
       await resetCapture();
-      actionAnswers.add_asset={apply:true,abort:true};
-      checkAnswers=[{delay:1500}];
+      mockBoard.actionAnswers.add_asset={apply:true,abort:true};
+      mockBoard.checkAnswers=[{delay:1500}];
       await addAssetFlow();
       await waitCapture("running","Result unknown – checking the device …");
       await assertBarLocked("checking");
@@ -8743,7 +8256,7 @@ async function testStakeout(page,browser){
         // A poll answered just before the block may still land; after this pause none does until the release.
         await page.waitForTimeout(400);
         assert.strictEqual(await page.evaluate(()=>window.__rtkFeedbackTest.store.state.live.undo_candidate.label),"A1");
-        actionAnswers.add_asset={apply:true,abort:true};
+        mockBoard.actionAnswers.add_asset={apply:true,abort:true};
         await addAssetFlow();
         await waitCapture("ok","Saved – confirmed by the device · Valve 21c");
         const confirmedB=serverUndoCandidate();
@@ -8754,10 +8267,10 @@ async function testStakeout(page,browser){
         assert.strictEqual(await page.locator("dialog.action-sheet").count(),0,"quick undo opens no dialog");
         assert.deepStrictEqual(trackingPostLog,[{action:"undo",expect:{inventory_epoch:confirmedB.inventory_epoch,kind:"asset",feature_id:confirmedB.feature_id,index:null,record_order:confirmedB.record_order}}]);
         assert.strictEqual(serverUndoCandidate().label,"A1","A1 stays");
-      }finally{releasePolls();}
+      }finally{mockBoard.releasePolls();}
       // (b) foreign +1, own not stored: unclear with Open project, never Undo
       await resetCapture();
-      actionAnswers.add_asset={apply:false,abort:true,delay:800};
+      mockBoard.actionAnswers.add_asset={apply:false,abort:true,delay:800};
       await addAssetFlow();
       addForeignPoint("B1");
       await waitCapture("warn","Result unclear – check the project");
@@ -8766,18 +8279,18 @@ async function testStakeout(page,browser){
       await waitBarFree("unclear");
       await clickStrip("Open project");
       await page.waitForFunction(()=>location.hash==="#projects/p1");
-      await go(page,"status",".readiness-hero");
+      await go(page,"measure",".readiness-hero");
       // (c) own and foreign: still unclear
       await resetCapture();
-      actionAnswers.add_asset={apply:true,abort:true,afterApply:()=>addForeignPoint("B1")};
+      mockBoard.actionAnswers.add_asset={apply:true,abort:true,afterApply:()=>addForeignPoint("B1")};
       await addAssetFlow();
       await waitCapture("warn","Result unclear – check the project");
       await assertNoUndo("own plus foreign");
       // (d) an old or merged store snapshot never counts
       for(const apply of [false,true]){
         await resetCapture();
-        actionAnswers.add_asset={apply,abort:true};
-        checkAnswers=[{delay:1500}];
+        mockBoard.actionAnswers.add_asset={apply,abort:true};
+        mockBoard.checkAnswers=[{delay:1500}];
         await addAssetFlow();
         await waitCapture("running","Result unknown – checking the device …");
         const requestId=lastPost("add_asset").request_id,cached=await page.evaluate(()=>window.__rtkFeedbackTest.store.state.live);
@@ -8788,36 +8301,36 @@ async function testStakeout(page,browser){
       }
       // (e) project change in between: unclear, Open project leads to the original project
       await resetCapture();
-      actionAnswers.add_asset={apply:true,abort:true};
-      checkAnswers=[{active_project:{id:"p2",name:"Archive",line_count:0,point_count:0},undo_candidate:null}];
+      mockBoard.actionAnswers.add_asset={apply:true,abort:true};
+      mockBoard.checkAnswers=[{active_project:{id:"p2",name:"Archive",line_count:0,point_count:0},undo_candidate:null}];
       await addAssetFlow();
       await waitCapture("warn","Result unclear – check the project");
       await clickStrip("Open project");
       await page.waitForFunction(()=>location.hash==="#projects/p1");
-      await go(page,"status",".readiness-hero");
+      await go(page,"measure",".readiness-hero");
       // (f) 507 tracking_storage_failed: unclear at once, announced once
       await resetCapture();
       await recordFeedbackLive();
       const checksBefore=await checks();
-      actionAnswers.add_asset={status:507,body:{error:"tracking_storage_failed",message:"Could not store tracking data."}};
+      mockBoard.actionAnswers.add_asset={status:507,body:{error:"tracking_storage_failed",message:"Could not store tracking data."}};
       await addAssetFlow();
       await waitCapture("warn","Result unclear – check the project");
       assert.deepStrictEqual(await feedbackLive(),["Saving object point …","Result unclear – check the project"]);
       assert.strictEqual(await checks(),checksBefore,"507 starts no check");
       // (g) deadline: the device keeps measuring; 46 s later the check ends unclear
       await resetCapture();
-      actionAnswers.add_asset={apply:false,abort:true};
-      checkAnswers=Array.from({length:40},()=>({measurement_progress:{active:true}}));
+      mockBoard.actionAnswers.add_asset={apply:false,abort:true};
+      mockBoard.checkAnswers=Array.from({length:40},()=>({measurement_progress:{active:true}}));
       await addAssetFlow();
       await waitCapture("running","Result unknown – checking the device …");
       await shiftClock(46000);
       await waitCapture("warn","Result unclear – check the project",4000);
-      checkAnswers=[];
+      mockBoard.checkAnswers=[];
       await waitBarFree("after the deadline",8000);
       // (g2) a check fetch hangs right before the deadline: it is aborted, the check ends unclear, no further fetch
       await resetCapture();
-      actionAnswers.add_asset={apply:false,abort:true};
-      checkAnswers=[{measurement_progress:{active:true}},{hang:true}];
+      mockBoard.actionAnswers.add_asset={apply:false,abort:true};
+      mockBoard.checkAnswers=[{measurement_progress:{active:true}},{hang:true}];
       // Playwright may report one aborted request twice: count each request once.
       const failed=new Set();const onFailed=request=>{if(request.url().endsWith("/api/ui/live")&&request.headers()["x-rtk-check"]==="1")failed.add(request.url()+"@"+request.timing().startTime);};
       page.on("requestfailed",onFailed);
@@ -8844,7 +8357,7 @@ async function testStakeout(page,browser){
       }finally{page.off("requestfailed",onFailed);}
       // (j) 500 after the mutation with a tag: confirmed, never a refusal
       await resetCapture();
-      actionAnswers.add_asset={apply:true,status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
+      mockBoard.actionAnswers.add_asset={apply:true,status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
       await addAssetFlow();
       await waitCapture("ok","Saved – confirmed by the device · Valve 21c");
       assert(undoOf(await captureItem()));
@@ -8852,16 +8365,17 @@ async function testStakeout(page,browser){
       assert.deepStrictEqual(posts(),["add_asset"]);
       // (k) 500 after the mutation without a tag: unclear, the next poll shows the stored point
       await resetCapture();
-      actionAnswers.add_asset={apply:true,tag:false,status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
+      mockBoard.actionAnswers.add_asset={apply:true,tag:false,status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
       await addAssetFlow();
       await waitCapture("warn","Result unclear – check the project");
       await assertNoUndo("500 without tag");
       await nextPoll();
-      assert((await page.locator(".status-layout").innerText()).includes("32 object points"),"project row shows the stored point");
+      assert.strictEqual(await page.evaluate(()=>__rtkFeedbackTest.store.state.live.active_project.point_count),32,"checked store shows the actual persisted point count");
+      assert((await page.locator(".status-last").innerText()).includes("Valve 21c"),"the actual stored candidate is visible");
       // (l) 503 device_busy: checked, then unclear, never a refusal
       await resetCapture();
       await recordFeedbackLive();
-      actionAnswers.add_asset={apply:false,status:503,body:{error:"device_busy",message:"Not enough memory on the device; try again."}};
+      mockBoard.actionAnswers.add_asset={apply:false,status:503,body:{error:"device_busy",message:"Not enough memory on the device; try again."}};
       await addAssetFlow();
       await waitCapture("warn","Result unclear – check the project");
       assert((await feedbackLive()).includes("Result unknown – checking the device …"),"device_busy is checked");
@@ -8869,14 +8383,14 @@ async function testStakeout(page,browser){
       // (m) 503 survey_loading: answered before any mutation, a refusal without a check
       await resetCapture();
       await recordFeedbackLive();
-      actionAnswers.add_asset={status:503,body:{error:"survey_loading",message:"Survey storage is loading or unavailable. Please wait."}};
+      mockBoard.actionAnswers.add_asset={status:503,body:{error:"survey_loading",message:"Survey storage is loading or unavailable. Please wait."}};
       await addAssetFlow();
       await waitCapture("critical","Survey storage is loading or unavailable. Please wait.");
       assert(!(await feedbackLive()).includes("Result unknown – checking the device …"),"survey_loading starts no check");
       // (n) pause with 500: no request id, unclear at once
       await resetCapture({line:true});
       const pauseChecks=await checks();
-      actionAnswers.pause={status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
+      mockBoard.actionAnswers.pause={status:500,body:{error:"internal_error",message:"The device encountered an internal error."}};
       await clickBar("Pause");
       await waitCapture("warn","Result unclear – check the project");
       assert.strictEqual(await checks(),pauseChecks,"no check without a request id");
@@ -8892,18 +8406,28 @@ async function testStakeout(page,browser){
       await resetCapture();
       // After 800 ms the asset sheet's history step has landed; the measurement sheet closes with the lost answer, and its
       // own history.back() is still in flight when the check answers 401 (the redirect must wait for it, #24).
-      actionAnswers.add_asset={apply:true,abort:true,delay:800};
+      mockBoard.actionAnswers.add_asset={apply:true,abort:true,delay:800};
       const loading={tracking_startup:{state:"loading"},undo_candidate:null};
-      checkAnswers=[{status:401,reboot:true,next:[loading,loading]}];
+      mockBoard.checkAnswers=[{status:401,reboot:true,next:Array(8).fill(loading)}];
       await addAssetFlow();
       await page.waitForURL(/\?return=/);
       await page.waitForSelector(".readiness-hero");
-      await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Object point"),null,{timeout:10000});
+      await page.waitForFunction(()=>window.__rtkFeedbackTest.store.state.live?.tracking_startup?.state==="loading",null,{timeout:10000});
+      const loadingBoundary=await page.evaluate(()=>{const live=window.__rtkFeedbackTest.store.state.live,action=document.querySelector('.field-actions>[data-action="object-point"]');return{retained:Boolean(action),visible:Boolean(action&&action.getClientRects().length),candidate:live.undo_candidate,pointCount:live.active_project.point_count};});
+      assert.deepStrictEqual(loadingBoundary,{retained:true,visible:false,candidate:null,pointCount:32},"delayed startup retains an unusable action before the actual stored candidate arrives");
+      let restored=false;const restoredCapture=waitRestoredCapture(serverUndoCandidate()).then(()=>{restored=true;});
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.strictEqual(restored,false,"retained hidden action cannot satisfy post-sign-in readiness");
+      console.log("feedback: post-sign-in readiness blocks the retained hidden startup action");
+      // Release only the synthetic loading responses after proving the wait rejects that boundary.
+      mockBoard.liveAnswers=[];
+      await restoredCapture;
       await nextPoll();
       assert.strictEqual(await page.locator('.feedback-item[data-key="capture"]').count(),0,"no capture entry in the new document");
-      assert(!(await barButtons()).some(button=>button.text==="Undo"),"no Undo in the new document");
+      assert.strictEqual(await page.locator("#shell-capture [data-feedback-write]").count(),0,"no quick Undo in the new document; permanent Undo still confirms");
       assert.deepStrictEqual(posts(),["add_asset"],"no POST from the new document");
-      assert((await page.locator(".status-layout").innerText()).includes("32 object points"),"the stored point is listed");
+      assert.strictEqual(await page.evaluate(()=>__rtkFeedbackTest.store.state.live.active_project.point_count),32,"reloaded store retains the persisted count");
+      assert((await page.locator(".status-last").innerText()).includes("Valve 21c"),"the actual stored point remains visible after sign-in");
       assert.strictEqual(serverUndoCandidate().request_id,null,"RAM tags empty after the restart");
       // (h2, h3) The sign-in redirect is not lost to a closing sheet's history step (#24): the redirect starts while the
       // sheets' own history.back() calls are still in flight. h2: the answer is lost at once and the check answers 401;
@@ -8911,22 +8435,22 @@ async function testStakeout(page,browser){
       // answers after 300 ms like a busy device, so a traversal landing meanwhile would abort the redirect every time.
       const signInLands=async(label,answer,check)=>{
         await resetCapture();
-        actionAnswers.add_asset=answer;
-        checkAnswers=check?[check]:[];
+        mockBoard.actionAnswers.add_asset=answer;
+        mockBoard.checkAnswers=check?[check]:[];
         const aborted=[],onFailed=request=>{if(request.isNavigationRequest())aborted.push(request.url()+" "+(request.failure()||{}).errorText);};
         page.on("requestfailed",onFailed);
         try{
           await page.evaluate(()=>{window.__beforeSignIn=true;});
           const loaded=page.waitForEvent("load",{timeout:10000});
-          signInPageDelay=300;
+          mockBoard.signInPageDelay=300;
           await addAssetFlow();
           await loaded.catch(()=>assert.fail(label+": the sign-in redirect did not load: "+JSON.stringify(aborted)));
-        }finally{page.off("requestfailed",onFailed);signInPageDelay=0;}
+        }finally{page.off("requestfailed",onFailed);mockBoard.signInPageDelay=0;}
         assert.deepStrictEqual(aborted,[],label+": no aborted navigation");
         assert.strictEqual(await page.evaluate(()=>window.__beforeSignIn),undefined,label+": a new document");
-        assert(new URL(page.url()).searchParams.get("return").startsWith("/ui-v2#"),label+": sign-in return target "+page.url());
+        assert(new URL(page.url()).searchParams.get("return").startsWith("/#"),label+": sign-in return target "+page.url());
         await page.waitForSelector(".readiness-hero");
-        await page.waitForFunction(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Object point"),null,{timeout:10000});
+        await waitRestoredCapture(serverUndoCandidate());
         assert.strictEqual(await page.locator("dialog[open]").count(),0,label+": no sheet open in the new document");
       };
       await signInLands("h2 lost answer at once",{apply:true,abort:true},{status:401,reboot:true,next:[loading,loading]});
@@ -8937,14 +8461,15 @@ async function testStakeout(page,browser){
       await resetCapture({line:true});
       await vertexSuccess();
       await recordFeedbackLive();
-      await page.evaluate(selector=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>node.textContent==="Undo");window.__focusTarget=button;button.focus();},STRIP);
+      await page.evaluate(selector=>{const button=[...document.querySelectorAll(selector+" button")].find(node=>__captureDOM.label(node)==="Undo");window.__focusTarget=button;button.focus();},STRIP);
       await page.waitForTimeout(4500);
       assert.strictEqual(await page.evaluate(()=>document.activeElement.isSameNode(window.__focusTarget)),true,"Undo keeps the focus over two polls");
       assert.deepStrictEqual(await feedbackLive(),[],"no second announcement");
       await resetCapture({line:true});
-      actionAnswers.add_vertex={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
+      mockBoard.actionAnswers.add_vertex={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
       await clickBar("Add line point");
       await waitCapture("critical","Measurement could not be completed.");
+      await closeRefusal(); // The underlying strip becomes focusable after the modal is dismissed.
       await recordFeedbackLive();
       await page.evaluate(selector=>{const button=document.querySelector(selector+' .feedback-item[data-key="capture"] [data-feedback-dismiss]');window.__focusTarget=button;button.focus();},STRIP);
       await page.waitForTimeout(4500);
@@ -8963,7 +8488,7 @@ async function testStakeout(page,browser){
         await hookCapturedPoint(refusalCandidate);
         const undo=undoOf(await captureItem());
         assert(undo&&undo.disabled===true,"a new Undo is locked at once: "+JSON.stringify(undo));
-      }finally{releaseLive();}
+      }finally{mockBoard.releaseLive();}
       // Dock (r2-7): the lock follows the transport on every page.
       await resetCapture({line:true});
       await vertexSuccess();
@@ -8978,23 +8503,23 @@ async function testStakeout(page,browser){
       blockLive();
       try{
         // The projects page polls every 5 s: the loss shows after 13 s without an answer.
-        const waitMore=Math.max(0,2100-(Date.now()-lastLiveServedAt));
+        const waitMore=Math.max(0,2100-(Date.now()-mockBoard.lastLiveServedAt));
         if(waitMore)await page.waitForTimeout(waitMore);
         await shiftClock(11000);
-        await page.waitForFunction(()=>{const b=document.querySelector("#feedback-dock button[data-feedback-write]");return b&&b.disabled;},null,{timeout:1500}).catch(async()=>assert.fail("dock Undo must lock with the loss "+JSON.stringify(await page.evaluate(()=>({hash:location.hash,link:(document.getElementById("live-state")||{dataset:{}}).dataset.link,pill:(document.getElementById("live-state")||{}).textContent,dock:[...document.querySelectorAll("#feedback-dock .feedback-item")].map(item=>[item.dataset.key,item.textContent,[...item.querySelectorAll("button")].map(b=>[b.textContent,b.disabled,b.hasAttribute("data-feedback-write")])])})).catch(e=>String(e)))+" sinceServed="+(Date.now()-lastLiveServedAt)));
+        await page.waitForFunction(()=>{const b=document.querySelector("#feedback-dock button[data-feedback-write]");return b&&b.disabled;},null,{timeout:1500}).catch(async()=>assert.fail("dock Undo must lock with the loss "+JSON.stringify(await page.evaluate(()=>({hash:location.hash,link:(document.getElementById("live-state")||{dataset:{}}).dataset.link,pill:(document.getElementById("live-state")||{}).textContent,dock:[...document.querySelectorAll("#feedback-dock .feedback-item")].map(item=>[item.dataset.key,item.textContent,[...item.querySelectorAll("button")].map(b=>[b.textContent,b.disabled,b.hasAttribute("data-feedback-write")])])})).catch(e=>String(e)))+" sinceServed="+(Date.now()-mockBoard.lastLiveServedAt)));
         assert.strictEqual(await page.locator('#feedback-dock .feedback-item[data-key="capture"] [data-feedback-dismiss]').isDisabled(),false,"dock Dismiss usable");
         const postsBefore=posts().length;
         await hook("undoCaptured",serverUndoCandidate());
         await page.waitForTimeout(300);
         assert.strictEqual(posts().length,postsBefore,"a direct call sends nothing while the data is lost");
-      }finally{releaseLive();}
+      }finally{mockBoard.releaseLive();}
       await page.waitForResponse(response=>response.url().endsWith("/api/ui/live")&&response.status()===200);
       await page.waitForTimeout(1200);
       await page.waitForFunction(()=>{const b=document.querySelector("#feedback-dock button[data-feedback-write]");return b&&!b.disabled;},null,{timeout:2500}).catch(()=>assert.fail("dock Undo usable again"));
       await page.evaluate(c=>{const t=window.__rtkFeedbackTest;t.showFeedback(Object.assign({key:"capture"},t.capturedPointSpec("Object point saved",c),{ttl:30000}));},refusalCandidate);
       assert.strictEqual(await page.locator("#feedback-dock button[data-feedback-write]").isDisabled(),false,"a fresh dock Undo is usable with fresh data");
       await clearStrip();
-      await go(page,"status",".readiness-hero");
+      await go(page,"measure",".readiness-hero");
 
       console.log("feedback: capture first button");
       await resetCapture();
@@ -9004,12 +8529,11 @@ async function testStakeout(page,browser){
       await hookError("Other");
       await hookCapturedPoint(refusalCandidate);
       await nextPoll();await nextPoll();
-      const firstButton=await page.evaluate(()=>{const bar=document.querySelector(".field-actions"),button=bar.querySelector(":scope > button"),reason=bar.querySelector(".action-reason"),strip=bar.querySelector(":scope > .capture-strip");
-        return{text:button.textContent,disabled:button.disabled,reason:reason&&reason.textContent,stripLast:bar.lastElementChild===strip};});
-      assert.deepStrictEqual(firstButton,{text:"Start line",disabled:false,reason:en["ui.start_line_route_hint"],stripLast:true});
+      const firstButton=await page.evaluate(()=>{const bar=document.querySelector(".field-actions"),button=bar.querySelector('[data-action="start-line"]'),reason=bar.querySelector('[data-action="object-point"][disabled] .kit-reason:not([hidden])'),strip=document.getElementById("shell-capture");return{text:__captureDOM.label(button),disabled:button.disabled,routeOnly:button.querySelector("small").textContent===RtkI18n.t("measure.route_only"),reason:reason&&reason.textContent,stripLast:strip.nextElementSibling.contains(bar)};});
+      assert.deepStrictEqual(firstButton,{text:"Start line",disabled:false,routeOnly:true,reason:en["measure.locked"].replace("{reason}",en["ui.gate_row_fix"]),stripLast:true});
       assert.strictEqual(undoOf(await captureItem()).disabled,false,"Undo untouched by the wrapper");
-      await page.evaluate(selector=>document.querySelector(selector+' .feedback-item[data-key="action"] [data-feedback-dismiss]').click(),STRIP);
-      await page.waitForFunction(selector=>!document.querySelector(selector+' .feedback-item[data-key="action"]'),STRIP);
+      await page.evaluate(selector=>document.querySelector('#feedback-dock .feedback-item[data-key="action"] [data-feedback-dismiss]').click(),STRIP);
+      await page.waitForFunction(selector=>!document.querySelector('#feedback-dock .feedback-item[data-key="action"]'),STRIP);
       await clickBar("Start line");
       await sheet.getByRole("button",{name:"Start recording"}).waitFor();
       await page.keyboard.press("Escape");
@@ -9018,27 +8542,27 @@ async function testStakeout(page,browser){
       await page.evaluate(selector=>{window.__stripNode=document.querySelector(selector);},STRIP);
       live.tracking_startup={state:"loading"};
       await nextPoll();
-      const loadingBar=await page.evaluate(()=>{const bar=document.querySelector(".field-actions"),muted=bar.querySelector(":scope > p.muted");return{muted:muted&&muted.textContent,same:bar.querySelector(":scope > .capture-strip")===window.__stripNode,last:bar.lastElementChild===window.__stripNode};});
+      const loadingBar=await page.evaluate(()=>{const bar=document.querySelector(".field-actions"),muted=document.querySelector(".readiness-hero .field-reason:not([hidden])");return{muted:muted&&muted.textContent,same:document.getElementById("shell-capture")===window.__stripNode,last:window.__stripNode.nextElementSibling.contains(bar)};});
       assert.deepStrictEqual(loadingBar,{muted:"Measurement actions unlock when survey storage is ready.",same:true,last:true});
       delete live.tracking_startup;
       await nextPoll();
-      assert(await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.textContent==="Start line")),"normal bar again");
+      assert(await page.evaluate(()=>[...document.querySelectorAll(".field-actions > button")].some(node=>node.dataset.action==="start-line"&&!node.disabled)),"normal bar again");
       live.measurement_progress={active:true,mode:"fixed",elapsed_sec:3,collected:1,total:5};
       await nextPoll();
-      assert.strictEqual(await page.evaluate(selector=>document.querySelector(selector+" [data-feedback-dismiss]").disabled,STRIP),false,"Dismiss usable during a measurement");
+      assert.strictEqual(await page.evaluate(selector=>document.querySelector("#feedback-dock [data-feedback-dismiss]").disabled,STRIP),false,"Dismiss usable during a measurement");
       live.measurement_progress={active:false,collected:0,total:5};
       live.current_quality.accepted=true;setVerdict([]);
       await nextPoll();
 
       console.log("feedback: capture lifecycle");
       await resetCapture();
-      actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
+      mockBoard.actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
       await addAssetFlow();
       await waitCapture("critical","Measurement could not be completed.");
       blockLive();
       try{
         for(let round=0;round<3;round++){
-          for(const [hash,selector] of [["projects",".project-list"],["device",".device-links"],["status",".readiness-hero"]]){
+          for(const [hash,selector] of [["projects",".project-list"],["device",".device-overview"],["status",".readiness-hero"]]){
             await go(page,hash,selector);
             const state=await page.evaluate(()=>({strip:document.querySelectorAll(".capture-strip .feedback-item").length,dock:document.querySelectorAll("#feedback-dock .feedback-item").length,
               dockHidden:document.getElementById("feedback-dock").hidden,stripInMain:document.querySelectorAll("#app-main .capture-strip").length}));
@@ -9046,7 +8570,7 @@ async function testStakeout(page,browser){
             else assert.deepStrictEqual([state.dock,state.stripInMain],[1,0],`lifecycle ${round} ${hash}: `+JSON.stringify(state));
           }
         }
-      }finally{releaseLive();}
+      }finally{mockBoard.releaseLive();}
 
       console.log("feedback: capture widths");
       const countBefore=await page.evaluate(()=>[...document.querySelectorAll(".field-actions button")].filter(button=>!button.closest(".capture-strip")).length);
@@ -9068,17 +8592,23 @@ async function testStakeout(page,browser){
           await hookCapturedPoint(refusalCandidate);
           await hook("showFeedback",{key:"action",kind:"critical",text:"Measurement could not be completed.",reasons:[dict["quality.rtk_fixed_required"],dict["quality.too_few_satellites"]]});
           // A third entry: the strip keeps its cap of two.
-          if(shortView)await hook("showFeedback",{key:"f-warn",kind:"warn",text:lang==="de"?v2de[warnText]:warnText});
-          const geometry=await page.evaluate(selector=>{const strip=document.querySelector(selector),bar=strip.parentNode,nav=document.querySelector(".mobile-nav"),hero=document.querySelector(".readiness-hero"),title=hero.querySelector(".hero-state h2");
+          if(shortView){
+            const warning=warnTexts[lang];
+            assert(typeof warning==="string"&&warning.length>0,label+": warning fixture text");
+            await hook("showFeedback",{key:"f-warn",kind:"warn",text:warning});
+            assert.strictEqual(await page.locator("#rtk-feedback-live").textContent(),warning,label+": warning announced");
+            assert.strictEqual(await page.evaluate(()=>{const node=document.querySelector('[data-key="f-warn"] .feedback-text');return node&&node.textContent;}),warning,label+": warning rendered");
+          }
+          const geometry=await page.evaluate(selector=>{const strip=document.querySelector(selector),bar=strip.parentNode,nav=document.querySelector(".mobile-nav"),hero=document.querySelector(".readiness-hero"),title=hero.querySelector(".hero-state b");
             const box=node=>{const r=node.getBoundingClientRect();return{top:r.top,bottom:r.bottom,left:r.left,right:r.right,height:r.height};};
             scrollTo(0,0);const heroBox=box(title),hit=document.elementFromPoint((heroBox.left+heroBox.right)/2,(heroBox.top+heroBox.bottom)/2),heroFree=Boolean(hit&&hero.contains(hit));
             // Scrolled into view: the hero title right below the sticky header.
             const header=document.querySelector(".app-header");scrollBy(0,box(title).top-box(header).bottom);
             const shown=box(title),shownHit=document.elementFromPoint((shown.left+shown.right)/2,(shown.top+shown.bottom)/2),heroShown={title:shown,headerBottom:box(header).bottom,barTop:box(bar).top,hit:Boolean(shownHit&&hero.contains(shownHit))};
-            strip.scrollIntoView({block:"nearest"});
+            bar.scrollIntoView({block:"end"});
             return{strip:box(strip),bar:box(bar),nav:getComputedStyle(nav).display!=="none"?box(nav):null,innerHeight,innerWidth,scrollWidth:document.documentElement.scrollWidth,heroFree,heroShown,items:strip.querySelectorAll(".feedback-item").length};},STRIP);
           await shot("widths-"+label.replace(/\s/g,"-"));
-          assert.strictEqual(geometry.items,2,label+": two entries");
+          assert.strictEqual(geometry.items,1,label+": capture owns its dedicated slot");
           assert(geometry.strip.top>=geometry.bar.top-0.5&&geometry.strip.bottom<=geometry.bar.bottom+0.5,label+": strip inside the bar "+JSON.stringify(geometry));
           assert(geometry.strip.top>=-0.5&&geometry.strip.bottom<=geometry.innerHeight+0.5,label+": strip in the viewport "+JSON.stringify(geometry));
           assert(geometry.strip.height<=0.3*geometry.innerHeight+0.5,label+": strip height "+geometry.strip.height);
@@ -9106,8 +8636,9 @@ async function testStakeout(page,browser){
       const CAP_ENTRY='.feedback-item[data-key="capacity"]',CAP_DOCK="#feedback-dock "+CAP_ENTRY;
       const capFree=async(selector,label)=>assert.deepStrictEqual(await paintProblems(page,selector),[],label+": "+selector);
       const capGeometry=async(label)=>{
-        // The entry in the page flow at the end of the page: fully inside the viewport, between the header and the navigation.
-        await page.evaluate(()=>new Promise(resolve=>{scrollTo({top:document.documentElement.scrollHeight,behavior:"instant"});requestAnimationFrame(()=>requestAnimationFrame(resolve));}));
+        // The notice is under the header in document flow and can be read without covering content.
+        await page.locator(CAP_DOCK).evaluate(node=>node.scrollIntoView({block:"start",behavior:"instant"}));
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         const end=await page.evaluate(selector=>{const r=document.querySelector(selector).getBoundingClientRect(),nav=document.querySelector(".mobile-nav"),
           navShown=getComputedStyle(nav).display!=="none";return{top:r.top,bottom:r.bottom,left:r.left,right:r.right,headerBottom:document.querySelector(".app-header").getBoundingClientRect().bottom,
             navTop:navShown?nav.getBoundingClientRect().top:innerHeight,innerWidth,scrollWidth:document.documentElement.scrollWidth,scrollY,scrollHeight:document.documentElement.scrollHeight,innerHeight,margin:getComputedStyle(document.querySelector("#feedback-dock")).marginBottom};},CAP_DOCK);
@@ -9115,8 +8646,10 @@ async function testStakeout(page,browser){
         assert(end.scrollWidth<=end.innerWidth,label+": horizontal overflow");
         await capFree(CAP_DOCK,label+" at the end");
         if(end.navTop<await page.evaluate(()=>innerHeight))await capFree(".mobile-nav",label);
-        // Every primary action stays free of the dock when it is focused.
-        const actions=await page.evaluate(()=>[...document.querySelectorAll("#app-main button.primary,#app-main a.primary")].filter(node=>node.checkVisibility()&&!node.disabled).map((node,index)=>{node.dataset.capProbe=String(index);return index;}));
+        // Every primary action stays free of the dock when it is focused. Since #116 E1 (plan 2026-11-13-ux-116-projects.md
+        // Task 1.1: "#header-extra button.primary" named "New project") the project list's primary action is the shell's
+        // header action, outside #app-main, so the header slot is probed as well (R-221).
+        const actions=await page.evaluate(()=>[...document.querySelectorAll("#app-main button.primary,#app-main a.primary,#header-extra button.primary,#header-extra a.primary")].filter(node=>node.checkVisibility()&&!node.disabled).map((node,index)=>{node.dataset.capProbe=String(index);return index;}));
         for(const index of actions){
           const state=await page.evaluate(index=>{const node=document.querySelector('[data-cap-probe="'+index+'"]');node.focus();const r=node.getBoundingClientRect(),d=document.querySelector("#feedback-dock").getBoundingClientRect();
             const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return{overlap:r.left<d.right&&d.left<r.right&&r.top<d.bottom&&d.top<r.bottom,painted:Boolean(hit&&node.contains(hit)),inView:r.top>=0&&r.bottom<=innerHeight};},index);
@@ -9133,18 +8666,21 @@ async function testStakeout(page,browser){
         setCapacity(4100);
         await page.reload();await page.waitForSelector(".readiness-hero");
         // (1) the measuring screen: no entry, the hero and the project stay free, the panel carries the message.
-        await page.waitForFunction(()=>!document.querySelector(".recording-capacity").classList.contains("compact"));
+        await page.waitForFunction(()=>!document.querySelector("[data-field-capacity] .capacity-message").hidden);
         assert.strictEqual(await page.locator(CAP_ENTRY).count(),0,label+": no capacity entry on the measuring screen");
-        assert((await page.locator(".recording-capacity").innerText()).includes(vt("Recording capacity is running low")),label+": panel message");
+        assert((await page.locator("[data-field-capacity]").textContent()).includes(vt("Recording capacity is running low")),label+": panel message");
         await page.evaluate(()=>scrollTo(0,0));
-        for(const selector of [".readiness-hero",".status-project"])await capFree(selector,label+" measuring");
+        for(const selector of [".readiness-hero","#view-title"])await capFree(selector,label+" measuring");
         // (2) straight to the projects page, then the device page: the entry sits in the dock, covering nothing.
         let primaries=0;
-        for(const [hash,selector] of [["projects",".project-list"],["device",".device-links"]]){
+        for(const [hash,selector] of [["projects",".project-list"],["device",".device-overview"]]){
           await go(page,hash,selector);
           await page.waitForSelector(CAP_DOCK);
           assert.strictEqual(await page.locator(CAP_DOCK).count(),1,`${label} ${hash}: one capacity entry`);
-          primaries+=await capGeometry(`${label} ${hash}`);
+          const probed=await capGeometry(`${label} ${hash}`);
+          // The project list always has its header action "New project" (E1); it must be among the probed actions.
+          if(hash==="projects")assert(probed>=1,`${label} projects: the header action New project was probed`);
+          primaries+=probed;
         }
         return primaries;
       };
@@ -9166,17 +8702,17 @@ async function testStakeout(page,browser){
         // (4) a critical limit and a long failure from the real field diagnostics, 320 px: both visible, the failure first, nothing overlaps.
         setCapacity(31);await nextPoll();
         await page.setViewportSize({width:320,height:640});
-        await go(page,"device/diagnostics",".field-diagnostics-card");
+        await go(page,"device/diagnostics/field",".field-diagnostics-card");
         setCapacity(4900);await nextPoll();
         await page.waitForSelector(CAP_DOCK);
         // A critical limit has no notice time: three polls (15 s here), still exactly one entry.
         for(let index=0;index<3;index++){await nextPoll();assert.strictEqual(await page.locator(CAP_DOCK).count(),1,`one critical entry after poll ${index+1}`);}
         assert.strictEqual(fieldStatus.enabled,false);
-        failFieldPost=LONG_DE;
+        mockBoard.failFieldPost=LONG_DE;
         await page.locator(".field-diagnostics-card").getByRole("button",{name:"Start field diagnostics",exact:true}).click();
         await page.waitForFunction(text=>{const node=document.querySelector('#feedback-dock .feedback-item[data-key="action"] .feedback-text');return node&&node.textContent===text;},LONG_DE);
-        failFieldPost=false;
-        const pair=await page.evaluate(()=>{const items=[...document.querySelectorAll("#feedback-dock .feedback-item")].map(node=>{const r=node.getBoundingClientRect();return{key:node.dataset.key,kind:[...node.classList].find(name=>name!=="feedback-item"),x:r.x,y:r.y,width:r.width,height:r.height,shown:node.checkVisibility()};});
+        mockBoard.failFieldPost=false;
+        const pair=await page.evaluate(()=>{const items=[...document.querySelectorAll("#feedback-dock .feedback-item")].map(node=>{const r=node.getBoundingClientRect();return{key:node.dataset.key,kind:["critical","warn","running","ok","info"].find(name=>node.classList.contains(name)),x:r.x,y:r.y,width:r.width,height:r.height,shown:node.checkVisibility()};});
           return{items,scrollWidth:document.documentElement.scrollWidth,innerWidth};});
         assert.deepStrictEqual(pair.items.map(item=>[item.key,item.kind,item.shown]),[["action","critical",true],["capacity","critical",true]],"failure before the capacity message: "+JSON.stringify(pair));
         assert(!intersects(pair.items[0],pair.items[1]),"dock entries overlap "+JSON.stringify(pair.items));
@@ -9187,43 +8723,44 @@ async function testStakeout(page,browser){
         for(const lang of ["en","de"])for(const width of [320,360,390,480,1280])primaryTotal+=await capRepro(lang,{width,height:800});
         assert(primaryTotal>0,"the matrix must have focused at least one primary action");
         await setLanguage(page,"en");
-      }finally{setCapacity(31);delete live.tracking_startup;await dismissAll().catch(()=>null);failFieldPost=false;}
+      }finally{setCapacity(31);delete live.tracking_startup;await dismissAll().catch(()=>null);mockBoard.failFieldPost=false;}
 
       console.log("feedback: capacity #45 capture keeps its place");
       for(const [lang,size] of [["en",{width:360,height:800}],["de",{width:320,height:480}]]){
         const label=`${lang} ${size.width}x${size.height}`,vt=text=>lang==="de"?v2de[text]:text,dict=lang==="de"?deDict:en;
         const savedText=vt("Object point saved")+" · Valve 21c",savingText=dict["ui.capture_saving_asset"],undoLabel=dict["ui.undo_point"];
-        const stripKeys=()=>page.evaluate(()=>[...document.querySelectorAll(".capture-strip .feedback-item")].map(node=>node.dataset.key+"."+[...node.classList].find(name=>name!=="feedback-item")));
-        const waitKeys=async(expected,why)=>{await page.waitForFunction(expected=>JSON.stringify([...document.querySelectorAll(".capture-strip .feedback-item")].map(node=>node.dataset.key+"."+[...node.classList].find(name=>name!=="feedback-item")))===JSON.stringify(expected),expected,{timeout:8000})
+        const stripKeys=()=>page.evaluate(()=>[...document.querySelectorAll("#shell-capture .feedback-item,#feedback-dock .feedback-item")].map(node=>node.dataset.key+"."+["critical","warn","running","ok","info"].find(name=>node.classList.contains(name))));
+        const waitKeys=async(expected,why)=>{await page.waitForFunction(expected=>JSON.stringify([...document.querySelectorAll("#shell-capture .feedback-item,#feedback-dock .feedback-item")].map(node=>node.dataset.key+"."+["critical","warn","running","ok","info"].find(name=>node.classList.contains(name))))===JSON.stringify(expected),expected,{timeout:8000})
           .catch(async()=>assert.fail(`${label}: ${why}: expected ${JSON.stringify(expected)} got ${JSON.stringify(await stripKeys())}`));};
         await setLanguage(page,lang);await page.setViewportSize(size);
         await resetCapture();
         setCapacity(4900);
         await nextPoll();
-        await page.waitForSelector('.capture-strip .feedback-item.critical[data-key="capacity"]');
+        await page.waitForSelector('#feedback-dock .feedback-item.critical[data-key="capacity"]');
         await hookError("Other failure");
         await waitKeys(["action.critical","capacity.critical"],"two critical entries, newest first");
         const saveObjectPoint=async()=>{
-          actionAnswers.add_asset={delay:1500};
+          mockBoard.actionAnswers.add_asset={delay:1500};
           await clickBar(vt("Object point"));await page.locator("dialog.asset-sheet").waitFor();
           await page.locator('dialog.asset-sheet input[name="name"]').fill("Valve 21c");
           await page.locator("dialog.asset-sheet").getByRole("button",{name:vt("Save point")}).click();
         };
         const limitText=vt("Only {count} points available").replace("{count}","100");
         const capacityPanelCritical=async()=>{
-          const panel=page.locator(".recording-capacity");
-          assert(await panel.evaluate(node=>node.classList.contains("critical")&&!node.classList.contains("compact")),label+": panel shows the critical limit");
-          assert((await panel.innerText()).includes(limitText),label+": panel text "+(await panel.innerText()));
+          const panel=page.locator("[data-field-capacity]");
+          assert(await panel.evaluate(node=>node.classList.contains("critical")&&!node.querySelector(".capacity-message").hidden),label+": panel shows the critical limit");
+          assert((await panel.textContent()).includes(limitText),label+": panel text "+(await panel.textContent()));
         };
         // Round 1: the saved point shows with Undo, then the entries return after the undo time.
         await saveObjectPoint();
-        await waitKeys(["capture.running","action.critical"],"saving comes first, two entries");
+        await waitKeys(["action.critical","capacity.critical","capture.running"],"saving comes first, two entries");
         assert.strictEqual((await captureItem()).text,savingText,label+": running text");
         await capacityPanelCritical();
         await waitCapture("ok",savedText);
+        await page.waitForFunction(()=>!document.querySelector('[data-action="object-point"]').classList.contains("busy"),null,{timeout:8000});
         const saved=await page.evaluate(()=>{const item=document.querySelector('.capture-strip .feedback-item[data-key="capture"]'),first=document.querySelector(".capture-strip .feedback-item")===item,r=item.getBoundingClientRect(),
           nav=document.querySelector(".mobile-nav"),navTop=getComputedStyle(nav).display!=="none"?nav.getBoundingClientRect().top:innerHeight;
-          return{first,top:r.top,bottom:r.bottom,innerHeight,navTop,undo:[...item.querySelectorAll("button")].filter(b=>!b.disabled).map(b=>b.textContent)};});
+          return{first,top:r.top,bottom:r.bottom,innerHeight,navTop,undo:[...item.querySelectorAll("button")].filter(b=>!b.disabled).map(b=>__captureDOM.label(b))};});
         assert(saved.first&&saved.undo.includes(undoLabel),label+": saved result first with an active Undo "+JSON.stringify(saved));
         assert(saved.top>=0&&saved.bottom<=saved.innerHeight&&saved.bottom<=saved.navTop+0.5,label+": saved result fully visible "+JSON.stringify(saved));
         await page.waitForTimeout(6500);
@@ -9240,14 +8777,14 @@ async function testStakeout(page,browser){
         await capacityPanelCritical();
         // Counter-probe: a refusal of the capture comes before the failure.
         await page.waitForTimeout(500);
-        actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
+        mockBoard.actionAnswers.add_asset={status:400,body:{error:"invalid_tracking_request",message:"Changed text.",reasons:["gst_required"]}};
         await clickBar(vt("Object point"));await page.locator("dialog.asset-sheet").waitFor();
         await page.locator('dialog.asset-sheet input[name="name"]').fill("Valve 21c");
         await page.locator("dialog.asset-sheet").getByRole("button",{name:vt("Save point")}).click();
         await waitCapture("critical",vt("Measurement could not be completed."));
         const refusedKeys=await stripKeys();
-        assert.strictEqual(refusedKeys[0],"capture.critical",label+": the refusal comes first "+JSON.stringify(refusedKeys));
-        assert.strictEqual(refusedKeys.length,2,label+": two entries "+JSON.stringify(refusedKeys));
+        assert.strictEqual(refusedKeys[refusedKeys.length-1],"capture.critical",label+": the refusal comes first "+JSON.stringify(refusedKeys));
+        assert.strictEqual(refusedKeys.length,3,label+": two entries "+JSON.stringify(refusedKeys));
         assert(refusedKeys.includes("action.critical"),label+": the failure keeps the second place "+JSON.stringify(refusedKeys));
         await clearStrip();
         setCapacity(31);await nextPoll();
@@ -9255,7 +8792,7 @@ async function testStakeout(page,browser){
       await setLanguage(page,"en");
       await page.setViewportSize({width:360,height:800});
     }finally{
-      captureState=null;actionAnswers={};liveAnswers=[];checkAnswers=[];failFieldPost=false;releaseLive();releasePolls();live.capacity=capSaved.capacity;
+      mockBoard.captureState=null;mockBoard.actionAnswers={};mockBoard.liveAnswers=[];mockBoard.checkAnswers=[];mockBoard.failFieldPost=false;mockBoard.releaseLive();mockBoard.releasePolls();live.capacity=capSaved.capacity;
       live.current_fix=capSaved.fix;live.current_quality.accepted=capSaved.accepted;clearVerdict();live.active_project=capSaved.project;live.active_line=capSaved.line;
       if(capSaved.undo===undefined)delete live.undo_candidate;else live.undo_candidate=capSaved.undo;
       live.measurement_progress=capSaved.progress;tracking.projects=capSaved.projects;if(capSaved.startup===undefined)delete live.tracking_startup;else live.tracking_startup=capSaved.startup;
@@ -9277,7 +8814,7 @@ async function testStakeout(page,browser){
     };
     await page.route("http://local.test/**",maintRoute);
     try{
-      const waitMaint=(kind,text)=>page.waitForFunction(([kind,text])=>{const item=document.querySelector('#feedback-dock .feedback-item[data-key="maintenance"]');return Boolean(item)&&item.classList.contains(kind)&&item.querySelector(".feedback-text").textContent===text;},[kind,text],{timeout:5000});
+      const waitMaint=(kind,text)=>page.waitForFunction(([kind,text])=>{const item=document.querySelector('#feedback-dock .feedback-item[data-key="maintenance"]');return Boolean(item)&&item.classList.contains(kind)&&__captureDOM.read(item).text===__captureDOM.expected(text);},[kind,text],{timeout:5000});
       const link=()=>page.evaluate(()=>document.querySelector("#live-state").dataset.link);
       const label=text=>page.evaluate(()=>localStorage["rtk-language"]).then(language=>language==="de"&&v2de[text]||text);
       const openManagement=async()=>{await go(page,"projects",".project-list");await page.evaluate(()=>{document.querySelector("details.data-management").open=true;});};
@@ -9286,14 +8823,38 @@ async function testStakeout(page,browser){
       // The projects route polls every 5 s and the pill turns "delayed" after 3 s; start each action right after an answer, so "live" is a product statement.
       const freshPoll=async()=>{await page.waitForResponse(response=>response.url().endsWith("/api/ui/live")&&response.status()===200);await page.waitForTimeout(200);};
       const confirm=async name=>{const button=await sheetButton(name);await button.waitFor();await freshPoll();await button.click();};
-      const pickBackup=async file=>{const [chooser]=await Promise.all([page.waitForEvent("filechooser"),(await managementButton("Restore backup")).click()]);await chooser.setFiles(file);await confirm("Restore backup");};
+      const startPicker=async()=>{const [chooser]=await Promise.all([page.waitForEvent("filechooser"),(await managementButton("Restore backup")).click()]);return chooser;};
+      const pickBackup=async(file,afterFocus=false)=>{
+        const chooser=await startPicker();
+        if(afterFocus){
+          await page.evaluate(()=>{
+            let hidden=true;
+            Object.defineProperty(document,"hidden",{configurable:true,get:()=>hidden});
+            document.dispatchEvent(new Event("visibilitychange"));
+            hidden=false;
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            delete document.hidden;
+          });
+          await page.waitForTimeout(1700);
+          assert(await chooser.element().evaluate(input=>input.isConnected),"the file input stays attached when the native picker hides the page");
+        }
+        await chooser.setFiles(file);
+        await confirm("Restore backup");
+      };
       const ndjson={name:"backup.ndjson",mimeType:"application/x-ndjson",buffer:Buffer.from(JSON.stringify({record:"header",kind:"survey_backup",schema_version:5,profiles:[]})+"\n")};
       const jsonBackup={name:"backup.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({kind:"survey_backup",schema_version:5,projects:[{id:"b1",name:"B1",lines:[],points:[]}]}))};
 
       // (1) NDJSON restore: running while the device works, then the summary and the legacy warning.
       await openManagement();
+      const pickerNotice=page.locator('#feedback-dock .feedback-item[data-key="restore-file"]');
+      const cancelled=await startPicker();
+      await pickerNotice.getByRole("button",{name:"Cancel",exact:true}).click();
+      await pickerNotice.waitFor({state:"detached"});
+      assert.strictEqual(await cancelled.element().evaluate(input=>input.isConnected),false);
+      assert.deepStrictEqual(maintAnswers.calls,[],"cancelling file selection sends nothing");
       maintAnswers.import={delay:1500,body:{projects:2,features:31,legacy_values_skipped:2}};
-      await pickBackup(ndjson);
+      await pickBackup(ndjson,true);
       await waitMaint("running","Restoring survey data …");
       assert.strictEqual(await link(),"live","the pill stays live while restoring");
       await waitMaint("ok","Survey backup restored: 2 projects, 31 points");
@@ -9356,64 +8917,219 @@ async function testStakeout(page,browser){
   }
   if(process.argv.includes("--field-diagnostics-only")){
     const errors=[];page.on("pageerror",error=>errors.push(error.message));
+    const i18nAll=require(root + "/i18n.js"),de=i18nAll.v2de,deDict=i18nAll.dictionaries.de,enDict=i18nAll.dictionaries.en;
     await page.evaluate(()=>localStorage.setItem("rtk-language","de"));
     await page.reload();
-    await go(page,"device/diagnostics",".field-diagnostics-card");
-    const card=page.locator(".field-diagnostics-card");
-    for(const width of [320,360,1280]){
+    await go(page,"device/diagnostics/field",".field-diagnostics-card");
+    // #120 D: one toggle; the field log and delete live in the "⋯" menu (kit buttons, disabled with their reason).
+    const card=page.locator(".field-diagnostics-card"),download=card.getByRole("button",{name:new RegExp("^"+de["Download field log"])});
+    const openMenu=async()=>{const more=card.getByRole("button",{name:new RegExp("^("+deDict["diag.more"]+"|"+enDict["diag.more"]+")$")});if(await more.getAttribute("aria-expanded")!=="true")await more.click();};
+    const recorderDownloads=[];page.on("download",file=>recorderDownloads.push(file));
+    for(const width of [320,360,390,1280]){
       await page.setViewportSize({width,height:900});
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`diagnostics overflow ${width}`);
     }
+    // #120 D (P3-2): the OPEN "⋯" menu at every width, 320 px included, with its longest disabled reason in EN and DE. A Start whose
+    // answer and read-back are lost leaves the state unknown; both menu actions then carry that reason.
+    const lostField=route=>route.abort("connectionreset");
+    for(const lang of["en","de"]){
+      const dict=lang==="de"?deDict:enDict,vt=text=>lang==="de"?de[text]:text,reason=dict["diag.recorder_unknown"];
+      const candidates=[reason,dict["diag.live_unknown"],dict["diag.live_paused"],dict["diag.export_running"],dict["diag.no_recordings"],dict["kit.state.busy"],vt("Field diagnostics running"),vt("Field diagnostics stopped")];
+      assert(candidates.every(text=>typeof text==="string"&&text.length>0),lang+": menu reason texts");
+      assert.strictEqual(Math.max(...candidates.map(text=>text.length)),reason.length,lang+": the unknown state is the longest menu reason");
+      await page.evaluate(value=>localStorage.setItem("rtk-language",value),lang);
+      await page.setViewportSize({width:360,height:900});
+      await page.reload();await page.waitForSelector(".field-diagnostics-card .inline-actions");
+      await card.getByRole("button",{name:vt("Start field diagnostics"),exact:true}).waitFor();
+      await page.route("http://local.test/api/field-diagnostics",lostField);
+      try{
+        await card.getByRole("button",{name:vt("Start field diagnostics"),exact:true}).click();
+        await page.waitForFunction(text=>document.getElementById("field-diagnostics-state")?.textContent===text,reason);
+        await openMenu();
+        for(const width of [320,360,390,1280]){
+          const label=`${lang} ${width}: open menu`;
+          await page.setViewportSize({width,height:900});
+          const menu=await page.evaluate(()=>{const node=document.getElementById("diag-field-menu"),more=document.querySelector('.field-diagnostics-card [aria-controls="diag-field-menu"]');
+            const box=el=>{const r=el.getBoundingClientRect();return{left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
+            return{hidden:node.hidden,expanded:more.getAttribute("aria-expanded"),more:box(more),menu:box(node),menuScroll:node.scrollWidth,menuClient:node.clientWidth,scrollWidth:document.documentElement.scrollWidth,innerWidth,
+              buttons:[...node.querySelectorAll("button")].map(button=>{const reason=button.querySelector(".kit-reason");return{disabled:button.disabled,box:box(button),scroll:button.scrollWidth,client:button.clientWidth,
+                reason:reason&&{text:reason.textContent,visible:reason.checkVisibility({opacityProperty:true,visibilityProperty:true}),box:box(reason),scroll:reason.scrollWidth,client:reason.clientWidth}};})};});
+          const detail=JSON.stringify(menu);
+          assert.strictEqual(menu.hidden,false,label+" shown");
+          assert.strictEqual(menu.expanded,"true",label+" expanded");
+          assert(menu.scrollWidth<=menu.innerWidth,label+": page overflow "+detail);
+          assert(menu.menuScroll<=menu.menuClient+0.5&&menu.menu.left>=-0.5&&menu.menu.right<=menu.innerWidth+0.5,label+": menu overflow "+detail);
+          assert(menu.more.width>=48&&menu.more.height>=48,label+": \u22ef target "+detail);
+          assert.strictEqual(menu.buttons.length,2,label+": two actions");
+          for(const button of menu.buttons){
+            assert.strictEqual(button.disabled,true,label+": action disabled "+detail);
+            assert(button.box.width>=48&&button.box.height>=48,label+": action target "+detail);
+            assert(button.box.left>=-0.5&&button.box.right<=menu.innerWidth+0.5&&button.scroll<=button.client+0.5,label+": action overflow "+detail);
+            assert(button.reason&&button.reason.text===reason&&button.reason.visible,label+": visible reason "+detail);
+            assert(button.reason.box.width>0&&button.reason.box.height>0&&button.reason.scroll<=button.reason.client+0.5,label+": reason clipped "+detail);
+            assert(button.reason.box.left>=button.box.left-0.5&&button.reason.box.right<=button.box.right+0.5&&button.reason.box.top>=button.box.top-0.5&&button.reason.box.bottom<=button.box.bottom+0.5,label+": reason inside its action "+detail);
+          }
+        }
+      }finally{await page.unroute("http://local.test/api/field-diagnostics",lostField);}
+    }
+    await page.evaluate(()=>{localStorage.setItem("rtk-language","de");document.querySelectorAll("[data-feedback-dismiss]").forEach(node=>node.click());});
     await page.setViewportSize({width:360,height:900});
+    await page.reload();await page.waitForSelector(".field-diagnostics-card .inline-actions");
     await card.getByRole("button",{name:"Felddiagnose starten",exact:true}).click();
-    await page.waitForFunction(()=>document.querySelector("#live-state small").textContent.includes("DIAG an"));
-    const de=require(root + "/i18n.js").v2de;
-    await page.waitForFunction(([start,stop])=>{const buttons=[...document.querySelectorAll(".field-diagnostics-card button")];const find=name=>buttons.find(b=>b.textContent.includes(name));return find(start)&&find(stop)&&find(start).disabled===true&&find(stop).disabled===false;},[de["Start field diagnostics"],de["Stop field diagnostics"]]);
-    await page.evaluate(()=>{window.__exportClick=null;document.addEventListener("click",event=>{if(event.target.closest&&event.target.closest('a[href="/api/field-diagnostics/export"]'))window.__exportClick=event.defaultPrevented;});});
-    await card.locator("a.btn").scrollIntoViewIfNeeded();
-    await card.locator("a.btn").dispatchEvent("click"); // aria-disabled links are not actionable for click()
-    await page.waitForSelector(".feedback-item.warn");
-    assert((await page.locator(".feedback-item.warn .feedback-text").first().innerText()).includes(de["Stop field diagnostics before downloading."]));
-    assert.strictEqual(await page.evaluate(()=>window.__exportClick),true,"export click must be default-prevented while diagnostics run");
-    assert.strictEqual(new URL(page.url()).hash,"#device/diagnostics");
-    await page.locator(".feedback-item.warn [data-feedback-dismiss]").first().click();
-    await page.waitForFunction(()=>!document.querySelector(".feedback-item.warn"));
+    await page.waitForFunction(()=>document.querySelector("#live-state").title.includes("DIAG an"));
+    await page.waitForFunction(([start,stop])=>{const buttons=[...document.querySelectorAll(".field-diagnostics-card button")];const find=name=>buttons.find(b=>b.textContent.includes(name));return !find(start)&&find(stop)&&find(stop).disabled===false;},[de["Start field diagnostics"],de["Stop field diagnostics"]]);
+    assert.strictEqual(await card.locator("button.primary").count(),1,"one toggle");
+    const removeButton=card.locator("button.danger");
+    assert.strictEqual(await removeButton.locator(":scope > span:not(.kit-mark)").innerText(),deDict["ui.field_delete"],"delete label is translated independently of its disabled reason");
+    assert(await removeButton.isDisabled(),"delete is disabled while diagnostics run or nothing is stored");
+    const runningExports=requestLog.filter(row=>row.path==="/api/field-diagnostics/export").length;
+    await openMenu();
+    assert(await download.isDisabled(),"the field log is disabled while the recorder runs");
+    assert.strictEqual(await download.locator(".kit-reason").innerText(),de["Field diagnostics running"],"its reason is the running state");
+    await download.dispatchEvent("click");
+    assert.strictEqual(requestLog.filter(row=>row.path==="/api/field-diagnostics/export").length,runningExports,"running recorder sends no export request");
+    assert.deepStrictEqual(recorderDownloads,[],"running recorder creates no download");
+    assert.strictEqual(await page.getByRole("dialog").count(),0,"running recorder opens no file confirmation");
+    assert.strictEqual(new URL(page.url()).hash,"#device/diagnostics/field");
+    assert.strictEqual(await page.locator(".feedback-item.warn").count(),0,"a reason, not a warning");
     await card.locator("select").selectOption("stationary");
     await card.getByRole("button",{name:"Markierung setzen",exact:true}).click();
     await page.waitForSelector(".feedback-item.ok");
     await page.locator(".feedback-item.ok .feedback-text",{hasText:de["Field marker saved"]}).waitFor();
     assert.deepStrictEqual(fieldMarkers,["stationary"]);
-    failFieldPost=true;
+    mockBoard.failFieldPost=true;
     await card.getByRole("button",{name:"Markierung setzen",exact:true}).click();
     await page.waitForSelector(".feedback-item.critical");
     assert((await page.locator(".feedback-item.critical .feedback-text").first().innerText()).includes("storage busy"));
-    failFieldPost=false;
+    mockBoard.failFieldPost=false;
     live.active_line={id:"test",name:"Route",state:"recording",recording_mode:"route",recording_sec:12};
     live.current_fix.qual=5;live.current_fix.fix_status_text="RTK_FLOAT";
     await page.reload();await page.waitForSelector(".field-diagnostics-card");
     await page.waitForFunction(()=>document.querySelector("#live-state b").textContent==="RTK FLOAT");
     assert(await page.locator("#live-state b").evaluate(node=>node.scrollWidth<=node.clientWidth));
-    assert((await page.locator("#live-state small").innerText()).includes("DIAG an"));
+    assert((await page.locator("#live-state").getAttribute("title")).includes("DIAG an"));
     fieldStatus.error="storage_reserve";
+    // #120 A2: the field log is offered only with a fresh live state without a recording line (R-127); the line ends here.
+    live.active_line=null;
     await page.reload();await page.waitForSelector(".field-diagnostics-card .critical");
     assert((await card.innerText()).includes("Speicherfehler"));
     fieldStatus.error=null;
     await card.getByRole("button",{name:"Felddiagnose stoppen",exact:true}).click();
-    await page.waitForFunction(()=>!document.querySelector("#live-state small").textContent.includes("DIAG an"));
-    await page.waitForFunction(()=>document.querySelector('.field-diagnostics-card a[aria-disabled]').getAttribute("aria-disabled")==="false");
+    await page.waitForFunction(()=>!document.querySelector("#live-state").title.includes("DIAG an"));
+    await page.waitForFunction(name=>{const button=[...document.querySelectorAll(".field-diagnostics-card button")].find(node=>node.textContent.includes(name));return Boolean(button)&&!button.disabled;},de["Download field log"]);
+    // Delete recordings (#93): states, cancel, held POST, late poll, 409, 503 retry, DE/EN.
+    const dialog=page.locator("dialog.action-sheet");
+    const armRecordings=async()=>{fieldStatus.segments=3;fieldStatus.stored_bytes=393216;fieldStatus.error=null;await page.reload();await page.waitForSelector(".field-diagnostics-card");await page.locator(".field-diagnostics-card .inline-actions").first().waitFor();await openMenu();};
+    const clearFeedback=async()=>{await page.evaluate(()=>document.querySelectorAll("[data-feedback-dismiss]").forEach(node=>node.click()));await page.waitForFunction(()=>!document.querySelector(".feedback-item"));};
+    const openAndConfirm=async(button,label)=>{await button.click();await dialog.waitFor();await dialog.getByRole("button",{name:label,exact:true}).click();await dialog.waitFor({state:"detached"});};
+    const buttonDisabled=async name=>card.locator("button").evaluateAll((buttons,label)=>buttons.find(node=>(node.querySelector(":scope > span:not(.kit-mark)")?.textContent||node.textContent)===label)?.disabled,name);
+    const waitDisabled=(name,disabled)=>page.waitForFunction(([label,expected])=>{const button=[...document.querySelectorAll(".field-diagnostics-card button")].find(node=>(node.querySelector(":scope > span:not(.kit-mark)")?.textContent||node.textContent)===label);return Boolean(button)&&button.disabled===expected;},[name,disabled]);
+    await clearFeedback();
+    // 1. states
+    assert.strictEqual(fieldStatus.segments,0);
+    assert(await removeButton.isDisabled(),"no segments: delete is disabled");
+    await armRecordings();
+    assert(!(await removeButton.isDisabled()),"stored segments: delete is enabled");
+    assert((await removeButton.getAttribute("class")).includes("danger"));
+    // 2. cancel
+    await removeButton.click();
+    await dialog.waitFor();
+    const askText=await dialog.innerText();
+    assert(askText.includes("3")&&/0[,.]38/.test(askText)&&askText.includes(deDict["ui.field_delete_confirm"].split("{count}")[1].trim()),askText);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"delete dialog overflow");
+    await dialog.getByRole("button",{name:deDict["action.cancel"],exact:true}).click();
+    await dialog.waitFor({state:"detached"});
+    assert.strictEqual(fieldDeleteBodies.length,0,"cancel must not send a request");
+    // 3. held POST: controls locked, exactly one request
+    const postHold=mockBoard.fieldDeleteHold=makeHold();
+    await openAndConfirm(removeButton,deDict["ui.field_delete"]);
+    await postHold.arrived;
+    assert(await removeButton.isDisabled(),"delete is locked while the POST runs");
+    assert(await buttonDisabled(de["Start field diagnostics"]),"start is locked while the POST runs");
+    await removeButton.dispatchEvent("click");
+    await page.waitForTimeout(300);
+    assert.strictEqual(await dialog.count(),0,"a second click must not open another dialog");
+    // The export would answer 409 while the deletion runs: the link is inert, no navigation, no request.
+    const exportRequests=[];const onRequest=request=>{if(request.url().includes("/api/field-diagnostics/export"))exportRequests.push(request.url());};
+    page.on("request",onRequest);
+    const hashBefore=new URL(page.url()).hash;
+    assert(await download.isDisabled(),"the field log is disabled while the POST runs");
+    assert.strictEqual(await download.locator(".kit-reason").innerText(),deDict["kit.state.busy"],"its reason is the running action");
+    await clearFeedback();
+    await download.dispatchEvent("click");
+    await page.waitForTimeout(300);
+    page.off("request",onRequest);
+    assert.deepStrictEqual(exportRequests,[],"no export request while the deletion runs");
+    assert.strictEqual(new URL(page.url()).hash,hashBefore,"download click must not navigate");
+    assert.strictEqual(await page.locator(".field-diagnostics-card").count(),1,"portal must still be shown");
+    postHold.release();
+    await page.locator(".feedback-item.ok .feedback-text",{hasText:deDict["ui.field_delete_done"].split("{size}")[0].trim()}).waitFor();
+    assert(/0[,.]38/.test(await page.locator(".feedback-item.ok .feedback-text").first().innerText()));
+    assert.strictEqual(fieldDeleteBodies.length,1);
+    assert.deepStrictEqual(JSON.parse(fieldDeleteBodies[0]),{action:"delete"});
+    await waitDisabled(deDict["ui.field_delete"],true);
+    await clearFeedback();
+    // 4. a late GET answer must not overwrite the delete result
+    await armRecordings();
+    const getHold=mockBoard.fieldGetHold=makeHold();
+    await Promise.race([getHold.arrived,new Promise((_,reject)=>setTimeout(()=>reject(new Error("no poll within 3.5 s")),3500))]);
+    await openAndConfirm(removeButton,deDict["ui.field_delete"]);
+    await page.locator(".feedback-item.ok .feedback-text",{hasText:deDict["ui.field_delete_done"].split("{size}")[0].trim()}).waitFor();
+    getHold.release();
+    await page.waitForTimeout(300);
+    assert(/0[,.]00 \/ 4 MB/.test(await card.innerText()),"late poll overwrote the delete result: "+await card.innerText());
+    assert(await removeButton.isDisabled(),"late poll re-enabled delete");
+    await page.waitForTimeout(3500);
+    assert(/0[,.]00 \/ 4 MB/.test(await card.innerText())&&await removeButton.isDisabled(),"regular poll showed stale recordings");
+    await clearFeedback();
+    // 5. 409
+    await armRecordings();mockBoard.fieldDeleteMode="busy";
+    await openAndConfirm(removeButton,deDict["ui.field_delete"]);
+    await page.locator(".feedback-item.critical .feedback-text",{hasText:de["Stop field diagnostics and wait for any download or deletion to finish."]}).waitFor();
+    assert.strictEqual(fieldStatus.segments,3);
+    await waitDisabled(deDict["ui.field_delete"],false);
+    mockBoard.fieldDeleteMode=null;await clearFeedback();
+    // 6. 503 -> GET -> retry
+    await armRecordings();mockBoard.fieldDeleteMode="partial";
+    const before=fieldDeleteBodies.length;
+    await openAndConfirm(removeButton,deDict["ui.field_delete"]);
+    await page.locator(".feedback-item.critical .feedback-text",{hasText:de["Some field diagnostics recordings could not be deleted."]}).waitFor();
+    await page.waitForFunction(text=>document.querySelector(".field-diagnostics-card").innerText.includes(text),de["Field diagnostics: storage error"]);
+    assert(/0[,.]13 \/ 4 MB/.test(await card.innerText()),await card.innerText());
+    await waitDisabled(deDict["ui.field_delete"],false);
+    mockBoard.fieldDeleteMode=null;await clearFeedback();
+    await openAndConfirm(removeButton,deDict["ui.field_delete"]);
+    await page.locator(".feedback-item.ok .feedback-text",{hasText:deDict["ui.field_delete_done"].split("{size}")[0].trim()}).waitFor();
+    await waitDisabled(deDict["ui.field_delete"],true);
+    assert(!(await card.innerText()).includes(de["Field diagnostics: storage error"]),"storage error must be gone");
+    assert.strictEqual(fieldDeleteBodies.length,before+2);
+    await clearFeedback();
+    // 7. English at desktop width
+    await page.evaluate(()=>localStorage.setItem("rtk-language","en"));
+    await page.setViewportSize({width:1280,height:900});
+    await armRecordings();
+    const removeEn=card.locator("button.danger");
+    assert.strictEqual(await removeEn.locator(":scope > span:not(.kit-mark)").innerText(),enDict["ui.field_delete"]);
+    assert(!(await removeEn.isDisabled()));
+    await removeEn.click();
+    await dialog.waitFor();
+    assert((await dialog.innerText()).includes("Download the field log first if you still need it."));
+    await dialog.getByRole("button",{name:enDict["ui.field_delete"],exact:true}).click();
+    await page.locator(".feedback-item.ok .feedback-text",{hasText:"MB freed"}).waitFor();
     assert.deepStrictEqual(errors,[]);
-    await page.screenshot({path:"/tmp/esp-rtk-field-diagnostics.png",fullPage:true});
-    await browser.close();console.log("field-diagnostics-browser=ok (start/stop/marker, CSRF, storage error, recording fix, 320/360/1280px)");return;
+    await page.screenshot({path:process.env.RTK_DEVICE_SCREENSHOT||"/tmp/esp-rtk-device-ports-field-diagnostics.png",fullPage:true});
+    await browser.close();console.log("field-diagnostics-browser=ok (start/stop/marker, CSRF, storage error, recording fix, delete (states, cancel, held POST, late poll, 409, 503 retry, DE/EN), 320/360/390/1280px)");return;
   }
   live.active_line = { id: "l2", name: "Cold start", state: "recording", recording_mode: "route",
     recording_sec: 0, vertex_count: 0, length_m: 0 };
   for (const [state,label] of [["loading","Loading survey storage"],["error","Survey storage unavailable"]]) {
     live.tracking_startup={state};
     await page.reload();
-    await page.waitForFunction(expected=>document.querySelector("#live-state small").textContent.endsWith(expected),label);
-    assert((await page.locator("#live-state small").innerText()).startsWith("Live · "));
-    assert.strictEqual(await page.locator(".hero-state h2").innerText(),label);
-    assert.strictEqual(await page.locator(".field-actions button").count(),0);
+    // S1 fix wave A5: the storage startup is part of the pill's name and title; the visible line keeps fix and correction age.
+    await page.waitForFunction(expected=>document.querySelector("#live-state").title.includes(expected),label);
+    assert((await page.locator("#live-state").getAttribute("title")).includes("Live"));
+    assert.strictEqual(await page.locator(".hero-state b").innerText(),label);
+    assert.strictEqual(await page.locator(".field-actions button:visible").count(),0);
   }
   delete live.tracking_startup;
   live.active_line = { id: "l2", name: "Cold start", state: "recording", recording_mode: "route",
@@ -9422,14 +9138,15 @@ async function testStakeout(page,browser){
     ["waiting_position", "Waiting for usable position"], ["settling", "Stabilizing position 4/10 s"]]) {
     live.route_startup = { ready: false, reason, stable_sec: 4, required_sec: 10 };
     await page.reload();
-    await page.waitForFunction(expected => document.querySelector("#live-state small").textContent.endsWith(expected), label);
-    assert((await page.locator("#live-state small").innerText()).startsWith("Live · "));
+    // #110: the visible pill keeps fix and correction age; the activity and the link word live in the title.
+    await page.waitForFunction(expected => document.querySelector("#live-state").title.includes(expected), label);
+    assert((await page.locator("#live-state").getAttribute("title")).includes("Live"));
     assert.strictEqual(await page.locator("#live-state b").innerText(), "GPS FIX");
-    assert.strictEqual(await page.locator(".hero-state h2").innerText(), label);
+    assert.strictEqual(await page.locator(".hero-state b").innerText(), label);
   }
   live.route_startup.ready = true;
   await page.reload();
-  await page.waitForFunction(() => document.querySelector("#live-state small").textContent.includes("Recording"));
+  await page.waitForFunction(() => document.querySelector("#live-state").title.includes("Recording"));
   live.active_line = null;
   delete live.route_startup;
   const initialLive = structuredClone(live);
@@ -9444,45 +9161,47 @@ async function testStakeout(page,browser){
         fix_age_ms: ageMs, fix_seq: seq });
       live.current_quality.accepted = !stale;
     };
-    const disabled = () => page.evaluate(() => ["Start line", "Object point"].map(name => {
-      const button = [...document.querySelectorAll(".field-actions button")].find(node => node.textContent === name);
+    const disabled = () => page.evaluate(() => ["start-line", "object-point"].map(action => {
+      const button = document.querySelector('.field-actions [data-action="'+action+'"]');
       return button ? button.disabled : null;
     }));
     const heroStale = () => page.evaluate(() => document.querySelector(".readiness-hero").classList.contains("stale"));
     const nextPoll = async () => { await page.waitForResponse(response => response.url().endsWith("/api/ui/live")); await page.waitForTimeout(300); };
     setFix(false, 8, 120);
     await page.reload();
-    await page.waitForFunction(() => [...document.querySelectorAll(".field-actions button")].some(node => node.textContent === "Start line" && !node.disabled));
+    await page.waitForFunction(() => [...document.querySelectorAll(".field-actions button")].some(node => node.dataset.action === "start-line" && !node.disabled));
     setFix(true, 9, 4200);
     await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("stale"));
     assert.deepStrictEqual(await disabled(), [true, true]);
-    assert.strictEqual(await page.locator(".readiness-hero h2").innerText(), "No current position");
-    assert((await page.locator(".readiness-hero .hero-state p").innerText()).includes("4 s"));
-    assert((await page.locator('[data-context="position"]').innerText()).includes("4 s"));
-    assert(await page.locator('[data-context="position"]').evaluate(node => node.classList.contains("stale")));
+    assert.strictEqual(await page.locator(".hero-state b").innerText(), "No current position");
+    assert((await page.locator(".field-reason").innerText()).includes("4 s"));
+    assert((await page.locator('.condition[data-gate="position"]').textContent()).includes("4 s"),"position condition retains the stale age");
+    assert.strictEqual(await page.locator(".hero-state").getAttribute("data-state"),"stale","native position judgment signals stale values");
     assert.strictEqual(await page.locator("#live-state b").innerText(), "Position outdated");
-    assert((await page.locator("#live-state").getAttribute("class")).endsWith("error"));
-    assert((await page.locator('.condition[data-gate="position"]').innerText()).includes("4 s"));
+    // R-58: a stale fix is held (neutral, with its age), never shown as current.
+    assert.strictEqual(await page.locator("#live-state").getAttribute("class"), "live-state na");
+    assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"), "held");
+    assert((await page.locator('.condition[data-gate="position"]').textContent()).includes("4 s"));
     assert.strictEqual(await page.locator(".condition.fail").count(), 6);
     await go(page, "projects/p1", ".map-workspace");
     await page.waitForFunction(() => document.querySelector(".map-position").classList.contains("stale"));
-    await go(page, "status", ".readiness-hero");
+    await go(page, "measure", ".readiness-hero");
     setFix(false, 9, 100);
     await nextPoll();
     assert.strictEqual(await heroStale(), true, "same fix_seq must stay stale");
     assert.deepStrictEqual(await disabled(), [true, true]);
     await go(page, "projects/p1", ".map-workspace");
     await nextPoll();
-    assert.strictEqual(await page.locator(".map-workspace .quality-chip").first().innerText(), "Measurement blocked",
-      "the map chip must not claim RTK FIXED while the latch holds");
-    await go(page, "status", ".readiness-hero");
+    assert.strictEqual(await page.locator(".map-workspace .map-position").evaluate(node => node.classList.contains("stale") || node.classList.contains("hidden")), true,
+      "the map position must not read as live while the latch holds");
+    await go(page, "measure", ".readiness-hero");
     setFix(false, 10, 100);
     await page.waitForFunction(() => !document.querySelector(".readiness-hero").classList.contains("stale"));
     assert.deepStrictEqual(await disabled(), [false, false]);
     // Open measurement dialogs follow the freshness while they are open.
     for (const [opener, dialogSelector, submitName] of [["Object point", "dialog.asset-sheet", "Save point"],
         ["Start line", "dialog.action-sheet", "Start recording"]]) {
-      await page.locator(".field-actions button", { hasText: opener }).first().click();
+      await page.locator('.field-actions [data-action="'+(opener==="Object point"?"object-point":"start-line")+'"]').click();
       const submit = page.locator(dialogSelector).getByRole("button", { name: submitName });
       await submit.waitFor();
       if (opener === "Start line") await page.locator(dialogSelector + ' input[name="name"]').fill("Line A");
@@ -9512,8 +9231,8 @@ async function testStakeout(page,browser){
     // Data age and connection loss (#21b): measured from the last answer the page really received.
     {
       const { en, de } = require(root + "/i18n.js").dictionaries;
-      const lostStart = /^No status data from the device for 1\d s/;
-      const startLineEnabled = () => page.waitForFunction(() => [...document.querySelectorAll(".field-actions button")].some(node => node.textContent === "Start line" && !node.disabled));
+      const lostStart = /^No status data\. No status data from the device for 1\d s$/;
+      const startLineEnabled = () => page.waitForFunction(() => [...document.querySelectorAll(".field-actions button")].some(node => node.dataset.action === "start-line" && !node.disabled));
       const okLive = response => response.url().endsWith("/api/ui/live") && response.ok();
       const heroHas = (name, timeout) => page.waitForFunction(value => document.querySelector(".readiness-hero").classList.contains(value), name, { timeout });
       const setTabHidden = hidden => page.evaluate(value => {
@@ -9521,7 +9240,9 @@ async function testStakeout(page,browser){
         else delete document.hidden;
         document.dispatchEvent(new Event("visibilitychange"));
       }, hidden);
-      const freshness = page.locator(".hero-freshness");
+      const freshness = page.locator(".field-age");
+      // #112 B1: a running receiver (a new fix_seq per answer); a pinned one would close the hero after 3 s (R-89 Q-C).
+      mockBoard.epochTicks = true;
       try {
         setFix(false, 20, 100);
         await page.reload();
@@ -9535,11 +9256,12 @@ async function testStakeout(page,browser){
         // 2. Hanging answers for 12 s (issue acceptance).
         await page.waitForResponse(okLive);
         blockLive();
-        const served = lastLiveServedAt;
-        await page.waitForFunction(() => document.querySelector(".hero-freshness.aging"));
+        const served = mockBoard.lastLiveServedAt;
+        await page.waitForFunction(() => document.querySelector(".field-age")?.textContent.startsWith("◐ "));
         let since = Date.now() - served;
         assert(since >= 2850 && since <= 4500, `age marking ${since} ms after the last answer`);
-        assert(await page.locator(".readiness-hero").evaluate(node => node.classList.contains("ready")), "delayed data keeps the hero ready");
+        // #112 B1 (R-89 Q-C): from 3 s without a new fix epoch only the hero leaves "ready"; the buttons stay as the device says.
+        await page.waitForFunction(text => !document.querySelector(".readiness-hero").classList.contains("ready") && document.querySelector(".hero-state b").textContent === text, en["ui.fix_stale_short"], { timeout: 2000 });
         assert.strictEqual(await page.locator(".field-actions button", { hasText: "Start line" }).isDisabled(), false);
         assert((await freshness.innerText()).startsWith("◐ "), "delayed symbol: " + await freshness.innerText());
         await heroHas("stale-critical", 14000);
@@ -9548,23 +9270,32 @@ async function testStakeout(page,browser){
         await page.waitForTimeout(Math.max(0, served + 12000 - Date.now()));
         const lostClasses = await page.locator(".readiness-hero").evaluate(node => node.className);
         assert(!/\b(ready|blocked|stale)\b/.test(lostClasses.replace("stale-critical", "")), "lost hero classes: " + lostClasses);
-        assert(/^No status data from the device for 1\d s$/.test(await page.locator(".readiness-hero h2").innerText()));
+        assert(/^No status data from the device for 1\d s$/.test(await page.locator(".field-reason").innerText()));
+        assert.strictEqual(await page.locator(".hero-state b").innerText(),en["measure.no_data"]);
         const lockedActions = await page.locator(".field-actions button").evaluateAll(nodes => nodes.map(node => node.disabled));
         assert(lockedActions.length >= 2 && lockedActions.every(Boolean), "every action is locked: " + JSON.stringify(lockedActions));
-        assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(), en["ui.live_lost_action"]);
-        assert.strictEqual(await freshness.isHidden(), true, "the age line is hidden while the data is lost");
-        assert(await page.locator(".conditions").evaluate(node => node.classList.contains("stale-critical")), "checklist is greyed");
+        // #112 B1: every locked button names the loss (no footnote).
+        assert.deepStrictEqual([...new Set(await page.locator(".field-actions button .kit-reason:not([hidden])").allInnerTexts())], [en["measure.locked"].replace("{reason}", en["ui.link_lost"])]);
+        assert.strictEqual(await freshness.isVisible(), true, "the last-update timestamp remains visible while data is lost");
+        const lastUpdateTexts=await page.evaluate(([template,at])=>[-1000,0,1000].map(offset=>template.replace("{time}",RtkI18n.formatTime(new Date(at+offset)))),[en["measure.last_time"],served]);
+        assert(lastUpdateTexts.includes(await freshness.innerText()),"last update is the last received answer, within one clock-display second: "+await freshness.innerText());
+        const frozenLastUpdate=await freshness.innerText();await page.waitForTimeout(1100);
+        assert.strictEqual(await freshness.innerText(),frozenLastUpdate,"lost updates retain the received timestamp rather than inventing a new reception");
+        assert.deepStrictEqual(await page.locator(".conditions .condition>.kit-mark").evaluateAll(nodes=>nodes.map(node=>node.dataset.state)),Array(6).fill("stale"),"all six native condition cues show stale data");
+        assert.deepStrictEqual(await page.locator(".conditions .condition-detail").evaluateAll((nodes,prefix)=>nodes.map(node=>node.textContent.startsWith(prefix)),en["format.held"].split("{age}")[0]),Array(6).fill(true),"all six condition values explicitly say held with their age");
         assert((await page.locator("#live-state").getAttribute("class")).endsWith("error"));
+        assert.strictEqual((await announcedAll())[0], en["ui.fix_stale_short"] + ". ", "the local fix expiry is announced before the loss");
         let said = await announced();
         assert.strictEqual(said.length, 1, "one loss announcement: " + JSON.stringify(said));
         assert(lostStart.test(said[0]), said[0]);
-        // 3. Recovery within one ticker second.
-        releaseLive();
+        // 3. Recovery within one ticker second: the device answers with its next fix epoch (R-58: a repeated epoch stays held).
+        setFix(false, 21, 100);
+        mockBoard.releaseLive();
         await page.waitForResponse(okLive);
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"), null, { timeout: 1000 });
         await startLineEnabled();
         assert(/^● Updated [01] s ago$/.test(await freshness.innerText()), "recovered age line: " + await freshness.innerText());
-        assert.strictEqual(await page.locator(".conditions").evaluate(node => node.classList.contains("stale-critical")), false, "checklist colour returns");
+        assert.strictEqual(await page.locator('.conditions .condition>.kit-mark[data-state="stale"]').count(),0,"all condition cues recover from stale");
         assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"), "live");
         await page.waitForTimeout(1500);
         said = await announced();
@@ -9572,13 +9303,15 @@ async function testStakeout(page,browser){
         assert(said[1].startsWith("Ready to measure. "), said[1]);
         // 4. Repeated poll errors below 10 s never lock anything and never announce.
         await watchHeroCritical();
-        failLive = true;
+        mockBoard.failLive = true;
         await page.waitForTimeout(6000);
-        assert.strictEqual(await page.locator("#live-state b").innerText(), "Device unreachable");
-        assert(await page.evaluate(() => Boolean(document.querySelector(".hero-freshness.aging"))), "age line is marked during the poll errors");
+        // R-63: below the lost threshold the pill holds its values (age shown); disconnected only from 10 s without a frame.
+        assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"), "held");
+        assert((await page.locator("#live-state").getAttribute("title")).includes("Delayed"));
+        assert(await page.evaluate(() => Boolean(document.querySelector(".field-age")?.textContent.startsWith("◐ "))), "age line is marked during the poll errors");
         assert.strictEqual(await page.locator(".field-actions button", { hasText: "Start line" }).isDisabled(), false);
-        failLive = false;
-        await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready") && !document.querySelector(".hero-freshness.aging"));
+        mockBoard.failLive = false;
+        await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready") && !document.querySelector(".field-age")?.textContent.startsWith("◐ "));
         assert.strictEqual(await page.evaluate(() => window.__heroCritical), 0, "poll errors under 10 s must never grey the hero");
         assert.strictEqual((await announced()).length, 2);
         // 5. Returning to the tab from ready after minutes: no announcement.
@@ -9588,8 +9321,16 @@ async function testStakeout(page,browser){
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"), null, { timeout: 3000 });
         await page.waitForTimeout(4000);
         assert.strictEqual((await announced()).length, 2, "tab return from ready is silent");
-        // 6. Returning after an announced loss: silent as well.
+        // 6. Drain the sole pre-block response before jumping the page clock. A response
+        // already serialized by the fixture may otherwise arrive after +12 s and correctly
+        // reset connection-arrival age, leaving less than the original 10 s ticker window.
+        const lastBeforeLoss=holdNext(path=>path==="/api/ui/live");
+        await lastBeforeLoss.arrived;
         blockLive();
+        const lastDelivery=page.waitForResponse(okLive);
+        lastBeforeLoss.release();
+        await (await lastDelivery).finished();
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         await shiftClock(12000);
         await heroHas("stale-critical", 10000);
         await page.waitForTimeout(300);
@@ -9597,7 +9338,7 @@ async function testStakeout(page,browser){
         assert.strictEqual(said.length, 3, "third announcement is the loss: " + JSON.stringify(said));
         assert(lostStart.test(said[2]), said[2]);
         await setTabHidden(true);
-        releaseLive();
+        mockBoard.releaseLive();
         await shiftClock(60000);
         await setTabHidden(false);
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"), null, { timeout: 3000 });
@@ -9619,7 +9360,7 @@ async function testStakeout(page,browser){
         await page.evaluate(() => { location.hash = "status"; });
         await page.waitForTimeout(2500);
         assert.strictEqual((await announced()).length, 4, "no announcement after navigating back");
-        releaseLive();
+        mockBoard.releaseLive();
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"));
         await page.waitForTimeout(1500);
         said = await announced();
@@ -9630,9 +9371,9 @@ async function testStakeout(page,browser){
         await shiftClock(12000);
         await heroHas("stale-critical", 10000);
         await page.evaluate(() => RtkI18n.setLanguage("de"));
-        await page.waitForFunction(prefix => document.querySelector(".readiness-hero h2").textContent.startsWith(prefix), de["ui.live_lost_title"].split("{seconds}")[0], { timeout: 2000 });
-        assert.strictEqual(await page.locator(".field-actions .action-reason").innerText(), de["ui.live_lost_action"]);
-        releaseLive();
+        await page.waitForFunction(prefix => document.querySelector(".field-reason").textContent.startsWith(prefix), de["ui.live_lost_title"].split("{seconds}")[0], { timeout: 2000 });
+        assert.deepStrictEqual([...new Set(await page.locator(".field-actions button .kit-reason:not([hidden])").allInnerTexts())], [de["measure.locked"].replace("{reason}", de["ui.link_lost"])]);
+        mockBoard.releaseLive();
         await page.evaluate(() => RtkI18n.setLanguage("en"));
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"));
         // 9. A device that never answers: lost state without values after 10 s.
@@ -9643,18 +9384,19 @@ async function testStakeout(page,browser){
         await recordAnnouncements();
         await shiftClock(11000);
         await heroHas("stale-critical", 10000);
-        assert.strictEqual(await page.locator(".readiness-hero h2").innerText(), en["ui.live_never_title"]);
-        assert.strictEqual(await page.locator(".readiness-hero .hero-state p").innerText(), en["ui.live_never_hint"]);
-        assert.deepStrictEqual(await page.locator(".metric b").allInnerTexts(), ["—", "—", "—", "—"]);
-        assert(await freshness.count() === 0 || await freshness.isHidden(), "no age line without data");
+        assert.strictEqual(await page.locator(".hero-state b").innerText(), en["measure.no_data"]);
+        assert.strictEqual(await page.locator(".field-reason").innerText(), en["ui.live_never_title"]);
+        assert.deepStrictEqual(await page.locator(".readiness-hero .kit-metric b").allInnerTexts(), ["—", "—", "—"]);
+        assert.strictEqual(await freshness.innerText(),en["ui.why_no_data"],"no invented age without data");
         assert(!(await page.locator("#live-state b").innerText()).includes("FIX"), "the pill must not invent a fix");
         await page.waitForTimeout(1500);
         said = await announced();
         assert.strictEqual(said.length, 1, "one announcement for the silent device: " + JSON.stringify(said));
-        assert(said[0].startsWith(en["ui.live_never_title"]), said[0]);
-        releaseLive();
+        assert(said[0].startsWith(en["measure.no_data"])&&said[0].includes(en["ui.live_never_title"]), said[0]);
+        mockBoard.releaseLive();
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"));
-        assert.notStrictEqual((await page.locator(".metric b").allInnerTexts())[2], "—", "values appear once the device answers");
+        assert.deepStrictEqual(await page.locator(".readiness-hero .kit-metric b").allInnerTexts(),["0.200","0.300","—"],"received horizontal/vertical values return; missing correction age stays unknown");
+        assert.strictEqual(await page.locator(".readiness-hero .kit-metric").nth(2).locator(".kit-mark").getAttribute("data-state"),"na","unknown correction age is never presented as measured");
         await page.reload();
         await page.waitForSelector(".readiness-hero");
         await startLineEnabled();
@@ -9684,7 +9426,7 @@ async function testStakeout(page,browser){
         const lineDialog = "dialog.action-sheet", lineSubmit = page.locator(lineDialog).getByRole("button", { name: "Start recording" }), lineName = page.locator(lineDialog + ' input[name="name"]');
         const openLineDialog = async () => { await page.locator(".field-actions button", { hasText: "Start line" }).first().click(); await lineSubmit.waitFor(); await lineName.fill("Dialog line 21b"); assert.strictEqual(await lineSubmit.isDisabled(), false, "line dialog starts submittable"); };
         // 11a. Line dialog open at the loss; Enter on the disabled submit sends nothing; fresh data release it with the name kept.
-        const postsBefore = trackingPosts;
+        const postsBefore = mockBoard.trackingPosts;
         await openLineDialog();
         blockLive();
         try {
@@ -9695,8 +9437,8 @@ async function testStakeout(page,browser){
           await lineName.press("Enter");
           await page.waitForTimeout(300);
           assert.strictEqual(await page.locator(lineDialog).count(), 1, "dialog stays open");
-          assert.strictEqual(trackingPosts, postsBefore, "nothing is sent while the data is lost");
-        } finally { releaseLive(); }
+          assert.strictEqual(mockBoard.trackingPosts, postsBefore, "nothing is sent while the data is lost");
+        } finally { mockBoard.releaseLive(); }
         await unlockedAfter(lineDialog, "Start recording");
         assert.strictEqual(await page.locator(lineDialog + " .fix-guard").isHidden(), true, "guard hidden again");
         assert.strictEqual(await lineName.inputValue(), "Dialog line 21b", "input survives the lock");
@@ -9713,15 +9455,15 @@ async function testStakeout(page,browser){
           });
           assert.strictEqual(enabledAtSubmit, true, "the submit was still enabled when it was triggered");
           await page.waitForTimeout(100);
-          assert.strictEqual(trackingPosts, postsBefore, "the pre-submit check blocks the request");
+          assert.strictEqual(mockBoard.trackingPosts, postsBefore, "the pre-submit check blocks the request");
           assert.strictEqual(await page.locator(lineDialog).count(), 1, "dialog stays open after the blocked submit");
           await lockedAfter(lineDialog, "Start recording");
-        } finally { releaseLive(); }
+        } finally { mockBoard.releaseLive(); }
         await unlockedAfter(lineDialog, "Start recording");
         await closeDialog(lineDialog);
         // 11c. Object point dialog.
-        const assetDialog = "dialog.asset-sheet", saveButton = page.locator(assetDialog).getByRole("button", { name: "Save point" }), valve = page.locator(assetDialog).getByRole("radio", { name: "Valve", exact: true });
-        await page.locator(".field-actions button", { hasText: "Object point" }).first().click();
+        const assetDialog = "dialog.asset-sheet", saveButton = page.locator(assetDialog).getByRole("button", { name: "Save point" }), valve = page.locator(assetDialog+' [role="radio"]').filter({has:page.locator("span").filter({hasText:/^Valve$/})});
+        await page.locator('.field-actions [data-action="object-point"]').click();
         await saveButton.waitFor();
         await page.locator(assetDialog + ' input[name="name"]').fill("Valve 21b");
         await valve.click();
@@ -9733,30 +9475,29 @@ async function testStakeout(page,browser){
           assert.strictEqual(await page.locator(assetDialog + " .fix-guard").innerText(), en["ui.live_lost_action"]);
           await page.evaluate(() => document.querySelector("dialog.asset-sheet form").requestSubmit());
           await page.waitForTimeout(300);
-          assert.strictEqual(trackingPosts, postsBefore, "object point sends nothing while the data is lost");
+          assert.strictEqual(mockBoard.trackingPosts, postsBefore, "object point sends nothing while the data is lost");
           assert.strictEqual(await page.locator(assetDialog).count(), 1);
-        } finally { releaseLive(); }
+        } finally { mockBoard.releaseLive(); }
         await unlockedAfter(assetDialog, "Save point");
         assert.strictEqual(await page.locator(assetDialog + ' input[name="name"]').inputValue(), "Valve 21b");
         assert.strictEqual(await valve.getAttribute("aria-checked"), "true", "the chosen type survives the lock");
         await closeDialog(assetDialog);
         // 11d. A mutation with the real partial shape renews metadata but neither the data age nor the lock.
         const savedRevision = live.revision;
-        partialMutations = true;
+        mockBoard.partialMutations = true;
         // Undo needs a concrete candidate (#21c); the poll before the loss carries it.
         live.undo_candidate = { kind: "asset", feature_id: "a1", line_id: null, label: "Valve 1", index: null, record_order: 1, request_id: null, inventory_epoch: "a1b2c3d4" };
         try {
           await page.waitForResponse(okLive);
           blockLive();
-          const served = lastLiveServedAt;
+          const served = mockBoard.lastLiveServedAt;
           await shiftClock(Math.max(0, 8500 - (Date.now() - served)));
-          await page.waitForFunction(() => /^\u25d0 Updated [89] s ago$/.test((document.querySelector(".hero-freshness") || {}).textContent || ""), null, { timeout: 1500 });
+          await page.waitForFunction(() => /^\u25d0 Updated [89] s ago$/.test((document.querySelector(".field-age") || {}).textContent || ""), null, { timeout: 1500 });
           const revisionBefore = live.revision;
-          await page.locator(".field-actions button", { hasText: "Undo last point" }).first().click();
+          // #112 B3: Undo sits beside the last point (no bar button, no question; the device checks the identity).
           const mutationAnswer = page.waitForResponse(response => response.url().endsWith("/api/tracking") && response.request().method() === "POST");
-          await page.locator("dialog.action-sheet").getByRole("button", { name: "Undo last point" }).click();
+          await page.locator("[data-field-last] button[data-feedback-write]").click();
           await mutationAnswer;
-          await page.waitForFunction(() => !document.querySelector("dialog.action-sheet"));
           assert.notStrictEqual(live.revision, revisionBefore, "the mock answered the mutation with a new revision");
           await page.waitForTimeout(500);
           const afterMutation = await freshness.innerText();
@@ -9764,11 +9505,12 @@ async function testStakeout(page,browser){
           await shiftClock(3000);
           await heroHas("stale-critical", 1500);
           assert.strictEqual(await page.locator(".field-actions button", { hasText: "Start line" }).first().isDisabled(), true, "lock stays after a mutation");
-        } finally { partialMutations = false; releaseLive(); live.revision = savedRevision; if (savedRevision === undefined) delete live.revision; delete live.undo_candidate; }
+        } finally { mockBoard.partialMutations = false; mockBoard.releaseLive(); live.revision = savedRevision; if (savedRevision === undefined) delete live.revision; delete live.undo_candidate; }
         await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("ready"));
       } finally {
-        failLive = false;
-        releaseLive();
+        mockBoard.epochTicks = false;
+        mockBoard.failLive = false;
+        mockBoard.releaseLive();
         await page.evaluate(() => { delete document.hidden; }).catch(() => {});
       }
     }
@@ -9778,62 +9520,65 @@ async function testStakeout(page,browser){
     await page.reload();
     await page.waitForSelector(".readiness-hero");
   }
-  // A softened gate shows as a badge with its entries in the hero; a response without deviations clears it.
+  // A softened gate shows its entries in the conditions header; a response without deviations clears it.
   {
-    const badge = page.locator(".readiness-hero .gate-softened");
+    const badge = page.locator(".conditions .gate-softened");
     assert.strictEqual(await badge.isVisible(), false, "no badge while the gate is at its defaults");
     setGateDeviations(softenedGate);
-    await page.waitForFunction(() => !document.querySelector(".readiness-hero .gate-softened").hidden);
+    await page.waitForFunction(() => !document.querySelector(".conditions .gate-softened").hidden);
     assert.strictEqual(await badge.locator(".gate-entry").count(), 4);
     const badgeText = (await badge.innerText()).replace("GATE SOFTENED", "Gate softened");
     for (const entry of ["Gate softened", "required_fix DGPS > RTK_FIXED", "max_hdop 2 > 1.5", "quality_window_samples 3 < 5"])
       assert(badgeText.includes(entry), `hero badge misses ${entry}: ${badgeText}`);
     setGateDeviations([]);
-    await page.waitForFunction(() => document.querySelector(".readiness-hero .gate-softened").hidden);
+    await page.waitForFunction(() => document.querySelector(".conditions .gate-softened").hidden);
     // A fix whose GST is still pending shows the accuracy the device held its verdict on,
     // in the checklist rows and in the hero metric tiles.
     const nextPoll = async () => { await page.waitForResponse(response => response.url().endsWith("/api/ui/live")); await page.waitForTimeout(300); };
-    const heroSigmas = () => page.locator(".readiness-hero .metric-grid .metric b").evaluateAll(nodes => nodes.slice(0, 2).map(node => node.textContent));
+    const heroSigmas = () => page.locator(".readiness-hero .metric-grid .kit-metric b").evaluateAll(nodes => nodes.slice(0, 2).map(node => node.textContent));
     const savedFix = structuredClone(live.current_fix);
     live.current_fix.receiver_accuracy = { horizontal_sigma_m: 0.31, altitude_sigma_m: 0.47 };
     await page.waitForFunction(() => document.querySelector(".condition-list").innerText.includes("H 0.310 m"));
     live.current_fix = Object.assign({}, savedFix, { receiver_accuracy: undefined, pending_gst: true,
-      held_receiver_accuracy: { horizontal_sigma_m: 0.29, altitude_sigma_m: 0.43 } });
+      utc:"120001.00",previous_receiver_accuracy: { utc:"120000.00",age_ms:100,horizontal_sigma_m: 0.29, altitude_sigma_m: 0.43 } });
     await page.waitForFunction(() => document.querySelector(".condition-list").innerText.includes("H 0.290 m"));
     await nextPoll();
-    const pendingText = await page.locator(".condition-list").innerText();
+    const pendingText = await page.locator(".condition-list").textContent();
     assert(pendingText.includes("H 0.290 m") && pendingText.includes("V 0.430 m"), `pending GST lost the held accuracy rows: ${pendingText}`);
-    assert.deepStrictEqual(await heroSigmas(), ["0.290 m", "0.430 m"], "hero tiles must show the held accuracy");
+    assert.deepStrictEqual(await heroSigmas(), ["0.290", "0.430"], "hero tiles must show the held accuracy");
     live.current_fix = Object.assign({}, savedFix, { receiver_accuracy: undefined,
       held_receiver_accuracy: { horizontal_sigma_m: 0.29, altitude_sigma_m: 0.43 } });
     await page.waitForFunction(() => !document.querySelector(".condition-list").innerText.includes("H 0.290 m"));
-    assert.deepStrictEqual(await heroSigmas(), ["— m", "— m"], "a bare fix that is not pending shows no accuracy");
+    // #112 B1: the hero tiles follow the hold register (D12): without a current accuracy they keep the last one grey
+    // with its age, never as current.
+    const bare = await page.locator(".readiness-hero .metric-grid .kit-metric").evaluateAll(nodes => nodes.slice(0, 2).map(node => [node.querySelector(".kit-mark").dataset.state, Boolean((node.querySelector(".kit-metric-note") || {}).textContent)]));
+    assert.deepStrictEqual(bare, [["stale", true], ["stale", true]], "a bare fix that is not pending shows no current accuracy");
     live.current_fix = savedFix;
     await nextPoll();
     // Correction link: the corrections row follows GGA field 13, the link row follows the
     // decoded RTCM epoch, and a 60 s old epoch stream with fresh bytes is red on the link only.
     const savedRtcm = structuredClone(live.rtcm);
     const corrections = page.locator('.condition[data-gate="corrections"]');
-    const linkLine = corrections.locator('.condition-diagnostic[data-diagnostic="link"]');
+    const linkLine = corrections.locator('.condition-diagnostic');
     const heroClass = () => page.locator(".readiness-hero").getAttribute("class");
     const savedAccepted = live.current_quality.accepted;
     live.current_fix = Object.assign({}, savedFix, { qual: 4, fix_status_text: "RTK_FIXED", correction_age_sec: 1.2 });
     live.rtcm = Object.assign({}, savedRtcm, { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 7, stale: false });
     await page.waitForFunction(() => document.querySelector(".condition-list").textContent.includes("Link latency 7.0 s \u00b7 arrival 0.2 s"));
     const heroBefore = await heroClass();
-    assert.strictEqual(await linkLine.getAttribute("class"), "condition-diagnostic warn", "7 s epoch age must warn");
-    assert.strictEqual(await linkLine.locator(".diagnostic-mark").innerText(), "!");
+    assert.strictEqual(await linkLine.locator(".kit-mark").getAttribute("data-state"), "warn", "7 s epoch age must warn");
+    assert.strictEqual(await linkLine.locator(".kit-mark svg").getAttribute("aria-label"), "Warning");
     assert((await corrections.textContent()).includes("corrections 1.2 s old"));
     assert.strictEqual(await corrections.getAttribute("class"), "condition pass");
-    assert.strictEqual((await page.locator(".readiness-hero .metric b").nth(3).innerText()), "1.2 s", "hero tile shows GGA field 13");
+    assert.strictEqual((await page.locator(".readiness-hero .kit-metric b").nth(2).innerText()), "1.2", "hero tile shows GGA field 13");
     assert((await page.locator(".status-detail-rows").textContent()).includes("Link latency"));
     live.rtcm = Object.assign({}, savedRtcm, { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 15, stale: true });
     await page.waitForFunction(() => document.querySelector(".condition-list").textContent.includes("Link latency 15.0 s"));
-    assert.strictEqual(await linkLine.getAttribute("class"), "condition-diagnostic fail", "15 s epoch age must be red");
-    assert.strictEqual(await linkLine.locator(".diagnostic-mark").innerText(), "\u00d7");
+    assert.strictEqual(await linkLine.locator(".kit-mark").getAttribute("data-state"), "fail", "15 s epoch age must be red");
+    assert.strictEqual(await linkLine.locator(".kit-mark svg").getAttribute("aria-label"), "Failed");
     live.rtcm = Object.assign({}, savedRtcm, { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 60, stale: true });
     await page.waitForFunction(() => document.querySelector(".condition-list").textContent.includes("Link latency 60.0 s"));
-    assert.strictEqual(await linkLine.getAttribute("class"), "condition-diagnostic fail");
+    assert.strictEqual(await linkLine.locator(".kit-mark").getAttribute("data-state"), "fail");
     // The diagnostic never changes the gate: the row stays green and the hero keeps its state.
     assert.strictEqual(await corrections.getAttribute("class"), "condition pass", "corrections row follows the server verdict, not the epoch age");
     assert.strictEqual(await heroClass(), heroBefore, "a red link diagnostic must not move the hero");
@@ -9850,27 +9595,31 @@ async function testStakeout(page,browser){
     live.current_fix = Object.assign({}, savedFix, { qual: 4, fix_status_text: "RTK_FIXED", correction_age_sec: 1.2 });
     await page.waitForFunction(() => document.querySelector(".condition-list").textContent.includes("corrections 1.2 s old"));
     status.stats.ntrip_substate = "stale";
-    rtcmOverride = { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 60, stale: true };
-    await go(page, "device/diagnostics/rtcm", ".stream-hero");
-    assert.strictEqual(await page.locator(".stream-hero h2").innerText(), "Corrections stale: epochs 60.0 s old");
-    assert((await page.locator(".stream-hero").getAttribute("class")).includes("critical"));
-    const rtcmText = await page.locator(".message-list").innerText();
-    assert(rtcmText.includes("Arrival age") && rtcmText.includes("Epoch age") && rtcmText.includes("60.0 s (GPS)"), rtcmText);
+    mockBoard.rtcmOverride = { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 60, stale: true };
+    await go(page, "device/diagnostics/rtcm", ".diag-rtcm-state");
+    assert.strictEqual(await page.locator(".diag-rtcm-state b").innerText(), "Corrections stale: epochs 60.0 s old");
+    assert.strictEqual(await page.locator(".diag-rtcm-state .kit-mark").getAttribute("data-state"), "stale");
+    const rtcmText = await page.locator(".diag-rtcm-figures").innerText();
+    assert(rtcmText.includes("Arrival age") && rtcmText.includes("Epoch age") && /60\.0 s\s+GPS/.test(rtcmText), rtcmText);
     status.stats.ntrip_substate = null;      // disconnected: the device cleared the substate
-    rtcmOverride = { arrival_age_sec: 9, last_msg_age_sec: 9, epoch_age_sec: 69, stale: true };
-    await go(page, "device", ".device-links");
-    await go(page, "device/diagnostics/rtcm", ".stream-hero");
-    assert.strictEqual(await page.locator(".stream-hero h2").innerText(), "Stream interrupted");
-    rtcmOverride = {};
-    await go(page, "device", ".device-links");
-    await go(page, "device/diagnostics/rtcm", ".stream-hero");
-    assert.strictEqual(await page.locator(".stream-hero h2").innerText(), "Stream is live");
-    rtcmOverride = { arrival_age_sec: 9, last_msg_age_sec: 9, epoch_age_sec: null, stale: false };
-    await go(page, "device", ".device-links");
-    await go(page, "device/diagnostics/rtcm", ".stream-hero");
-    assert.strictEqual(await page.locator(".stream-hero h2").innerText(), "Stream interrupted");
-    rtcmOverride = {};
-    await go(page, "status", ".readiness-hero");
+    mockBoard.rtcmOverride = { arrival_age_sec: 9, last_msg_age_sec: 9, epoch_age_sec: 69, stale: true };
+    await go(page, "device", ".device-overview");
+    await go(page, "device/diagnostics/rtcm", ".diag-rtcm-state");
+    assert.strictEqual(await page.locator(".diag-rtcm-state b").innerText(), "Corrections stale: epochs 69.0 s old", "the RTCM producer flag remains authoritative after the NTRIP substate clears");
+    mockBoard.rtcmOverride = { arrival_age_sec: 9, last_msg_age_sec: 9, epoch_age_sec: 69, stale: false };
+    await go(page, "device", ".device-overview");
+    await go(page, "device/diagnostics/rtcm", ".diag-rtcm-state");
+    assert.strictEqual(await page.locator(".diag-rtcm-state b").innerText(), "Stream interrupted", "old byte arrival without an epoch-stale verdict is interrupted");
+    mockBoard.rtcmOverride = {};
+    await go(page, "device", ".device-overview");
+    await go(page, "device/diagnostics/rtcm", ".diag-rtcm-state");
+    assert.strictEqual(await page.locator(".diag-rtcm-state b").innerText(), "Stream is flowing");
+    mockBoard.rtcmOverride = { arrival_age_sec: 9, last_msg_age_sec: 9, epoch_age_sec: null, stale: false };
+    await go(page, "device", ".device-overview");
+    await go(page, "device/diagnostics/rtcm", ".diag-rtcm-state");
+    assert.strictEqual(await page.locator(".diag-rtcm-state b").innerText(), "Stream interrupted");
+    mockBoard.rtcmOverride = {};
+    await go(page, "measure", ".readiness-hero");
     await page.evaluate(() => RtkI18n.setLanguage("de"));
     live.rtcm = Object.assign({}, savedRtcm, { arrival_age_sec: 0.4, last_msg_age_sec: 0.4, epoch_age_sec: 7, stale: false });
     await page.waitForFunction(() => document.querySelector(".condition-list").textContent.includes("Link-Latenz 7,0 s \u00b7 Ankunft 0,4 s"));
@@ -9887,42 +9636,49 @@ async function testStakeout(page,browser){
     await page.setViewportSize({ width, height: 900 });
     for (const [qual, label] of [[4, "RTK FIXED"], [5, "RTK FLOAT"], [2, "DGPS"], [1, "GPS FIX"], [0, "NO FIX"]]) {
       live.current_fix.qual = qual;
+      live.current_fix.correction_age_sec = 1.2;  // a known age (R-58: an unknown one is neutral, covered by test_ui_shell)
       live.current_quality.accepted = qual === 4;
       await page.reload();
       await page.waitForFunction(expected => document.querySelector("#live-state b").textContent === expected, label);
       const badge = page.locator("#live-state");
-      assert((await badge.locator("small").innerText()).includes("02:05"));
+      assert((await badge.getAttribute("title")).includes("02:05"), "#110: the recording time lives in the pill title");
       assert((await badge.getAttribute("aria-label")).includes(label));
-      // The gate no longer colours the pill: every fix quality shows the live link as ok.
-      assert((await badge.getAttribute("class")).endsWith("ok"));
+      // The gate never colours the pill; the fix quality does (S1 fix wave A4): fixed ok, float warn, DGPS/single/none bad.
+      assert.strictEqual(await badge.getAttribute("class"), "live-state " + ({ 4: "ok", 5: "warn" }[qual] || "bad"));
       assert.strictEqual(await badge.getAttribute("data-link"), "live");
-      assert.strictEqual(await badge.locator("span").first().innerText(), "\u25cf");
+      // #149: a recording line shows the dictionary's REC mark in the live pill instead of the dot.
+      assert.strictEqual(await badge.locator("span").first().innerText(), await page.evaluate(() => RtkI18n.t("shell.pill_rec")));
       assert(await badge.locator("b").evaluate(node => node.scrollWidth <= node.clientWidth), `${label} clips at ${width}px`);
-      // With the gate closed the subtitle names the server reason and the recording facts move to .hero-activity.
-      assert((await page.locator(".readiness-hero").innerText()).includes(label));
-      assert.strictEqual(await page.locator(".hero-activity").isVisible(), qual !== 4);
+      // Fix detail remains explicit while the native judgment conveys readiness separately.
+      assert((await page.locator('.condition[data-gate="fix"] .condition-detail').textContent()).includes(label));
+      assert.strictEqual(await page.locator(".hero-state").getAttribute("data-state"),qual===4?"ok":"critical");
+      assert.strictEqual(await page.locator(".hero-activity").isVisible(),true);
+      assert((await page.locator(".hero-activity").innerText()).includes("12 line points"));
+      assert((await page.locator(".hero-activity").innerText()).includes("5.0 m"));
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
   }
+  delete live.current_fix.correction_age_sec;
   live.current_fix.qual = 5;
   live.active_line.state = "paused";
   await page.reload();
-  await page.waitForFunction(() => document.querySelector("#live-state small").textContent.endsWith("Recording paused"));
-  assert((await page.locator("#live-state small").innerText()).startsWith("Live · "));
+  await page.waitForFunction(() => document.querySelector("#live-state").title.includes("Recording paused"));
+  assert((await page.locator("#live-state").getAttribute("title")).includes("Live"));
   assert.strictEqual(await page.locator("#live-state b").innerText(), "RTK FLOAT");
   live.measurement_progress = { active: true, elapsed_sec: 42, collected: 2, total: 5 };
   await page.reload();
-  await page.waitForFunction(() => document.querySelector("#live-state small").textContent.includes("Measuring"));
+  await page.waitForFunction(() => document.querySelector("#live-state").title.includes("Measuring"));
   assert.strictEqual(await page.locator("#live-state b").innerText(), "RTK FLOAT");
   for (let outage = 0; outage < 3; outage++) {
-    failLive = true;
+    mockBoard.failLive = true;
     await page.evaluate(() => dispatchEvent(new Event("offline")));
-    await page.waitForFunction(() => document.querySelector("#live-state b").textContent.includes("Offline"));
+    // #110: the label reads "disconnected"; the cause (offline) stays in the title.
+    await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "disconnected" && document.querySelector("#live-state").title.includes("Offline"));
     assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"), "error");
     assert.strictEqual(await page.locator("#live-state span").first().innerText(), "\u25cb");
     assert(!(await page.locator("#live-state").getAttribute("aria-label")).includes("RTK FLOAT"));
     assert(!(await page.locator("#live-state").getAttribute("title")).includes("Measuring"));
-    failLive = false;
+    mockBoard.failLive = false;
     await page.evaluate(() => dispatchEvent(new Event("online")));
     await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "RTK FLOAT");
     assert.strictEqual(await page.locator("#live-state").getAttribute("data-link"), "live");
@@ -9940,48 +9696,36 @@ async function testStakeout(page,browser){
   await page.waitForSelector(".measurement-sheet[open]");
   live.current_fix.qual = 1;
   live.current_quality.accepted = false;
-  live.measurement_progress.active = true;
-  await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "GPS FIX");
-  assert((await page.locator("#live-state small").innerText()).includes("Measuring"));
-  live.measurement_progress = { active: true, mode: "fixed", elapsed_sec: 8, collected: 2, total: 5 };
-  await page.waitForFunction(() => document.querySelector(".measurement-state").textContent.includes("12 s left"));
-  assert((await page.locator(".measurement-state").innerText()).includes(require(root + "/i18n.js").dictionaries.en["ui.measurement_time_left"].replace("{seconds}", "12")));
-  // While the measurement runs only the progress poll delivers data: the age stays fresh, nothing is marked or greyed.
-  await page.waitForTimeout(4000);
-  assert.strictEqual(await page.locator(".readiness-hero").evaluate(node => node.classList.contains("stale-critical")), false);
-  assert.strictEqual(await page.evaluate(() => Boolean(document.querySelector(".hero-freshness.aging"))), false);
-  failProgress = true;
-  await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "Device unreachable");
-  assert(!(await page.locator("#live-state").getAttribute("title")).includes("GPS FIX"));
-  failProgress = false;
-  live.current_fix.qual = 5;
-  await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "RTK FLOAT");
-  // Progress poll outage beyond 10 s greys the hero behind the dialog; the first successful progress answer restores it at once (not at the next ticker second).
-  failProgress = true;
+  live.measurement_progress = { active: true, mode: "fixed", phase:"collecting", elapsed_sec: 8, limit_sec:20, collected: 2, total: 5, rejected_samples:0 };
+  await page.waitForFunction(() => document.querySelector("dialog.measuring-sheet .measuring-time").textContent.includes("12 s left"));
+  assert.strictEqual(await page.locator("#live-state b").innerText(),"RTK FIXED","unscoped progress GET does not adopt the changed receiver fix");
+  mockBoard.failProgress = true;
+  await page.waitForFunction(() => document.querySelector("dialog.measuring-sheet .measuring-note").textContent.includes("Progress unavailable"));
+  mockBoard.failProgress = false;
+  await page.waitForFunction(() => document.querySelector("dialog.measuring-sheet .measuring-note").hidden);
+  // The inherited canonical transport pauses adoption during an owned command. Local progress must not conceal its real age.
   await page.evaluate(() => { window.__rtkClockShift += 11000; });
   await page.waitForFunction(() => document.querySelector(".readiness-hero").classList.contains("stale-critical"), null, { timeout: 3000 });
-  await page.evaluate(() => {
-    window.__progressAnswers = [];
-    window.__criticalCleared = null;
-    const hero = document.querySelector(".readiness-hero");
-    new MutationObserver(() => { if (window.__criticalCleared == null && !hero.classList.contains("stale-critical")) window.__criticalCleared = Date.now(); }).observe(hero, { attributes: true, attributeFilter: ["class"] });
-  });
-  failProgress = false;
-  await page.waitForFunction(() => !document.querySelector(".readiness-hero").classList.contains("stale-critical"), null, { timeout: 3000 });
-  const recovery = await page.evaluate(() => ({ cleared: window.__criticalCleared, answers: window.__progressAnswers }));
-  assert(recovery.answers.length > 0 && recovery.cleared != null, "recovery measured: " + JSON.stringify(recovery));
-  assert(recovery.cleared - recovery.answers[0] <= 250, `the progress poll restores the hero ${recovery.cleared - recovery.answers[0]} ms after its first answer`);
+  await page.waitForTimeout(800);
+  assert(await page.locator(".readiness-hero").evaluate(node=>node.classList.contains("stale-critical")),"successful progress report never renews global freshness");
+  assert(await page.locator("dialog.measuring-sheet .measuring-note").evaluate(node=>node.hidden),"a successful device-progress read is available even when the separate receiver snapshot ages");
+  live.current_fix.qual = 5;
   live.measurement_progress.active = false;
-  assert(finishMeasurement, "measurement request must be in flight");
-  finishMeasurement();
+  assert(mockBoard.finishMeasurement, "measurement request must be in flight");
+  mockBoard.finishMeasurement();
   await page.waitForSelector(".measurement-sheet", { state: "detached" });
+  await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "RTK FLOAT");
+  await page.waitForFunction(() => !document.querySelector(".readiness-hero").classList.contains("stale-critical"));
   await page.setViewportSize({ width: 360, height: 900 });
   await page.evaluate(() => { localStorage.setItem("rtk-language", "de"); });
   await page.reload();
   await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "RTK FLOAT");
-  assert((await page.locator("#live-state small").innerText()).includes(require(root + "/i18n.js").v2de["Recording"]));
+  assert((await page.locator("#live-state").getAttribute("title")).includes(require(root + "/i18n.js").v2de["Recording"]));
   assert(await page.locator("#live-state b").evaluate(node => node.scrollWidth <= node.clientWidth));
-  assert(await page.locator(".readiness-hero").evaluate(node => getComputedStyle(node).color === "rgb(180, 35, 24)"));
+  // Native judgment uses the active critical background and contrasting hero text roles.
+  assert.strictEqual(await page.locator(".readiness-hero .hero-state").getAttribute("data-state"),"critical");
+  assert.strictEqual(await page.locator(".readiness-hero .hero-state>.kit-mark").getAttribute("data-state"),"fail");
+  assert(await page.locator(".readiness-hero .hero-state").evaluate(node => {const probe=document.createElement("i");probe.style.color="var(--hero-tile-text)";probe.style.backgroundColor="var(--hero-state-critical)";node.append(probe);const actual=getComputedStyle(node),expected=getComputedStyle(probe),matches=actual.color===expected.color&&actual.backgroundColor===expected.backgroundColor;probe.remove();return matches;}));
   await page.screenshot({ path: "/tmp/esp-rtk-recording-fix.png" });
   await testStorageReserve(page);
   if (process.argv.includes("--status-only")) {
@@ -9994,16 +9738,17 @@ async function testStakeout(page,browser){
   await page.setViewportSize({ width: 360, height: 900 });
   await page.reload();
   await page.waitForFunction(() => document.querySelector("#live-state b").textContent === "GPS FIX");
-  assert.strictEqual(await page.locator("#view-back").count(), 0);
+  assert.strictEqual(await page.locator("#view-back").isVisible(), false);
   assert.strictEqual(await page.locator('#mobile-nav [data-route="measure"]').getAttribute("aria-current"), "page");
   assert.strictEqual(
-    await page.locator('[data-context="storage"] b').innerText(),
+    await page.locator("[data-field-capacity] .context-row b").textContent(),
     "0.6 / 1.0 MiB",
   );
-  assert(await page.getByRole("button", { name: "Object point" }).isDisabled());
+  assert(await page.locator('.field-actions [data-action="object-point"]').isDisabled());
   await go(page, "projects", ".project-list");
   assert(!(await page.locator(".project-list").innerText()).includes("1970"));
-  assert.strictEqual((await page.locator(".active-project").innerText()).toLowerCase(), "active for measurement");
+  assert.strictEqual(await page.locator(".active-project:visible").count(),1,"one active project mark");
+  assert.strictEqual(await page.locator(".active-project:visible").textContent(),require(root+"/i18n.js").dictionaries.en["projects.active"]);
   await go(page, "projects/p1", ".map-workspace");
   assert.strictEqual(
     await page.locator(".survey-map").evaluate(node => node.namespaceURI),
@@ -10013,54 +9758,53 @@ async function testStakeout(page,browser){
   assert.strictEqual(await page.locator(".map-point").count(), 2);
   const northBefore = await page.locator(".map-north").boundingBox();
   const scaleBefore = await page.locator(".map-label").textContent();
-  await page.locator(".map-tools .btn").first().click();
+  await page.getByRole("button", { name: "Zoom out", exact: true }).click();
   assert((await page.locator(".map-world").getAttribute("style")).includes("scale(0.5)"));
   assert.strictEqual(await page.locator(".survey-map").getAttribute("style"), null);
   assert.deepStrictEqual(await page.locator(".map-north").boundingBox(), northBefore);
   assert.notStrictEqual(await page.locator(".map-label").textContent(), scaleBefore);
-  assert.strictEqual(await page.locator(".map-zoom").innerText(), "50 %");
   assert.strictEqual(await page.locator(".map-layers .btn").count(), 3);
   assert(await page.locator(".map-point").first().isVisible());
   assert((await page.locator(".map-point").first().boundingBox()).width >= 7);
   await page.getByRole("button", { name: "Fit project" }).click();
-  // #24-UI Task 9: the tool row is four buttons plus the zoom display; layer state and zoom survive a visit to the library.
+  // #24-UI Task 9, #117 unit 3: the tool row is four buttons; layer state and zoom survive a visit to the library.
   await assertMapMenu(page, "app map menu");
+  const layersOff = () => page.locator(".map-menu .map-layers .btn[aria-pressed='false']").allTextContents();
   assert.strictEqual(await page.locator(".map-menu").evaluate(node => node.open), false, "menu starts folded");
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "3/3");
-  await page.locator(".map-menu summary").click();
+  assert.deepStrictEqual(await layersOff(), []);
+  await page.locator(".map-menu > summary").click();
   await page.locator(".map-layers .btn", { hasText: "Points" }).click();
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "2/3", "one layer off");
-  await page.locator(".map-menu summary").click();
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "2/3", "state shows while folded");
-  assert.strictEqual(await page.locator(".map-menu .map-layers .btn[aria-pressed='false']").textContent(), "Points");
+  assert.deepStrictEqual(await layersOff(), ["Points"], "one layer off");
+  await page.locator(".map-menu > summary").click();
   await page.locator(".map-tools > .btn", { hasText: "+" }).click();
-  assert.strictEqual(await page.locator(".map-zoom").innerText(), "150 %");
+  assert.strictEqual((await mapTransform(page)).scale, 1.5);
   await go(page, "projects", ".project-list");
   await go(page, "projects/p1", ".map-workspace");
   await page.waitForSelector(".map-tools");
-  assert.strictEqual(await page.locator(".map-zoom").innerText(), "150 %", "zoom kept");
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "2/3", "layers kept");
+  assert.strictEqual((await mapTransform(page)).scale, 1.5, "zoom kept");
+  assert.deepStrictEqual(await layersOff(), ["Points"], "layers kept");
   assert.strictEqual(await page.locator(".map-menu").evaluate(node => node.open), false, "folded menu stays folded");
-  await page.locator(".map-menu summary").click();
+  await page.locator(".map-menu > summary").click();
   await go(page, "projects", ".project-list");
   await go(page, "projects/p1", ".map-workspace");
   await page.waitForSelector(".map-tools");
   assert.strictEqual(await page.locator(".map-menu").evaluate(node => node.open), true, "open menu stays open");
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "2/3");
+  assert.deepStrictEqual(await layersOff(), ["Points"]);
   await page.locator(".map-layers .btn", { hasText: "Points" }).click();
-  assert.strictEqual((await page.locator(".map-menu-state").innerText()).trim(), "3/3");
-  await page.locator(".map-menu summary").click();
+  assert.deepStrictEqual(await layersOff(), []);
+  await page.locator(".map-menu > summary").click();
   await page.getByRole("button", { name: "Fit project" }).click();
-  assert.strictEqual(await page.locator(".map-zoom").innerText(), "100 %");
+  assert.strictEqual((await mapTransform(page)).scale, 1);
   assert.strictEqual(await page.locator('#mobile-nav [data-route="projects"]').getAttribute("aria-current"), "page");
   assert.strictEqual(await page.locator('#mobile-nav [data-route="projects"]').getAttribute("aria-current"), "page");
-  await page.locator(".line-row").click();
-  await page.waitForSelector(".vertex-row");
+  await page.locator('[data-project-tab="lines"]').click();await page.locator(".line-row").click();
+  await page.locator("dialog.project-line-sheet[open] details.kit-disclosure > summary").click();
+  await page.waitForSelector("dialog.project-line-sheet[open] .vertex-row");
   await page.getByRole("button", { name: "Load more line points" }).click();
   await page.waitForFunction(
     () => document.querySelectorAll(".vertex-row").length === 2,
   );
-  const lineDetail = await page.locator(".line-detail").innerText();
+  const lineDetail = await page.locator("dialog.project-line-sheet[open]").innerText();
   assert(lineDetail.includes("One line point recorded before V15.9 is quantised"), `line detail misses the legacy notice: ${lineDetail}`);
   assert.strictEqual(await page.locator(".vertex-row .precision-badge").count(), 1, "only the legacy vertex row carries the badge");
   // Line detail: the UTC text verbatim per vertex, the compact marker only on the unsynchronised one, never the raw seconds.
@@ -10070,8 +9814,9 @@ async function testStakeout(page,browser){
   assert(vertexTimes[1].includes(timeEn["ui.recorded_utc"] + ": 2000-01-01T00:00:12Z") && vertexTimes[1].includes(timeEn["ui.clock_unsynced_short"]), `unsynced vertex time: ${vertexTimes[1]}`);
   assert.strictEqual(await page.locator(".vertex-row .clock-badge").count(), 1);
   assert.strictEqual(await page.locator(".vertex-row .clock-badge").getAttribute("title"), timeEn["ui.clock_unsynced"]);
-  assert(!(await page.locator(".line-detail").innerText()).includes("841057764"), "raw seconds must not be shown");
-  await page.locator(".point-row").first().click();
+  assert(!(await page.locator("dialog.project-line-sheet[open]").innerText()).includes("841057764"), "raw seconds must not be shown");
+  await page.keyboard.press("Escape");await page.waitForSelector("dialog.project-line-sheet",{state:"detached"});
+  await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").first().click();
   const pointDetail = await page.locator(".point-detail").innerText();
   for (const value of ["North side", "QUALITY ACCEPTED", "Horizontal 1σ", "0.012 m",
     "Vertical 1σ", "0.024 m", "RTK FIXED", "18", "0.70", "0.8 s", "5", "4.2 s", "0054", "NMEA_GST"])
@@ -10090,7 +9835,7 @@ async function testStakeout(page,browser){
   assert.strictEqual(await page.locator(".point-detail .recorded-row b").innerText(), "2026-08-26T11:09:24Z");
   assert.strictEqual(await page.locator('.point-detail [data-notice="clock-unsynced"]').count(), 0);
   assert(!pointDetail.includes("841057764"), "raw seconds must not be shown");
-  await page.locator(".point-row").nth(1).click();
+  await page.locator('[data-project-tab="points"]').click();await page.locator(".point-row").nth(1).click();
   const legacyDetail = await page.locator(".point-detail").innerText();
   assert(legacyDetail.includes("50.0005000 / 8.0005000 · 100.500 m"), `legacy point lacks degree text: ${legacyDetail}`);
   assert(legacyDetail.toLowerCase().includes("legacy point: position grid about 0.4 m"), `legacy badge missing: ${legacyDetail}`);
@@ -10103,7 +9848,7 @@ async function testStakeout(page,browser){
   assert(!legacyDetail.includes(timeEn["ui.recorded_utc"]) && await page.locator(".point-detail .recorded-row").count() === 0, "a point without time fields shows no time row");
   // A point added through the map delta renders the same chain.
   assert.strictEqual(await page.locator(".map-point").count(), 2);
-  mapRevision = 2;
+  mockBoard.mapRevision = 2;
   live.revision = 2;
   await page.waitForFunction(() => document.querySelectorAll(".map-point").length === 3, null, { timeout: 8000 });
   await page.locator('.map-point[aria-label$=": Valve 3"]').dispatchEvent("click");
@@ -10126,67 +9871,77 @@ async function testStakeout(page,browser){
   await page.evaluate(() => RtkI18n.setLanguage("en"));
   await page.reload();
   await page.waitForSelector(".map-point");
-  mapRevision = 1;
+  mockBoard.mapRevision = 1;
   live.revision = 1;
   await go(page, "projects/p2", ".map-workspace");
   assert(await page.locator(".map-empty").isVisible());
   assert(await page.getByRole("button", { name: "Activate for measurement" }).isVisible());
-  await go(page, "device", ".device-links");
-  // #24-UI: the overview links the four device areas.
-  assert.deepStrictEqual(await page.locator(".device-links a").evaluateAll(links => links.map(link => link.getAttribute("href"))),
-    ["/#device/connections", "/#device/display", "/#device/diagnostics", "/#device/maintenance"]);
-  assert.deepStrictEqual(await page.locator(".device-metric > span").allInnerTexts(), ["Network", "GNSS", "Corrections", "Storage"]);
-  assert.strictEqual(await page.locator("#app-main button", { hasText: "Restart device" }).count(), 0, "restarting lives under Maintenance");
+  await go(page, "device", ".device-overview");
+  // #118: one page with five sections; the status section links the log.
+  await page.waitForSelector('.device-page[data-ready="true"]');
+  assert.deepStrictEqual(await page.locator(".device-page > section[data-section]").evaluateAll(nodes => nodes.map(node => node.dataset.section)),
+    ["status", "connections", "access", "display", "maintenance"]);
+  assert.strictEqual(await page.locator('[data-section="status"] a[href="/#device/diagnostics"]').count(),1);
+  assert.deepStrictEqual(await page.locator("#app-main button", { hasText: "Restart device" }).evaluateAll(nodes => nodes.map(node => node.closest("[data-section]").dataset.section)), ["maintenance"], "restarting lives in the maintenance section");
   const maintenanceEn = require(root + "/i18n.js").dictionaries.en;
-  // #24-UI Task 6: Diagnostics leads to the expert pages (the console last); Maintenance carries backup and restart.
-  await go(page, "device/diagnostics", ".diagnostic-links");
-  assert.deepStrictEqual(await page.locator(".diagnostic-links a").evaluateAll(links => links.map(link => link.getAttribute("href"))),
-    ["/#device/diagnostics/rtcm", "/#device/diagnostics/log", "/#device/diagnostics/console"]);
-  assert.strictEqual((await page.locator(".diagnostic-links a").last().locator("small").innerText()).trim(), maintenanceEn["ui.expert_only"]);
-  assert.strictEqual(await page.locator('a[href="/#device/connections/access"], a[href="/#device/label"]').count(), 0, "no label link on Diagnostics");
+  // #120: Diagnostics is one page with three tabs (the console inside the field diagnostics); Maintenance carries backup and restart.
+  await go(page, "device/diagnostics", ".diagnostics-summary");
+  assert.deepStrictEqual(await page.locator("[role=tab]").evaluateAll(tabs => tabs.map(tab => tab.firstElementChild.textContent)), ["Log", "RTCM", "Field diagnostics"]);
+  assert.strictEqual(await page.locator(".diag-nav").count(), 0);
+  assert.strictEqual(await page.locator('a[href="/#device/access"], a[href="/#device/access"]').count(), 0, "no label link on Diagnostics");
   await go(page, "device/maintenance", ".maintenance-layout");
   assert.deepStrictEqual(await page.locator(".maintenance-layout [data-card]").evaluateAll(cards => cards.map(card => card.getAttribute("data-card"))), ["config-backup", "restart"]);
-  assert((await page.locator('[data-card="config-backup"]').innerText()).includes("measurement rules"), "the backup scope names the measurement rules");
-  assert.strictEqual(await page.locator('[data-card="config-backup"] a[href="/api/config/backup"]').count(), 1);
+  assert.deepStrictEqual(await page.locator('[data-backup-section]').evaluateAll(nodes=>nodes.map(node=>[node.dataset.backupSection,node.innerText])),[
+    ["connections",maintenanceEn["maint.connections"]],["credentials",maintenanceEn["maint.credentials"]],
+    ["measurement",maintenanceEn["ui.rules_title"]+" · "+maintenanceEn["ui.method_title"]],
+    ["field_setup",["ui.route_field_setup","ui.antenna_height_short","ui.frame_short","ui.reference_frame_epoch"].map(key=>maintenanceEn[key]).join(" · ")],
+    ["stakeout",maintenanceEn["maint.stakeout"]]],"the backup names every actual section including measurement rules");
+  assert.strictEqual(await page.locator('[data-card="config-backup"] .inline-actions >button:first-child').count(), 1);
   assert.deepStrictEqual(await page.locator('[data-card="restart"] .btn').allInnerTexts(), ["Restart device"]);
-  // Old links: the log and the console land on their expert pages; the console has no restart button, only the Maintenance link.
-  await go(page, "device/log", ".log-console");
+  // Old links open the right tab: the log, and the console once open inside the field diagnostics; no restart, no links.
+  await go(page, "device/diagnostics/log", ".log-console");
   assert.strictEqual(await page.evaluate(() => location.hash), "#device/diagnostics/log");
-  await go(page, "device/module", ".command-panel");
+  await go(page, "device/diagnostics/console", ".module-console");
   assert.strictEqual(await page.evaluate(() => location.hash), "#device/diagnostics/console");
+  assert.match(await page.locator("[role=tab][aria-selected=true]").innerText(), /^Field diagnostics/);
+  assert((await page.locator(".diag-console").innerText()).includes("Only valid $PQTM and $PAIR commands with a checksum are accepted."),"the console explains the accepted command format");
   assert.strictEqual(await page.locator("#app-main button", { hasText: "Restart device" }).count(), 0, "the console has no restart button");
-  assert.strictEqual(await page.locator('#app-main a[href="/#device/maintenance"]').innerText(), maintenanceEn["ui.console_restart_link"]);
-  await go(page, "device", ".device-identity");
-  assert((await page.locator(".device-identity").innerText()).includes("HARD"));
+  assert.strictEqual(await page.locator('.diag-recorder a').count(), 0, "the console has no cross links");
+  await go(page, "device/diagnostics/field", ".field-diagnostics-card");
+  assert.strictEqual(await page.locator(".module-console").count(), 0, "the console is closed by default");
+  await go(page, "device/diagnostics", ".diagnostic-facts");
+  await page.locator(".diagnostic-facts > summary").click();
+  assert((await page.locator(".diagnostic-facts").innerText()).includes("HARD"));
   assert((await page.locator("#live-state").innerText()).includes("GPS FIX"));
-  assert((await page.locator("#live-state").innerText()).includes("H 0.200 m"));
+  assert((await page.locator("#live-state").getAttribute("title")).includes("H 0.200 m"), "#110: accuracy in the pill title");
   // The header pill names the link latency (epoch age, falling back to the arrival age) above 5 s; this fixture's gate is
   // blocked (GPS FIX), so the blocked word follows the link word (#21d).
+  await go(page, "device/diagnostics", ".diagnostics-summary");
   const pillRtcm = live.rtcm;
   live.rtcm = Object.assign({}, pillRtcm, { arrival_age_sec: 0.2, last_msg_age_sec: 0.2, epoch_age_sec: 9 });
-  await page.waitForFunction(() => document.querySelector("#live-state").textContent.includes("Link latency 9.0 s"));
-  assert((await page.locator("#live-state small").innerText()).startsWith("Live \u00b7 blocked \u00b7 Link latency 9.0 s"));
+  await page.waitForFunction(() => document.querySelector("#live-state").title.includes("Link latency 9.0 s"));
+  { const pillTitle = (await page.locator("#live-state").getAttribute("title")); assert(["Live", "measurement blocked", "Link latency 9.0 s"].every(part => pillTitle.includes(part)), pillTitle); }
   const liveLabelBox = await page.locator("#live-state > span:last-child").boundingBox();
   assert(liveLabelBox && liveLabelBox.width > 60, "global receiver label must not collapse to the dot width");
   live.rtcm = pillRtcm;
-  await page.waitForFunction(() => !document.querySelector("#live-state").textContent.includes("Link latency"));
+  await page.waitForFunction(() => !document.querySelector("#live-state").title.includes("Link latency"));
   // Every rejected sign-in counts: BLE 1 + TCP total 2 (the key-only subset tcp_auth_failures is 1).
   // The connected clients card of Connections → Device access is the visible place.
-  await go(page, "device/connections/access", ".access-grid");
-  const connectedClients = await page.locator(".tool-card", { hasText: "CONNECTED CLIENTS" }).innerText();
-  assert(/Authentication errors\s*3/.test(connectedClients), connectedClients);
+  await go(page, "device/access", '.device-page[data-ready="true"]');await openAccessDetails(page, "[data-group='access'] .kit-card");
+  const connectedClients = await page.locator(".data-row", { hasText: "BLE / TCP authentication failures" }).innerText();
+  assert(/1 \/ 2/.test(connectedClients), connectedClients);
   // A transient /status failure on the overview is retried by the router (the display page itself needs no device request).
-  failNextStatus = true;
-  await go(page, "device", ".device-links");
-  assert.strictEqual(failNextStatus, false, "the overview asked for /status once and was refused");
+  mockBoard.failNextStatus = true;
+  await go(page, "device", ".device-overview");
+  assert.strictEqual(mockBoard.failNextStatus, false, "the overview asked for /status once and was refused");
   await go(page, "device/display", ".settings-layout");
-  assert.strictEqual(await page.getByRole("button", { name: "English" }).getAttribute("aria-pressed"), "true");
+  assert.strictEqual(await page.locator('[data-card="language"] [role="radio"]').filter({hasText:"English"}).getAttribute("aria-checked"), "true");
   // #24-UI: method, measurement rules and field setup moved to Measure → Field setup.
   assert.strictEqual(await page.locator('.settings-layout :is([data-card="method"], [data-card="measurement"], [data-card="gate"], [data-card="field-setup"])').count(), 0);
   await go(page, "measure/setup", ".field-setup-layout");
   assert.strictEqual(await page.locator(".measurement-choice button").count(), 4);
-  assert.strictEqual(await page.locator(".setting-card .gate-softened").isVisible(), false);
-  await page.getByRole("button", { name: "Configure acceptance rules" }).click();
+  assert.strictEqual(await page.locator('[data-card="gate"] .kit-badge').innerText(), "·\n0 deviations");
+  await invokeFieldRules(page,"editMeasurementGate");
   await page.waitForSelector("dialog[open]");
   await page.locator('input[name="max_hdop"]').fill("2.0");
   const gatePut = page.waitForRequest(request => request.url().endsWith("/api/measurement-gate") && request.method() === "PUT");
@@ -10195,45 +9950,50 @@ async function testStakeout(page,browser){
   await page.waitForFunction(() => !document.querySelector("dialog[open]"));
   assert.strictEqual(gatePayload.max_hdop, 2);
   // The save response carries the deviation list: the settings card shows the badge with it.
-  await page.waitForFunction(() => { const node = document.querySelector(".setting-card .gate-softened"); return node && !node.hidden; });
-  assert.strictEqual(await page.locator(".setting-card .gate-softened .gate-entry").count(), 1);
-  assert((await page.locator(".setting-card .gate-softened").innerText()).includes("max_hdop 2 > 1.5"));
+  await page.waitForFunction(() => { const node = document.querySelector('[data-card="gate"] .kit-badge'); return node && node.textContent.includes("1 deviation"); });
+  assert.strictEqual(await page.locator('[data-card="gate"] .kit-badge').innerText(), "!\n1 deviation");
+  assert((await page.locator('[data-card="gate"] .kit-badge').getAttribute("title")).includes("max_hdop 2 > 1.5"));
   setGateDeviations(softenedGate);
   await page.reload();
   await page.waitForSelector(".field-setup-layout");
-  assert.strictEqual(await page.locator(".setting-card .gate-softened .gate-entry").count(), 4);
-  assert((await page.locator(".setting-card .gate-softened").innerText()).toLowerCase().includes("gate softened"));
-  await page.getByRole("button", { name: "Restore factory values (measurement rules)" }).click();
+  assert.strictEqual(await page.locator('[data-card="gate"] .kit-badge').innerText(), "!\n4 deviations");
+  assert((await page.locator('[data-card="gate"] .kit-badge').getAttribute("title")).includes("required_fix DGPS > RTK_FIXED"));
+  await invokeFieldRules(page,"resetMeasurementGate");
   await page.getByRole("button", { name: "Restore defaults" }).last().click();
   await page.waitForFunction(() => !document.querySelector("dialog[open]"));
-  await page.waitForFunction(() => { const node = document.querySelector(".setting-card .gate-softened"); return node && node.hidden; });
-  assert.strictEqual(await page.locator(".setting-card .gate-softened").isVisible(), false);
+  await page.waitForFunction(() => { const node = document.querySelector('[data-card="gate"] .kit-badge'); return node && node.textContent.includes("0 deviations"); });
+  assert.strictEqual(await page.locator('[data-card="gate"] .kit-badge').innerText(), "·\n0 deviations");
   // The field setup page addresses its cards by stable selectors; each kicker lands on its own card.
-  const kickerOf = card => page.locator(`[data-card="${card}"] .kicker`).innerText();
+  const kickerOf = card => page.locator(`[data-card="${card}"] .kit-section-label`).innerText();
   const setupEn = require(root + "/i18n.js").dictionaries.en;
   assert.strictEqual(await kickerOf("method"), setupEn["ui.method_title"].toUpperCase());
   assert.strictEqual(await kickerOf("gate"), setupEn["ui.rules_title"].toUpperCase());
   assert.strictEqual(await kickerOf("field-setup"), "FIELD SETUP");
-  assert.strictEqual(await page.locator('[data-card="gate"] .measurement-gate-actions').count(), 1);
+  assert.strictEqual(await page.locator('[data-card="gate"] a').count(), 0);
+  assert.strictEqual(await page.locator('[data-card="gate"] [data-action="edit-rules"]').count(), 1);
   assert.strictEqual(await page.locator('[data-card="method"] .measurement-gate-actions').count(), 0);
   assert.strictEqual(await page.locator('[data-card="field-setup"] .measurement-gate-actions').count(), 0);
   assert.strictEqual(await page.locator('[data-card="field-setup"] input[name="antenna_height_m"]').inputValue(), "2");
-  assert((await page.locator('[data-card="field-setup"]').innerText()).includes("the raw receiver heights are never changed"));
+  // The long help sits in a closed details behind "?" (#115 T2.3): in the card, not on screen.
+  assert((await page.locator('[data-card="field-setup"]').textContent()).includes("the raw receiver heights are never changed"));
+  assert(!(await page.locator('[data-card="field-setup"]').innerText()).includes("the raw receiver heights are never changed"));
   const frameInput = page.locator('[data-card="field-setup"] input[name="reference_frame"]'), epochInput = page.locator('[data-card="field-setup"] input[name="reference_frame_epoch"]');
   assert.strictEqual(await frameInput.inputValue(), "");
-  assert.strictEqual(await frameInput.getAttribute("placeholder"), "ETRS89 (ReNEP)");
+  assert.strictEqual(await frameInput.getAttribute("placeholder"), "Not set");
   assert.strictEqual(await frameInput.getAttribute("maxlength"), "40");
   assert.strictEqual(await epochInput.getAttribute("placeholder"), "2010.0");
   assert.strictEqual(await epochInput.getAttribute("maxlength"), "16");
   const fieldCardText = await page.locator('[data-card="field-setup"]').innerText();
   assert(fieldCardText.includes("Reference frame of the correction service") && fieldCardText.includes("Frame epoch (optional)")
-    && fieldCardText.includes("Leave empty if unknown."), "English frame labels and hint");
-  assert.strictEqual(await page.locator('[data-card="field-setup"] a[href="/#device/connections/internet"]').count(), 1);
+    && fieldCardText.includes("Leave empty if unknown"), "English frame labels and hint");
+  // #115 T2.2: the old configuration link is gone; the correction row leads to the NTRIP connection.
+  assert.strictEqual(await page.locator('[data-card="field-setup"] a[href="/#device/connections/edit"]').count(), 0);
+  assert.strictEqual(await page.locator('[data-card="field-setup"] [data-slot="correction"][href="/#device/connections/edit/ntrip"]').count(), 1);
   await frameInput.fill("ETRS89 (ReNEP)");
   await epochInput.fill("2010.0");
   await page.locator('[data-card="field-setup"] input[name="antenna_height_m"]').fill("1.8");
   const fieldPut = page.waitForRequest(request => request.url().endsWith("/api/field-setup") && request.method() === "PUT");
-  await page.getByRole("button", { name: "Save field setup" }).click();
+  await page.locator('[data-action="save-field-setup"]').click();
   const fieldBody = (await fieldPut).postDataJSON();
   assert.strictEqual(fieldBody.antenna_height_m, "1.8");
   assert.strictEqual(fieldBody.reference_frame, "ETRS89 (ReNEP)");
@@ -10247,7 +10007,7 @@ async function testStakeout(page,browser){
   await page.locator('[data-card="field-setup"] input[name="antenna_height_m"]').fill("");
   await frameInput.fill("ETRS89 (DREF91)");
   const frameOnlyPut = page.waitForRequest(request => request.url().endsWith("/api/field-setup") && request.method() === "PUT");
-  await page.getByRole("button", { name: "Save field setup" }).click();
+  await page.locator('[data-action="save-field-setup"]').click();
   const frameOnlyBody = (await frameOnlyPut).postDataJSON();
   assert(!("antenna_height_m" in frameOnlyBody), "empty antenna field is omitted from the PUT body");
   assert.strictEqual(frameOnlyBody.reference_frame, "ETRS89 (DREF91)");
@@ -10262,54 +10022,64 @@ async function testStakeout(page,browser){
   frameFields(tracking.projects[0], { "ETRS89 (synthetic)": 2, "WGS84/ITRF": 1 }, true, false);
   frameFields(tracking.projects[1], { unknown: 3 }, false, true);
   await go(page, "projects", ".project-list");
-  const overviewNotices = page.locator('.project-list [data-notice="frames"]');
+  const overviewNotices = page.locator('.project-list [data-notice="frames"]:visible');
   assert.strictEqual(await overviewNotices.count(), 2);
-  assert.strictEqual(await overviewNotices.nth(0).innerText(), mixText(frameEn, mixedTally));
+  assert.strictEqual(await overviewNotices.nth(0).textContent(), frameEn["projects.mixed_frames"]);
+  assert.strictEqual(await overviewNotices.nth(0).getAttribute("aria-label"), mixText(frameEn, mixedTally));
   assert.strictEqual(await overviewNotices.nth(0).getAttribute("data-kind"), "mix");
-  assert.strictEqual(await overviewNotices.nth(1).innerText(), frameEn["ui.frame_unknown_warning"]);
+  assert.strictEqual(await overviewNotices.nth(1).textContent(), frameEn["projects.unknown_frame"]);
+  assert.strictEqual(await overviewNotices.nth(1).getAttribute("aria-label"), frameEn["ui.frame_unknown_warning"]);
   assert.strictEqual(await overviewNotices.nth(1).getAttribute("data-kind"), "unknown");
   assert(mixText(frameEn, mixedTally).includes("ETRS89 (synthetic) 2 \u00b7 WGS84/ITRF 1"));
   await go(page, "projects/p1", ".map-workspace");
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').count(), 1);
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').innerText(), mixText(frameEn, mixedTally));
+  // #139 (unit 1 of #117): the project page shows one frame block (mixed, unknown or none), never the library notice.
+  const frameBlock = page.locator('.map-panel [data-frame-block]'), blockLines = async () => (await frameBlock.locator("p").allInnerTexts()).map(text => text.trim());
+  assert.strictEqual(await frameBlock.count(), 1);
+  assert.strictEqual(await frameBlock.getAttribute("data-frame-block"), "mixed");
+  assert.deepStrictEqual(await blockLines(), [mixText(frameEn, mixedTally), frameEn["frame.mixed_nothing"]]);
+  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').count(), 0);
   await go(page, "projects/p2", ".map-workspace");
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').innerText(), frameEn["ui.frame_unknown_warning"]);
+  assert.strictEqual(await frameBlock.getAttribute("data-frame-block"), "unknown");
+  assert.deepStrictEqual(await blockLines(), [frameEn["frame.unknown_points"].replace("{count}", "3")]);
   await page.evaluate(() => RtkI18n.setLanguage("de"));
   await page.reload();
   await page.waitForSelector(".map-workspace");
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').innerText(), frameDe["ui.frame_unknown_warning"]);
+  assert.deepStrictEqual(await blockLines(), [frameDe["frame.unknown_points"].replace("{count}", "3")]);
   await go(page, "projects/p1", ".map-workspace");
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').innerText(), mixText(frameDe, mixedTally));
+  assert.deepStrictEqual(await blockLines(), [mixText(frameDe, mixedTally), frameDe["frame.mixed_nothing"]]);
   await page.evaluate(() => RtkI18n.setLanguage("en"));
   // A single known frame produces no warning.
   frameFields(tracking.projects[0], { "ETRS89 (synthetic)": 3 }, false, false);
   frameFields(tracking.projects[1], {}, false, false);
   await go(page, "projects", ".project-list");
-  assert.strictEqual(await page.locator('[data-notice="frames"]').count(), 0);
+  assert.strictEqual(await page.locator('[data-notice="frames"]:visible').count(), 0);
   await go(page, "projects/p1", ".map-workspace");
-  assert.strictEqual(await page.locator('[data-notice="frames"]').count(), 0);
-  // The project page follows the live frame fields while points are recorded: warning appears, changes, disappears.
-  live.active_project.frames = { "ETRS89 (synthetic)": 2, "WGS84/ITRF": 1 }; live.active_project.mixed_frames = true; live.active_project.unknown_frames = false;
-  const liveNotice = page.locator('.map-panel [data-notice="frames"]');
-  await page.waitForFunction(() => document.querySelectorAll('.map-panel [data-notice="frames"]').length === 1, null, { timeout: 8000 });
-  assert.strictEqual(await liveNotice.innerText(), mixText(frameEn, mixedTally));
-  assert.strictEqual(await liveNotice.getAttribute("data-kind"), "mix");
-  live.active_project.frames = { "ETRS89 (synthetic)": 3, "WGS84/ITRF": 1, unknown: 2 };
-  await page.waitForFunction(() => /unknown 2/.test(document.querySelector('.map-panel [data-notice="frames"]').textContent), null, { timeout: 8000 });
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').count(), 1);
-  live.active_project.frames = { "ETRS89 (synthetic)": 4 }; live.active_project.mixed_frames = false;
-  await page.waitForFunction(() => document.querySelectorAll('.map-panel [data-notice="frames"]').length === 0, null, { timeout: 8000 });
+  assert.strictEqual(await page.locator('[data-notice="frames"]:visible').count(), 0);
+  assert.strictEqual(await frameBlock.count(), 0);
+  // The project page follows the device while points are recorded: warning appears, changes, disappears. Since R-104 a rising
+  // live revision triggers a throttled read (at most one per 10 s) and the block shows what /api/tracking says.
+  live.revision = live.revision || 1; await page.waitForTimeout(2500);
+  const deviceFrames = (frames, mixed) => { frameFields(tracking.projects[0], frames, mixed, false); Object.assign(live.active_project, { frames, mixed_frames: mixed, unknown_frames: false }); live.revision = (live.revision || 1) + 1; };
+  deviceFrames({ "ETRS89 (synthetic)": 2, "WGS84/ITRF": 1 }, true);
+  await page.waitForFunction(() => document.querySelectorAll('.map-panel [data-frame-block]').length === 1, null, { timeout: 15000 });
+  assert.deepStrictEqual(await blockLines(), [mixText(frameEn, mixedTally), frameEn["frame.mixed_nothing"]]);
+  assert.strictEqual(await frameBlock.getAttribute("data-frame-block"), "mixed");
+  deviceFrames({ "ETRS89 (synthetic)": 3, "WGS84/ITRF": 1, unknown: 2 }, true);
+  await page.waitForFunction(() => /unknown 2/.test(document.querySelector('.map-panel [data-frame-block]')?.textContent), null, { timeout: 15000 });
+  assert.strictEqual(await frameBlock.getAttribute("data-frame-block"), "unknown");
+  deviceFrames({ "ETRS89 (synthetic)": 4 }, false);
+  await page.waitForFunction(() => document.querySelectorAll('.map-panel [data-frame-block]').length === 0, null, { timeout: 15000 });
   // Another project's live fields never show on this page.
   live.active_project.id = "other"; live.active_project.mixed_frames = true; live.active_project.frames = { A: 1, B: 1 };
   await page.waitForTimeout(2600);
-  assert.strictEqual(await page.locator('.map-panel [data-notice="frames"]').count(), 0);
+  assert.strictEqual(await frameBlock.count(), 0);
   live.active_project.id = "p1"; delete live.active_project.frames; delete live.active_project.mixed_frames; delete live.active_project.unknown_frames;
   delete tracking.projects[0].frames; delete tracking.projects[0].mixed_frames; delete tracking.projects[0].unknown_frames;
   delete tracking.projects[1].frames; delete tracking.projects[1].mixed_frames; delete tracking.projects[1].unknown_frames;
   // DGPS mixing hint: the gate dialog shows it only while the select reads DGPS; the rules card follows the stored gate.
   await go(page, "measure/setup", ".field-setup-layout");
   assert.strictEqual(await page.locator('[data-card="gate"] [data-hint="frame-mix"]').count(), 0);
-  await page.getByRole("button", { name: "Configure acceptance rules" }).click();
+  await invokeFieldRules(page,"editMeasurementGate");
   await page.waitForSelector("dialog[open]");
   const dialogHint = page.locator('dialog [data-hint="frame-mix"]');
   assert.strictEqual(await dialogHint.count(), 1);
@@ -10322,11 +10092,14 @@ async function testStakeout(page,browser){
   await page.locator('dialog select[name="required_fix"]').selectOption("DGPS");
   assert.strictEqual(await dialogHint.isVisible(), true);
   await page.getByRole("button", { name: "Cancel" }).click();
+  // #115: Cancel on a changed rule sheet asks once before it discards the selection.
+  await page.waitForFunction(() => document.querySelectorAll("dialog[open]").length === 2);
+  await page.locator("dialog[open]").last().getByRole("button", { name: "Discard changes" }).click();
   // The closed sheet pops its history entry with history.back(), which lands asynchronously: wait for it, or the hash written next is undone.
   await page.waitForFunction(() => !document.querySelector("dialog[open]") && !(history.state && history.state.rtkSheet));
   tracking.current_quality.limits.fix_quality = "DGPS";
-  gateRequiredFix = "DGPS";
-  await go(page, "device", ".device-links");
+  mockBoard.gateRequiredFix = "DGPS";
+  await go(page, "device", ".device-overview");
   await go(page, "measure/setup", ".field-setup-layout");
   assert.strictEqual(await page.locator('[data-card="gate"] [data-hint="frame-mix"]').innerText(), frameEn["ui.frame_mix_hint"]);
   // /api/tracking judges like /api/ui/live (one verdict, E13) and only takes the stored limits from the tracking side.
@@ -10338,26 +10111,25 @@ async function testStakeout(page,browser){
   assert.deepStrictEqual(served.tracking.reasons, served.live.reasons);
   assert.strictEqual(served.tracking.limits.fix_quality, "DGPS");
   // A stored gate that already reads DGPS shows the hint the moment the dialog opens.
-  gateRequiredFix = "DGPS";
-  await page.getByRole("button", { name: "Configure acceptance rules" }).click();
+  mockBoard.gateRequiredFix = "DGPS";
+  await invokeFieldRules(page,"editMeasurementGate");
   await page.waitForSelector("dialog[open]");
   assert.strictEqual(await page.locator('dialog select[name="required_fix"]').inputValue(), "DGPS");
   assert.strictEqual(await dialogHint.isVisible(), true);
   assert.strictEqual(await dialogHint.innerText(), frameEn["ui.frame_mix_hint"]);
   await page.getByRole("button", { name: "Cancel" }).click();
   await page.waitForFunction(() => !document.querySelector("dialog[open]"));
-  gateRequiredFix = "RTK_FIXED";
+  mockBoard.gateRequiredFix = "RTK_FIXED";
   tracking.current_quality.limits.fix_quality = "RTK_FIXED";
   await go(page, "device/display", ".settings-layout");
-  const contrast = page.locator('.theme-choice [data-theme-choice="high-contrast"]');
-  assert.strictEqual(await contrast.getAttribute("aria-pressed"), "false");
+  const contrast = page.locator('.theme-choice [role="radio"]').nth(3);
+  assert.strictEqual(await contrast.getAttribute("aria-checked"), "false");
   await contrast.click();
   await page.waitForSelector('html[data-theme="high-contrast"]');
-  assert.strictEqual(await contrast.getAttribute("aria-pressed"), "true");
-  assert(
-    await page.getByRole("button", { name: /Keep screen awake/ }).isEnabled(),
-  );
-  await go(page, "device/configuration", ".configuration-layout");
+  assert.strictEqual(await contrast.getAttribute("aria-checked"), "true");
+  assert.strictEqual(await page.getByRole("switch", { name: /Keep screen awake/ }).count(),0,"HTTP does not offer a screen lock");
+  assert.strictEqual(await page.locator('[data-section="display"] .display-note').innerText(),require(root + "/i18n.js").dictionaries.en["display.scope_http"]+" "+require(root + "/i18n.js").dictionaries.en["display.method_hint"],"HTTP explains the unavailable screen lock");
+  await go(page, "device/connections/edit", ".configuration-layout");
   await page.getByRole("button", { name: "Scan networks" }).click();
   await page.waitForSelector("dialog[open]");
   await page.getByRole("button", { name: "Use network" }).click();
@@ -10367,59 +10139,66 @@ async function testStakeout(page,browser){
   // The save, apply and "connection restored" steps and the #23b live-save notice moved to tests/guided_apply_acceptance.js (#23c).
   assert.strictEqual(await page.locator("form.configuration-layout").getAttribute("data-dirty"), "true");
   assert.strictEqual(await page.locator(".unsaved-marker").isVisible(), true);
-  assert.strictEqual(applyCalls, 0);
+  assert.strictEqual(mockBoard.applyCalls, 0);
   await go(page, "device/diagnostics/log", ".log-console");
   const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Share" }).click();
+  await page.getByRole("button", { name: "Download filtered", exact: true }).click();
+  await page.locator("dialog[open]").getByRole("button", { name: "Download", exact: true }).click();
   assert.strictEqual((await download).suggestedFilename(), "rtk-log-filtered.txt");
   await go(page, "device/display", ".settings-layout");
-  await page.getByRole("button", { name: "Deutsch" }).click();
+  await page.locator('[data-card="language"] [role="radio"]').filter({hasText:"Deutsch"}).click();
   await page.waitForSelector(".settings-layout");
-  assert.strictEqual(await page.getByRole("button", { name: "Deutsch" }).getAttribute("aria-pressed"), "true");
-  assert.strictEqual(await page.locator('.theme-choice [data-theme-choice="high-contrast"]').innerText(), require(root + "/i18n.js").dictionaries.de["ui.high_contrast"]);
-  assert.strictEqual(await page.locator('.theme-choice [data-theme-choice="high-contrast"]').getAttribute("aria-pressed"), "true");
+  assert.strictEqual(await page.locator('[data-card="language"] [role="radio"]').filter({hasText:"Deutsch"}).getAttribute("aria-checked"), "true");
+  assert.strictEqual(await page.locator('.theme-choice [role="radio"]').nth(3).locator("span").nth(1).innerText(), require(root + "/i18n.js").dictionaries.de["display.theme_contrast"]);
+  assert.strictEqual(await page.locator('.theme-choice [role="radio"]').nth(3).getAttribute("aria-checked"), "true");
   await go(page, "measure/setup", ".field-setup-layout");
   const setupDe = require(root + "/i18n.js").dictionaries.de;
-  assert.strictEqual(await page.locator('[data-card="method"] .kicker').innerText(), setupDe["ui.method_title"].toUpperCase());
-  assert.strictEqual(await page.locator('[data-card="gate"] .kicker').innerText(), setupDe["ui.rules_title"].toUpperCase());
-  assert.strictEqual(await page.locator('[data-card="field-setup"] .kicker').innerText(), "FELDEINRICHTUNG");
+  assert.strictEqual(await page.locator('[data-card="method"] .kit-section-label').innerText(), setupDe["ui.method_title"].toUpperCase());
+  assert.strictEqual(await page.locator('[data-card="gate"] .kit-section-label').innerText(), setupDe["ui.rules_title"].toUpperCase());
+  assert.strictEqual(await page.locator('[data-card="field-setup"] .kit-section-label').innerText(), "FELDEINRICHTUNG");
   assert((await page.locator('[data-card="field-setup"]').innerText()).includes("Antennenh\u00f6he"));
   const fieldCardDe = await page.locator('[data-card="field-setup"]').innerText();
   const deDictionary = require(root + "/i18n.js").dictionaries.de;
-  for (const key of ["ui.reference_frame", "ui.reference_frame_epoch", "ui.reference_frame_help"])
+  for (const key of ["ui.reference_frame", "ui.reference_frame_epoch", "setup.frame_short"])
     assert(fieldCardDe.includes(deDictionary[key]) && deDictionary[key] !== key, `German text for ${key}`);
-  await go(page, "status", ".readiness-hero");
+  // The long help sits in a closed details behind "?" (#115 T2.3): it is in the card, not on screen.
+  assert((await page.locator('[data-card="field-setup"]').textContent()).includes(deDictionary["setup.frame_help"]) && !fieldCardDe.includes(deDictionary["setup.frame_help"]), "German long frame help behind the question mark");
+  await go(page, "measure", ".readiness-hero");
   const compactHero = await page.locator(".readiness-hero").boundingBox();
   // The blocked hero now carries the full German action sentence (up to three lines at 360 px):
   // it stays a compact card, at most a third of the 900 px viewport. The data age line (#21b) adds about 20 px:
   // measured 296.6 px with the age line (was below 290), rounded up to 300 px.
   console.log(`compact German hero: ${compactHero.height}px`);
   assert(compactHero.height < 300, `status hero is ${compactHero.height}px high`);
-  assert.strictEqual(await page.locator(".readiness-hero .metric").count(), 4);
+  assert.strictEqual(await page.locator(".readiness-hero .kit-metric").count(), 3);
   assert((await page.locator(".readiness-hero").innerText()).includes("Messung gesperrt"));
-  await go(page, "device", ".device-links");
+  await go(page, "device", ".device-overview");
   const areasDe = require(root + "/i18n.js").dictionaries.de;
-  assert.deepStrictEqual(await page.locator(".device-links a b").allInnerTexts(),
-    ["ui.route_connections", "ui.route_display", "ui.route_diagnostics", "ui.route_maintenance"].map(key => areasDe[key]));
-  assert((await page.locator(".device-identity").innerText()).includes("FELDEMPF\u00c4NGER"));
-  await go(page, "device/connections/access", ".access-grid");
-  assert((await page.locator("#app-main").innerText()).includes("Technische Verbindungsdetails"));
-  assert.strictEqual(await page.locator(".tcp-auth-card .switch").getAttribute("aria-pressed"), "true");
-  await page.locator(".tcp-auth-card .switch").click();
+  await page.waitForSelector('.device-page[data-ready="true"]');
+  assert.deepStrictEqual(await page.locator(".device-page > section > h2").allInnerTexts(),
+    ["app.status", "ui.route_connections", "device.section_access", "device.section_display", "ui.route_maintenance"].map(key => areasDe[key].toUpperCase()));
+  assert((await page.locator(".device-overview").innerText()).includes("Quectel LC29H"));
+  await go(page, "device/access", '.device-page[data-ready="true"]');await openAccessDetails(page, "[data-group='access'] .kit-card");
+  assert((await page.locator("#app-main").innerText()).includes("BLE"));
+  assert.strictEqual(await page.locator("[data-group='access'] [role='switch']").getAttribute("aria-checked"), "true");
+  await page.locator("[data-group='access'] [role='switch']").click();
   await page.waitForSelector("dialog[open]");
   const accessRefresh = page.waitForResponse(response => response.url().endsWith("/api/access") && response.request().method() === "GET");
   const tcpPut = page.waitForRequest(request => request.url().endsWith("/api/tcp-auth") && request.method() === "PUT");
-  await page.getByRole("button", { name: /Authentifizierung deaktivieren|Disable authentication/ }).click();
+  await page.locator('dialog button[type="submit"]').click();
   assert.strictEqual((await tcpPut).postDataJSON().required, false);
   await accessRefresh;
   await page.waitForFunction(() => document.querySelector("#app-main").getAttribute("aria-busy") === "false");
   await go(page, "device/diagnostics/log", ".log-console");
-  assert((await page.locator("#app-main").innerText()).includes("Was \u0069st passiert?"));
+  assert.match(await page.locator("[role=tab][aria-selected=true]").innerText(), /^Protokoll/);
   await page.locator("#live-state").click();
-  await page.waitForSelector(".readiness-hero");
-  assert.strictEqual(await page.evaluate(() => location.hash), "#measure");
+  // #112 B2: from another page the pill goes to the measure page with Why open in place (no sheet).
+  await page.waitForSelector(".readiness-hero details.kit-disclosure[open]");
+  assert.strictEqual(await page.evaluate(() => location.hash), "#measure/why");
+  assert.strictEqual(await page.locator("dialog[open]").count(), 0, "Why opens no sheet");
+  assert(!await page.locator("#view-back").isVisible(),"Why is a focus of the Field root (#110)");await page.evaluate(()=>{location.hash="measure";});await page.waitForFunction(()=>location.hash==="#measure"&&document.querySelector("#app-main").getAttribute("aria-busy")==="false"&&document.querySelector(".app-header").dataset.kind==="root");
   const compact = await page.evaluate(() => ({ header: document.querySelector(".app-header").getBoundingClientRect().height, footer: document.querySelector(".mobile-nav").getBoundingClientRect().height, status: document.querySelector("#live-state").getBoundingClientRect().height }));
-  assert(compact.header <= 65 && compact.footer <= 61 && compact.status >= 48);
+  assert(compact.header <= 65 && compact.footer <= 61 && compact.status >= 48,JSON.stringify(compact));
   // The connectivity word stays fully visible at 320 px even with the longest detail; the detail may be clipped (#21b).
   await page.setViewportSize({ width: 320, height: 780 });
   const wordLive = { rtcm: live.rtcm, line: live.active_line };
@@ -10429,18 +10208,15 @@ async function testStakeout(page,browser){
     await page.evaluate(code => RtkI18n.setLanguage(code), language);
     const dictionary = require(root + "/i18n.js").dictionaries[language];
     // An active recording replaces the receiver detail in the subtitle; the full detail then lives in title and aria-label.
-    await page.waitForFunction(prefix => document.querySelector("#live-state").title.includes(prefix) && document.querySelector("#live-state small").textContent.includes("\u00b7"), dictionary["ui.link_latency"].split("{")[0]);
+    // #110 (R-10 Q2): the visible line is fix + correction age; link word and full detail live in title and aria-label.
+    await page.waitForFunction(prefix => document.querySelector("#live-state").title.includes(prefix), dictionary["ui.link_latency"].split("{")[0]);
     const pill = await page.evaluate(() => {
-      const small = document.querySelector("#live-state small"), node = small.firstChild, text = small.textContent, word = text.split(" \u00b7 ")[0];
-      const range = document.createRange();
-      range.setStart(node, 0);
-      range.setEnd(node, word.length);
-      return { text, word, wordRight: range.getBoundingClientRect().right, smallRight: small.getBoundingClientRect().right,
-        title: document.querySelector("#live-state").title, label: document.querySelector("#live-state").getAttribute("aria-label") };
+      const label = document.querySelector("#live-state b"), node = document.querySelector("#live-state");
+      return { word: node.title.split(" · ").find(part => part === "Live"), wordRight: label.getBoundingClientRect().right, smallRight: node.getBoundingClientRect().right,
+        title: node.title, label: node.getAttribute("aria-label") };
     });
     assert.strictEqual(pill.word, dictionary["ui.link_live"], `${language}: pill word`);
-    assert(pill.text.startsWith(pill.word + " \u00b7 "), `${language}: word then detail: ${pill.text}`);
-    assert(pill.wordRight <= pill.smallRight + 0.5, `${language}: connectivity word clipped at 320 px (${pill.wordRight} > ${pill.smallRight})`);
+    assert(pill.wordRight <= pill.smallRight + 0.5, `${language}: fix label clipped at 320 px (${pill.wordRight} > ${pill.smallRight})`);
     const latencyPrefix = dictionary["ui.link_latency"].split("{")[0];
     assert(pill.title.includes(pill.word) && pill.title.includes(latencyPrefix), `${language}: title carries the full detail: ${pill.title}`);
     assert(pill.label.includes(pill.word) && pill.label.includes(latencyPrefix), `${language}: aria-label carries the full detail: ${pill.label}`);
@@ -10453,7 +10229,7 @@ async function testStakeout(page,browser){
     ["status", ".readiness-hero"],
     ["projects", ".project-list"],
     ["projects/p1", ".map-workspace"],
-    ["device", ".device-links"],
+    ["device", ".device-overview"],
     ["device/display", ".settings-layout"],
     ["measure/setup", ".field-setup-layout"],
   ]) {

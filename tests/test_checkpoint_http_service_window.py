@@ -21,7 +21,7 @@ class TestCheckpointHttpServiceWindow(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, service_window=None):
         tasks, responses, observed = [], [], []
 
-        class Reader:
+        class ScriptedReader:
             def __init__(self):
                 self.parts = [b'GET /sta', b'tus HTTP/1.1\r\n', b'Host: test.invalid\r\n\r\n']
             async def read(self, _amount):
@@ -30,7 +30,7 @@ class TestCheckpointHttpServiceWindow(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.003)
                 return self.parts.pop(0) if self.parts else b''
 
-        class Writer:
+        class ResponseWriter:
             def __init__(self): self.data = bytearray(); self.completed = False
             def get_extra_info(self, key):
                 return ('127.0.0.1', 1234) if key == 'peername' else ('127.0.0.1', 80)
@@ -45,8 +45,8 @@ class TestCheckpointHttpServiceWindow(unittest.IsolatedAsyncioTestCase):
             web._send_json(writer, {'fixture': 'checkpoint service window'})
 
         def request():
-            writer = Writer(); responses.append(writer)
-            tasks.append(asyncio.create_task(web.handle_http_client(Reader(), writer)))
+            writer = ResponseWriter(); responses.append(writer)
+            tasks.append(asyncio.create_task(web.handle_http_client(ScriptedReader(), writer)))
 
         with tempfile.TemporaryDirectory(prefix='checkpoint-http-window-') as temporary:
             tracker = tracking.Tracker(os.path.join(temporary, 'tracking'))

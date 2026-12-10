@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Static checks of the tracking module's structure (event model, map delta writers)."""
+from host_fakes import temporary_directory
 import ast
 import os
 import shutil
-import tempfile
 import unittest
 
 from support import REPO
@@ -17,8 +17,8 @@ TRACKING_SOURCES = tuple(sorted("tracking/" + name
 
 JOURNAL_KINDS = {"project_created", "project_selected", "line_started", "profile_registered",
                  "vertex_added", "asset_added", "line_paused", "line_resumed", "line_selected",
-                 "line_finished", "feature_removed", "snapshot", "project_renamed",
-                 "project_deleted", "project_frame_assigned"}
+                 "line_finished", "feature_removed", "project_renamed",
+                 "project_deleted", "project_frame_assigned", "project_reactivated"}
 
 MAP_DELTA_WRITERS = {"__init__", "_init_runtime_state", "_record_map_change",
                      "_reset_map_changes"}
@@ -30,7 +30,12 @@ SYNC_WRAPS = {"on_fix": "enqueue_fix", "compact": "compact_async",
               "verify_archive": "_verify_archive_steps",
               "reactivate_archive": "_reactivate_archive_steps",
               "verify_archive_path": "_verify_archive_path_steps",
-              "map_data": "iter_map_data", "line_detail": "iter_line_detail"}
+              "map_data": "iter_map_data", "line_detail": "iter_line_detail",
+              # The cooperative load (#134 D1): tools and tests only.
+              "_load_checkpoint": "_load_checkpoint_steps",
+              "_read_checkpoint": "_read_checkpoint_steps",
+              "_validate_checkpoint": "_validate_checkpoint_steps",
+              "_journal_origin_proven": "_journal_origin_proven_steps"}
 # Async variant -> the steps it shares with its sync variant.
 ASYNC_SHARES = {"verify_archive_async": "_verify_archive_steps",
                 "reactivate_archive_async": "_reactivate_archive_steps"}
@@ -39,11 +44,12 @@ SYNC_IN_SYNC = {("archive_project", "compact")}
 # Names only tests use, with the reason they stay in the device module.
 TEST_SEAMS = {
     "TARGET_MAX_FEATURES": "read by the tool program texts",
-    "HEIGHT_KEYS": "export contract, pinned by tests",
     "_commit_staged_restore": "power cut seam of the restore commit (#26a E7)",
     "on_fix": "sync wrapper", "restore_ndjson": "sync wrapper",
     "verify_archive_path": "sync wrapper", "map_data": "sync wrapper",
-    "line_detail": "sync wrapper"}
+    "line_detail": "sync wrapper", "_load_checkpoint": "sync wrapper",
+    "_read_checkpoint": "sync wrapper", "_validate_checkpoint": "sync wrapper",
+    "_journal_origin_proven": "sync wrapper"}
 # Names that production code spells for an object outside tracking; the
 # name-based reference scan cannot tell the owners apart.
 FOREIGN_HOMONYMS = {
@@ -173,7 +179,7 @@ class ProductionSourcesTests(unittest.TestCase):
     """The public copy has no tools/; the source list must not need it."""
 
     def repo_with(self, names):
-        repo = tempfile.mkdtemp(prefix="esp-rtk-sources-")
+        repo = temporary_directory(self, prefix="esp-rtk-sources-")
         self.addCleanup(shutil.rmtree, repo, True)
         for name in names:
             path = os.path.join(repo, name)

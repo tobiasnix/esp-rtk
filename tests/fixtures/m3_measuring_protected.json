@@ -1,0 +1,527 @@
+{
+  "source": "8822e9c02554fd2c99bbc92e309c31df5520b41b",
+  "function_owners": {
+    "i18n/95-v2de.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "58c9bc42de976aa73e695f3bb475cb68f771a01283a8da36b591822c4a3c1bf2",
+      "reason": "Released: German labels only; i18n parity tests guard keys. Retired digest kept for provenance."
+    },
+    "src/10-core.js": {
+      "source": "ce70d39dfd6282bf922976e350884e7a2cf90474",
+      "reason": "Gate thresholds the pinned gate reads (RTCM epoch warning/stale fallback, arrival window, STORAGE_RESERVE_RATIO of storageBlocked, control tolerances): newly pinned after review R-28, it had no whole-file pin."
+    },
+    "src/15-store-api.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "639b5994111d16d29e3245adb5e151da2ee4a711226ae79240616a654f5b7c4c",
+      "delegate": "tests/fixtures/m3_shell_transport.json",
+      "reason": "Transport stays whole-file pinned by m3_shell_transport.json at this exact digest (redesign plan 11.3: 15-store-api.js whole); the delegate check fails if that pin is ever retired."
+    },
+    "src/20-navigation.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "ef6ca307acbb281e9b0210770ab378750a8a6ec7d4a42ee3b7786008769b1a32",
+      "reason": "Sheet history owner (E29): closingSheetFromHistory state, pushSheetEntry, bindSheetHistory, navigateAfterSheet, onSheetPopstate, requestSheetClose, the dialog MutationObserver and the popstate listener. The route tables and resolveRoute/routeHash/routeParent/currentRoute/canonicalizeRoute/viewFallback/contextLinks/headerSignOut are released to lane #110 with named successor tests (released_with_successor in m3_measure_protected.json); navigation() is DOM."
+    },
+    "src/25-fix-gate.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "8881e0b47c75aa40210e4547cc44f666ba01855562aea5d6ae6ce172bbc02a9a",
+      "reason": "Gate, freshness latch and accuracy model: measurementApproved/fixIsUsable/previousAccuracy/displayAccuracy (plan-protected) plus the stale latch state, freshness clock, accuracy helpers, storage block, startLineVerdict blocking and the guardStaleSubmit submit lock. Released: staleText, gateDeviation/Limit texts, gateBadge/renderGateBadge, measurementPhaseText, requiredFixName (labels and DOM)."
+    },
+    "src/35-components.js": {
+      "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+      "baseline_sha256": "857b3edcc9545a4bd7094c4ecd1c5221200a3a3f448e15d8d0f9e91f812c481a",
+      "reason": "Controllers inside the shell components (R-19 finding 3): shell route ownership state and members (beginRoute/finishRoute/setHeader/setActionBar), feedback host selection (renderHost, renderFeedback), loading cancellation, frame-warning classification, runButtonAction/iconButton busy and error routing, modal (submit guard and fixGuard hookup) and the section ownership helpers. Released: header/action layout, skeleton, notice and frame notice DOM, fieldHelp."
+    },
+    "src/36-ui-kit.js": {
+      "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+      "baseline_sha256": "7da2ec73d58b445f5fe09195e0c2b4f4b11750c544bdc51a5e77adf44cef8565",
+      "reason": "Kit controllers (R-19 finding 3): component lifetime (kitAlive/dispose), activate (disabled check), field (stored-secret and disabled-reason validation), sheet (submit guard, disabled confirmation), confirm (cancel never confirms) and the exported member map. Released: the remaining components' DOM."
+    },
+    "src/40-tracking-actions.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "becb85e4dd3857266edf3a76f75efd949994631431446ccf8a3d61752bddb64d",
+      "reason": "Replaces tracking_prefix (the bytes before let measurementRequestActive=, retired digest kept as baseline_sha256): its reactivation state and the four tracking/reactivation functions stay pinned. Released: reactivationProgressText (labels) and the refreshFrameNotice presentation hook, which the project detail assigns."
+    },
+    "src/45-capacity.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "a09e55dcac889f90525f83bc4ef0fbd53819efdf04a21aa4f56a97b7d405c12d",
+      "reason": "Capacity model: CapacityEstimate (class body), the capacityEstimate instance, capacityWarningLevel state, capacityLevel thresholds, observeCapacity warnings and chooseCapacityProject (never offers the active-line project). capacityCompact and updateCapacityPanel are released to #112 with successor tests; capacityNumber/Text/Message and capacityPanel are labels and DOM."
+    },
+    "src/52-why.js": {
+      "source": "ce70d39dfd6282bf922976e350884e7a2cf90474",
+      "baseline_sha256": "925107c814b26009b25a5c3f07f043359864d1da5315630a29b3f27b97fe0ec8",
+      "reason": "Why producer model: WHY_STEPS order and the WHY_ROW_STEP gate-row table (constant tables, pinned by their declaration), whyNotSteps and whyNotCause (first red step). whyFocus, openWhyNot, openWhySheet and mountWhySheet are released to #112 with successor tests; whyText is a label helper. R-28: the constant tables are frozen in the source (Object.freeze, CONFIG_FIELD_ATTRS deep), a root-authorised change of these declarations; the runtime oracle checks their frozen snapshot."
+    },
+    "src/53-session-map.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "1df8446c313c1aeaea5e08eeeb0628d12d4395d678b80a408428a3d2e6576ac3",
+      "reason": "Session survey buffer: SESSION_MAP_LIMIT, sessionSurveyBuffer, the sessionSurvey instance and its store subscription; inside renderSessionMap the stale state and the contiguous-point projection (data/active/previous statements and the vertices loop), inside mountSessionMap the live binding and ticker cleanup. Released: sessionMapCard and the map DOM."
+    },
+    "src/55-notices.js": {
+      "source": "ce70d39dfd6282bf922976e350884e7a2cf90474",
+      "baseline_sha256": "46d464d781aff120b9f9487400dad2647116c9cb76a17ef1033e6fc6431255af",
+      "reason": "Feedback model (plan-protected) and capture flow: show*/reportLegacySkipped, ranks/limits/timers, upsert/visible/expiry/render loop, store watch, onMeasureScreen host selection, feedbackNode/measureCaptureNode (write tagging and capture identity), rejectionInfo, capture run token, request ids, transport loss and capture lock, both ticks, Undo identity, refusal/cancel classification, own verification, checked-live adoption, captureAction, captureUndoTarget and isNdjsonBackup. Released: fieldError, legacy/position texts and captureStrip (DOM). R-28: the constant tables are frozen in the source (Object.freeze, CONFIG_FIELD_ATTRS deep), a root-authorised change of these declarations; the runtime oracle checks their frozen snapshot."
+    },
+    "src/68-export-flow.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "3658cf80be06d024e7f8727cb1cd0f9ece2ddc4134469f1ccd222bec9e67d004",
+      "reason": "Export stream completeness (#66): UTF-8/JSON/CSV/archive validators, formats, response length, stall limit, envelope scan, failure and share classification, busy/unhanded predicates, exportCloseQuestion (consent and settlement), the GeoJSON run lifecycle (exportGeojsonControl), sheet guards and the single sheet owner (openProjectSheet/openProjectExport). Released: elapsed/size/phase/meta texts. The former integrated owner 3dfc751 is superseded by these pins."
+    },
+    "src/76-field-setup.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "reason": "Dirty guard (plan-protected) and what it depends on: setup values/dirty/baseline, the owner and history state, fieldSetupTrackEntry/Entry/At/Internal, the guard itself (fieldSetupCapture to fieldSetupLink) and the read/write/owner lifecycle (fieldSetupReadStart to fieldSetupOwn): newly pinned, it had no whole-file pin."
+    },
+    "src/80-configuration.js": {
+      "source": "ce70d39dfd6282bf922976e350884e7a2cf90474",
+      "baseline_sha256": "746d32e8a12e377449fb4c70f18bf23052e4695f496a608420b99ae52bf8d24f",
+      "reason": "Guided apply and NTRIP state machine (stagedApplyChoice to attachNtripProgress, configApplyBody) plus the form controllers: ownConfiguration, pendingConfigEdit, CONFIG_FIELD_ATTRS constraints, configStaging, configFormValues, syncConfigForm and, inside mountConfiguration, the scan/discard/restore-shell/review/save/lock controllers, input and submit listeners and the pending-edit consumption. Released: field construction, cards, labels and error display; the RC3 Wi-Fi hint exception is gone. The former integrated owner 2799935 is superseded by these pins. R-28: the constant tables are frozen in the source (Object.freeze, CONFIG_FIELD_ATTRS deep), a root-authorised change of these declarations; the runtime oracle checks their frozen snapshot."
+    },
+    "src/82-restart-panel.js": {
+      "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+      "reason": "Writer of pendingConfigEdit (restartAction, R-19 finding 1): newly pinned, it had no whole-file pin."
+    },
+    "src/90-live-router.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "ee46df5d268cab81927756baf772b8ff8fa006ed690915390d361b9b1f56c7ce",
+      "reason": "Live arrival and poll core: liveBindings/bindLive/renderLiveBindings, acceptLive, livePollStillCurrent, pollLive, startPolling (plan-protected, same constructs as m3_shell_transport.json). renderRoute and mountRulesRoute are pinned with the #63 hooks (m3_setup_shared_seams.json hook_pins) and renderRoute again by m3_why_protected.json; VIEW_MOUNTS and the mount bridges are released to #110/#112 with successor tests."
+    },
+    "src/91-live-stream.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "baseline_sha256": "f4a288107f91c42e219b94b511c0ae57f229b60593e91e9da41b6aea9e45300d",
+      "delegate": "tests/fixtures/m3_shell_transport.json",
+      "reason": "Live stream stays whole-file pinned by m3_shell_transport.json at this exact digest (redesign plan 11.3: 91-live-stream.js whole); the delegate check fails if that pin is ever retired."
+    },
+    "src/95-stakeout.js": {
+      "source": "a63cffba96ec7c172c77e7b315298c2bb8802ecf",
+      "reason": "Writer of the gate's stale latch (resetFixLatchAfterRestart, R-19 finding 1): newly pinned, it had no whole-file pin."
+    },
+    "src/99-boot.js": {
+      "source": "57c867fbdfb4fbc286bed3c8eca776d2a254ec62",
+      "reason": "Configuration dirty guard: the link click guard and the beforeunload hook (plan-protected top-level statements, pinned by their start): newly pinned, it had no whole-file pin here; the remaining #63 hooks are pinned in m3_setup_shared_seams.json hook_pins."
+    }
+  },
+  "pins": {
+    "src/20-navigation.js|let closingSheetFromHistory=": "49643511412e018179047290df7932f33bfce514fb248c9c0af62c9a4936f106",
+    "src/20-navigation.js|function pushSheetEntry(": "b1b599e857651ec9b94f079bce9796f035d15fe716614c1edd1ccefba0ab70d4",
+    "src/20-navigation.js|function bindSheetHistory(": "6157e1e78b16430d72fdb9d0863c8c12de0abc84a96c808d220dfb2afd979de0",
+    "src/20-navigation.js|function navigateAfterSheet(": "54732562e8290c3b0bf4f1c558765410ea76cd4ae87925d1712bfda502d9c9bb",
+    "src/20-navigation.js|function onSheetPopstate(": "698a5f1ee75f413149d8b7b08efea30d62443c2bc7da48456a0e96e2a074e2e0",
+    "src/20-navigation.js|async function requestSheetClose(": "26db234cb88bd12711a346d56203e2b66114e924f2bc600e13025de6be1a291a",
+    "src/20-navigation.js|new MutationObserver(": "b7adda50bb56538962784bf08ee478c97ecfa3d264e03c3fd254954d7b52ef71",
+    "src/20-navigation.js|addEventListener(\"popstate\",onSheetPopstate);": "337e1181c0d5a1b58fdcbbbc7689998f49b49c34388108e3a016ee0f070f21b0",
+    "src/25-fix-gate.js|let staleSinceSeq=": "7b82980898fa810dd7d696e34450fbabbe967a20ee3710a1cbb1165535680eee",
+    "src/25-fix-gate.js|function fixIsUsable(": "0795b083cc4e893a19ec5b73695c6326ed90ae2978ccfe971a21bd4ebcfa305d",
+    "src/25-fix-gate.js|function fixIsStale(": "45cf8739026e943d95f30e1e807b3115eefb6732b81011c8fdc3ca35498437c8",
+    "src/25-fix-gate.js|function measurementApproved(": "c73672d0916f36b5c2b3bbb7cdd0a30035df45bccb4995d69740c2f88ebf964e",
+    "src/25-fix-gate.js|function startLineVerdict(": "672547b7a7f876f656719437c262767c288296ad1738a5c51b7f67132507fa4b",
+    "src/25-fix-gate.js|function ingestFreshness(": "967dbdb3265d413a42596cca1a8d7c46b78c02ffacd77ecf3ff1169ab9ce8f0d",
+    "src/25-fix-gate.js|const LIVE_DELAYED_MS=": "0565bd44d57473e8373efd254a2bddc957d22d3091cd3547d20452ef974a0ea1",
+    "src/25-fix-gate.js|function noteLiveAnswer(": "7f83122460598755a110180c5b8d25a6b7ab99565a57f28a36b5c3e1e9df6fd2",
+    "src/25-fix-gate.js|function noteLiveAttempt(": "9cb1ed8f7e22a5c18e4c65ecddfebff6ca88522a28e1938db3c9ebddf737d036",
+    "src/25-fix-gate.js|function liveAgeMs(": "1925dce878821668a6b4b71acb748347e365028bb8d6a84e5d6760018fb51f00",
+    "src/25-fix-gate.js|function liveLinkState(": "27572827fe671483447f05196442b62a2dff70b4d77ff62028dec2c761c73647",
+    "src/25-fix-gate.js|function liveView(": "74e0486817b1bc033253055ade0bd6ea5bad5150d35347f4a250560fba86923d",
+    "src/25-fix-gate.js|function accuracyValue(": "683d9e47ff9bd6dde3c52fe00ea0edfc799ce972e7fe3a9b9fb2ffaaaf9bb47a",
+    "src/25-fix-gate.js|function previousAccuracy(": "fa92d48fad777bb54d32d64358d1fc6fe623fe77d64a8ce09bc5ea99152c533f",
+    "src/25-fix-gate.js|const ACCURACY_PREVIOUS_LATE_MS=": "6edb38a626d7ded73f7076483627e3fdfb87969819e9d4da9ccecc8dc6128445",
+    "src/25-fix-gate.js|function previousAccuracyExplicit(": "f6fb9fe18a533f46b8643d1b2a1c11888c8c2d51b85405d5522d4552748c6216",
+    "src/25-fix-gate.js|function currentAccuracy(": "c50b41ece2a02f78ba97e09e5feebca1881ed7d4675ac95fe2e531846f98d995",
+    "src/25-fix-gate.js|function displayAccuracy(": "5931adf64cf4cd6ae16167633060d6f4e38245ce93ad2c4b0e126387a308cd4b",
+    "src/25-fix-gate.js|function agePreviousAccuracy(": "756983cc7ea5c17332b54bca551c9dcfcc561aff7c82d17125e8995272d4997e",
+    "src/25-fix-gate.js|function storageBlocked(": "96fb3cadc45a9b279f37d061fad95e30af76e6a2fad39cdfeba827f2c8ad32a9",
+    "src/25-fix-gate.js|function guardStaleSubmit(": "a9ff12faca66c7e8945049be68d709d1a3e2624418330acbaaeeaf74b4d8e54a",
+    "src/25-fix-gate.js|const liveDialogChecks=": "45e4606b923213cfdd817a7811235d47189faa706b81c6d41d8267a6c02f17e5",
+    "src/40-tracking-actions.js|function applyTrackingMutation(": "18d849694e50af198206d6094f0de5b50f5b567f0e0d91fa57c4fdafe589426e",
+    "src/40-tracking-actions.js|async function trackingAction(": "ebbd59a005f055fa7807c931235a81a01814ece3d7a30ba057ccff25f68a1c52",
+    "src/40-tracking-actions.js|let reactivationRun=": "e4ee10fe82647cb50188e1fa0d2b440356b2b334973249375748779f4c68202b",
+    "src/40-tracking-actions.js|async function monitorReactivation(": "d1bb7b8e82317c2e7a32b61a99b36f1e7ca56678b50bc4b62fe29434f1264397",
+    "src/40-tracking-actions.js|function runReactivation(": "cf12ae31863b7456e0d056e894a83f898036ce63f87a4a00c0bde7cbbbc27a64",
+    "src/45-capacity.js|class CapacityEstimate ": "2e2715d8f0e60ffc6b6a30681458b01c330c1f9822d7bccc6929e738c234b223",
+    "src/45-capacity.js|const capacityEstimate=": "56d35b60181d09318fa25c6b4ab2b692c5403bf6b82f49c00921fae65ddfd78e",
+    "src/45-capacity.js|let capacityWarningLevel=": "1cdc7cb4859694dd0c60b9b23eb89381a43536ec4efe3e235ccefeadffee73e4",
+    "src/45-capacity.js|function capacityLevel(": "957ba740bd9fc1a2ac80d85b1a2b8df84a5374f800b2df08bbdfc38c1dcb1479",
+    "src/45-capacity.js|function observeCapacity(": "55aff33049c6d3bbb63b61b4eccee63beaf9a17731dccb2abe13fe5859cff062",
+    "src/45-capacity.js|async function chooseCapacityProject(": "1c21db187ddac78aff33c73884cfaa29b2939c6ebbb8df06687fe73e770f4f4a",
+    "src/52-why.js|const WHY_STEPS=": "19097c230541818d12459a915f73214252a82ae92fc5f54ce17e5533ceb6abb6",
+    "src/52-why.js|const WHY_ROW_STEP=": "4d1f3168d5296e260525fff102c7bc04f1a4c87b75f821bcde8f3efcf26714b8",
+    "src/52-why.js|function whyNotSteps(": "3cb9141db50306248d86fafdb03306df2789c98fb862c3cf0d1bc9f3b762e399",
+    "src/52-why.js|function whyNotCause(": "162489b73515db7e061b46290a9026fbc4264e9b01ac29d53cccf5724db0a684",
+    "src/53-session-map.js|const SESSION_MAP_LIMIT=": "0a9415cc39a84fef00603c5ffd68d464e0bf1cb388eaeb661c86b35f81c216c0",
+    "src/53-session-map.js|function sessionSurveyBuffer(": "b17ffecf1fe6c00b521d3b108ebcc27f75abd582ffebedbcaeed750953d9b90d",
+    "src/53-session-map.js|const sessionSurvey=": "1ec66e4578158356cd8bd0af4e25d56964a6b733df3f13d30a2ba2370edc05e7",
+    "src/53-session-map.js|store.subscribe(state=>sessionSurvey.observe(": "5e5fcbd56be10b0323779031f6315cc6b2080b7c5588befc584a2b1dcbbbc73b",
+    "src/55-notices.js|function showError(": "953045e2c0e5e83bfccecf83da9d061b344b9ce2a25e2312cb3202f1f50a0aad",
+    "src/55-notices.js|function showSuccess(": "38e0baca0d769e638207d8a333607b443b8ea1dad8955c21f831f5ee945750c1",
+    "src/55-notices.js|function showWarning(": "a1c8f0ca8c677f89d98b380242a971ba13b922b1cc6c92bdc6bfc0bd4c63376d",
+    "src/55-notices.js|const FEEDBACK_RANK=": "8065a286463766720c92c0c1ad1c386af9fe39649775b9c1b44c44d92d2da2b2",
+    "src/55-notices.js|let feedbackItems=": "c9e3b23716c7ca400dc64fa3e2170be5e7ab73a004ed6f44fd59cbbd6d08a28d",
+    "src/55-notices.js|function feedbackUpsert(": "5c5e6b8a8f642b6649ba356e3942ee6904b8a589eaefda3b662e4fd1d62d1eca",
+    "src/55-notices.js|function feedbackVisible(": "5758288c15ebc65cd620569ccc80e40fbbfe4102bd5a52c0f26226efa5e1b1c5",
+    "src/55-notices.js|function feedbackNextExpiry(": "d1c22ca579234a63c23722a17b82f5fb85732d4ce8f201e00d9c791cc2eb3737",
+    "src/55-notices.js|function renderFeedback(": "ba5be677f3b9fb07458599962e373974b695da964a859e6b691e5ef8010698e7",
+    "src/55-notices.js|function feedbackStoreWatch(": "4f89fa3baa874390c6579ac39c3545d5e8111745873e2a38e28c0448f10c3945",
+    "src/55-notices.js|const feedbackStoreSubscription=": "a1d83023a9143309a6523a02752be99547d05b02defd13c7a3f77f3164374a0d",
+    "src/55-notices.js|function showFeedback(": "7748c93f5bf3292704fcff4be9927caf7f6e806ed9eb1c26d766d7e66d6b900f",
+    "src/55-notices.js|function dismissFeedback(": "6242159ed1e22ce0c2dc11abb8bb4b1692096a85104468d874beddefa403c6e2",
+    "src/55-notices.js|function rejectionInfo(": "2b7923c93d35eb2d6efcc9cdbcd14b3ab8faef7406e32608d73d4ff44d079d99",
+    "src/55-notices.js|const CAPTURE_TAGGED=": "7fa379c4ace454e438f1745de00f602ed92e15e40e095768ce571ac7633c934b",
+    "src/55-notices.js|let captureRun=": "30aec6b3d54506da015a2c4cddec3802c95066b6318aa5cd164650c6746c0e77",
+    "src/55-notices.js|function newRequestId(": "fd23c25979de2567693482ff9b4e60acc52855521251515d7e044841b1eb8ca0",
+    "src/55-notices.js|function transportLost(": "1cd32b623b3b845e583fbaa3fc06c5dc41951242f074e2fd8b4441182bc65b94",
+    "src/55-notices.js|function captureLocked(": "c4bfb118434d7a1cddd3e77cdb8f6021fa560439b17a4b8eb55aca551f094136",
+    "src/55-notices.js|function applyCaptureLock(": "198045ec47a353575371a2b08010c79cf44241fd666c782e69341e5a3fa6f8bb",
+    "src/55-notices.js|const captureLockTick=": "a5bc6fd24d610254c40599f2b95ad30206405290b3b38f83f4d06ac94cef69b1",
+    "src/55-notices.js|function undoIdentity(": "3159727f138a3b8ceee86b99332c5bfc6097173f813675f42b9415130d4d6ff0",
+    "src/55-notices.js|function ownCandidate(": "0f0834c82d7c3da5f67044cb708669aba3ec6d6e254ffa16bb53cf1cf71bd61a",
+    "src/55-notices.js|function captureFailure(": "7d6bb6e8cbdd90f724e9d1d7aa90d6396a1427e7b4ea555302a672397e0b0f14",
+    "src/55-notices.js|function measurementCancelled(": "e9605c1a2995bbbb20be4b3e6b67de1dd7b4c82bc33058f7fe2f1e7c7ca04df9",
+    "src/55-notices.js|async function fetchLiveOnce(": "1b82c0d20f347d13bdde2e41a6e14887b78e712fa957b519bb6ac535810fdfce",
+    "src/55-notices.js|async function verifyCapture(": "7d0653fadacfe9e1d0f1c63c0246699fc26dcfdb40a775c0199578bde085c849",
+    "src/55-notices.js|const TRACKING_LIVE_KEYS=": "327df7b733b519cbc25c7c2b8dd099bf7006a4f675ae1d3daa9a488598c0a043",
+    "src/55-notices.js|function adoptCheckedLive(": "2666514d29339a8cf22f5f1127ce89a44c1f7f541c532264128de663ed5e915b",
+    "src/55-notices.js|async function captureAction(": "c94fcbd93dd11c7b48fdf5612fd95e437af8df55273f279d1e78a818c77e4be8",
+    "src/55-notices.js|function captureUndoTarget(": "f13431a16a42214b6b0e3a51aff014fea932bba9565de8adb13fc1ac55f28085",
+    "src/55-notices.js|function isNdjsonBackup(": "740a371693aa2ad614b888f0d914a504f0e55df3d0c29792215090cd23abd53a",
+    "src/68-export-flow.js|function exportUtf8State(": "ecc7c119d45801cc43a2120a15b807449a7159341655e811c2c7d523b474cd7c",
+    "src/68-export-flow.js|function exportUtf8Scan(": "0f1f158bde7f0a0a5af0edd48856f9800e4e3a0c654b2f5316d0d9b55c99ee0f",
+    "src/68-export-flow.js|function exportJsonRecord(": "0d1599f67b603570ca076ef3d327ff8875c35d5d67a79f4e94ec0eaf69ab4aaa",
+    "src/68-export-flow.js|function projectCsvHeader(": "2037a57f1900508b9cc406a9cb35da2a245a037d120615b28e6e4916f14b89e9",
+    "src/68-export-flow.js|function exportCsvValidator(": "3c9feab9bb54a215c770347804877a251fac90f89906d1a636cff6578f587d14",
+    "src/68-export-flow.js|function exportArchiveValidator(": "f4c3ca36a923991081573d73fe8d192d46c1db5e4cce804797fae78ea9e9f5a9",
+    "src/68-export-flow.js|function projectExportFormats(": "5ec78fe291ed9496f41b7a38b167ffbb19a6b0480230a6d84147cac14684ddee",
+    "src/68-export-flow.js|function exportResponseLength(": "b44691714cf4e2090aa6a1d6122a2dcebbcd02007ac85a40ed868f9b07bc69d2",
+    "src/68-export-flow.js|function exportValidator(": "f509b306025dcd289881be84f135f96115fdf784834c43a05ce0250627c26d01",
+    "src/68-export-flow.js|const EXPORT_STALL_MS=": "504a950b9e679d76036a003b2c9c7cc36ffa82dfc902c1db7aee1dcdf3f7887e",
+    "src/68-export-flow.js|function jsonEnvelopeStart(": "eba34e5197155f240a719df58e5ac2e951d35c0757038988a14e82530808f933",
+    "src/68-export-flow.js|function jsonEnvelopeScan(": "f6eb9744b862ecbfedcbce711a8ebf957e607e0eceaae750376d85567bf36f66",
+    "src/68-export-flow.js|function jsonEnvelopeComplete(": "0ff3420b0b89ed36d8417045ba06c3ed2ddc0ea1b60ab889f11e90c808070b2d",
+    "src/68-export-flow.js|function exportFailure(": "dbd0745a4c4f1a6c719d753e47a82c9f3fed7f5a35dbd6a5791e017d73b1edd5",
+    "src/68-export-flow.js|function exportShareOutcome(": "8eb80a846b97ef6d4e71ed6fc31a41dc3a8134ebf4a6736971f2c77e814060b5",
+    "src/68-export-flow.js|function exportBusy(": "1ec2d1e6d7c5ba785583bfa6a0d13e266137a699f4ac94bdee8700934d8de5e4",
+    "src/68-export-flow.js|function exportUnhanded(": "405de1dd06ed1c2b267275b9c717758c5e1f2c0af125c3bc0c260c865ed20d1f",
+    "src/68-export-flow.js|function exportGeojsonControl(": "e740d6ca0acdd38345ff8e0bae4e02ce86db15cfd549583eacd89bb446004f51",
+    "src/68-export-flow.js|const EXPORT_SHEET_GUARDS=": "ef8177ea3c809ead1f366f2980a69808e6a7b0c5684c2b4291c3794d71f079ba",
+    "src/68-export-flow.js|let projectSheetOwner=": "f8b4e229074b39f6759c5c3c483650c67890f87c69bcc25b46dcb19e048da45b",
+    "src/68-export-flow.js|function exportSheetOpen(": "9533eb9938e8cdee09e87e1fc8d8711e16a976eff4157c52c0b76167eda7b81c",
+    "src/68-export-flow.js|function guardExportSheetClose(": "bc252172dadd47c3fcd93decb8937139d8b30be5ebd8a23d4b8f468a8db66168",
+    "src/68-export-flow.js|async function openProjectSheet(": "c60b3678eda0a799df6e69dda1310f99de06183a72a4aad025e648acb172c89b",
+    "src/68-export-flow.js|function openProjectExport(": "27fbd1556f2debc919644dc770001ee37f559e214914dec825cf0d47c5544eae",
+    "src/80-configuration.js|function configApplyBody(": "9097b9633834b961906f15ec9bc789b5ee1f4ed2a73c522b4d762ffc8fe9e471",
+    "src/80-configuration.js|async function stagedApplyChoice(": "b61dec59ac2e17d092f655a5fb08af914ac345db26f078dc63f1ff34f160fdb3",
+    "src/80-configuration.js|function configApplyRefused(": "df809656d7485bdcce53919fc23c95d7896dde585a9371f1ef390fddd8019c37",
+    "src/80-configuration.js|async function applyStagedChanges(": "10191470460ef194da77728db10ac65af8a43fbe69c2bfb135020931f25856ca",
+    "src/80-configuration.js|async function applyAfterSave(": "d21511f5dc1a27ae9af7b1d1021f9050a086942c0db4028d2225b50053be5c7c",
+    "src/80-configuration.js|let lastChangeClosed=": "e444755a6efc520849f885325de210dcba24f83ee9774c6019557ff391339763",
+    "src/80-configuration.js|async function lastChangeNotice(": "e17bedda690325b76398e8d14cbc1e0ab31e9ca570d29c22090e66e52eb47a53",
+    "src/80-configuration.js|async function commitSavedForm(": "9f366a002a71478ec6dac6061b403bc9687b25f0288c1ebc67782da7c94f161d",
+    "src/80-configuration.js|function noteSavedStaging(": "a34ddbb031a99b060b75f4b641e55fead210c4cb0a1918199eedccd9f6e899cd",
+    "src/80-configuration.js|function ntripEvidence(": "bf5377374cd7bbd6865c7a0eecd6ed652dc0dda5db1986750604695ece6f5116",
+    "src/80-configuration.js|function ntripRevision(": "24abb9979530f65ef9cc7a33ab9358a2d2182793b7374978893cdb0d24a23f24",
+    "src/80-configuration.js|function ntripAuthority(": "acd60409e0bfd4f3b0d1fa60d2ba8f7201519f63d090903dd49960d85d199532",
+    "src/80-configuration.js|function ntripReadbackCurrent(": "2891bbe1356a957c2c153555e0e5290c3f6913cfc652613cc62a27d18a9425a2",
+    "src/80-configuration.js|function ntripConfigMatches(": "7875129d2d7287654556b346e11491de5b248036a9578b6795786e6162113393",
+    "src/80-configuration.js|function ntripSteps(": "a5467c2310a2c4bdcd49ad1ca1c94da35888f8716b4dc87b2b6b6f1e9b5d6b16",
+    "src/80-configuration.js|function restoreNtripSteps(": "79ca1590196eccc39d6870e2228d00a4233f3ee989caab8adb344fa7657ead6b",
+    "src/80-configuration.js|function attachNtripProgress(": "b0f582e8aa1023316c678d1a7177d9a37693865aafed56952ed32e75d11ef756",
+    "src/90-live-router.js|const liveBindings=": "a2d858c373d01536bf319e5bde0852cf3240bec424036296c7b37c7fdb081f33",
+    "src/90-live-router.js|function bindLive(": "d724e9d33d640e9adf5ea6525e0fc92a4b136721e435c798e4cbca741d4fe208",
+    "src/90-live-router.js|function renderLiveBindings(": "72d78bd1c802ed8b39218ea8a130172c9855b89e529367dfd697891f6f86873f",
+    "src/90-live-router.js|function acceptLive(": "6e3f2d4e4ac75f3d49fade3a6ed0c69e1564959aba2410654fbd7afbc1467d04",
+    "src/90-live-router.js|function livePollStillCurrent(": "2bbc903c5140a72209a4a10da3afa48137b6d9600019224b4d30b9313b2c8ec3",
+    "src/90-live-router.js|async function pollLive(": "6ec6577faef6a0e6bb08722fba94d28441524ef6282e023b23d132fb91d4d088",
+    "src/90-live-router.js|function startPolling(": "766a9956609cc3995622366b7eb28137bb32e9e557373a78f9b0a322365da9b5",
+    "src/76-field-setup.js|function fieldSetupCapture(": "481ffd3390eb5bb9fc2469a8e132022f31565de8c7edb66c981a4cf525ed68c2",
+    "src/76-field-setup.js|function fieldSetupReconcileWrite(": "03fbd22385b2741da3219f40c0a3fa5af8b57384d2d94b711f309137474793ea",
+    "src/76-field-setup.js|function fieldSetupEditorDirty(": "b007976ca75b6aac269dfb2147fd7da44faff9da95d239b7fbcb9ac80fbb300a",
+    "src/76-field-setup.js|function fieldSetupDiscard(": "b54fd578275c768e5ef7a3489d6379a9a7417d6773c45a8aff6485d64d1c4047",
+    "src/76-field-setup.js|function fieldSetupClose(": "bac06fd1c95a502a3334e3ce099b50ed5e74ebea585d9f898d2efd852d1a0db0",
+    "src/76-field-setup.js|function fieldSetupFocusAllowed(": "4d2c02fcc59102092e139a0ea35deb4223cad34e3e08d2cbe82f12a3810f75d9",
+    "src/76-field-setup.js|function fieldSetupDirtyGuard(": "3577da15a881536cb3485d4b42a073b6b92ef7227933d388b49e55465d9129c8",
+    "src/76-field-setup.js|function fieldSetupNavigationError(": "f3d1d0b71d80a5a144562770aa712f3276d9e5e17aa7842f61a479e8060d2b9e",
+    "src/76-field-setup.js|async function fieldSetupDrain(": "a4282225f701f1864ab3afd5201b2323aed8f1a327a169a8c7185c279af24cd8",
+    "src/76-field-setup.js|function fieldSetupStep(": "71a49fac667418760dcd743e49c0a3852f9c90545bbf74af6ae0de7b90141d73",
+    "src/76-field-setup.js|function fieldSetupMove(": "e976f24ad7d0928667ae5c11e217e05243d26b370ba0dc09ec34b543706ad361",
+    "src/76-field-setup.js|async function fieldSetupTarget(": "b371695e66a20c9e8a6297d424a600804f0e4cba266c37e85d2f02191ede76f2",
+    "src/76-field-setup.js|function fieldSetupQuestion(": "8b8d2a2df62af585053f38ed5475ebdbd2c622431be4a5ad7e9631b95320a889",
+    "src/76-field-setup.js|async function fieldSetupDocumentQuestion(": "96b1afa5c414849ee27ea8f65c14d4497108f362807d1af99ce238932007de2b",
+    "src/76-field-setup.js|function fieldSetupLeave(": "4db59c43ce66d9e8f77ccbff58593e63b4c663636c6306148b9dbaa4e424dc56",
+    "src/76-field-setup.js|async function fieldSetupBeforeRoute(": "955b4f79b11187342be3bcccb0543e80fa7d3a59be09d17ee72f9fc79b31c6b8",
+    "src/76-field-setup.js|function fieldSetupLink(": "6283b3844dda137172ac61e9502219e8ac4d89720b4fb609b7942f78773f047c",
+    "src/99-boot.js|document.addEventListener(\"click\",async event=>{": "251b1626f1b08c8237d8c31fb3f3ce52cb3f2059e218d1e939e63704e5f80a11",
+    "src/95-stakeout.js|function resetFixLatchAfterRestart(": "953d90c920e02beb46d3e1ddf4b68f80c6c14a7afe4123303de57a076b0920c1",
+    "src/82-restart-panel.js|function restartAction(": "dab9cc1285852c54b45249e9f9b8595557138f8d2eef2e1837ef4a6a5fe7ac29",
+    "src/35-components.js|const shell=|let owner=": "715ec4e81cde95a105884bd181b5d11e17ef978a1b0c41cf1f3264ed4d738614",
+    "src/35-components.js|const shell=|const clearActions=": "d0f883f8d3226d15f1a415f3fe2dc0b34007d4e68b413ffda453663215c9163f",
+    "src/35-components.js|const shell=|const adoptLegacy=": "401a83ae88ea57625237cdc11119e1748efaa9d81d3c76592f1bead3fafd2ecd",
+    "src/35-components.js|const shell=|const renderHost=": "9c5f3b900d637e841c59de3807177c6f5db199e3ee5c431560a4c51e85205430",
+    "src/35-components.js|const shell=|return {|beginRoute(": "6fa21629c18331005a00b4e0dc8df83479c1e82592e6cd4c2dbe8406d738643d",
+    "src/35-components.js|const shell=|return {|finishRoute(": "54ad557b723391255377b496bd8441c1479b5ceadffe7eb1b7d74254abbe286a",
+    "src/35-components.js|const shell=|return {|setHeader(": "5a7d3a315190b434d901c155073af912104666267d9577d44a350e1a8b8d598e",
+    "src/35-components.js|const shell=|return {|setActionBar(": "ac788fc5e4cafb4097517f354c465e1e9b42e1d5e08b7b6cef210d0502dad94d",
+    "src/35-components.js|const shell=|return {|renderFeedback(": "a34b34c696b78f7679024f1ec93f488199b519f3f11bcf91cfc3e11c45682965",
+    "src/35-components.js|const shell=|return {|adopt(": "d0b6765c5837a3240758b5b29176f7c27668cf7b287908d453ce24ce284df622",
+    "src/35-components.js|function cancelLoading(": "59d53c09fd7b017278458f96f30faa4ac71e06899770892e264ddb911468ceaa",
+    "src/35-components.js|function frameNoticeInfo(": "f64a06d042b5976e679024006311130a63a5eecbb8fdf7cb8258aeaeb0a1ac94",
+    "src/35-components.js|function runButtonAction(": "29613ecd4a64b1173cd480efb2f4144cf6abbae68ea214e72cec7b3f50aafbbb",
+    "src/35-components.js|function iconButton(": "b2ec29dc7901c3151ea9d8301f36292926a6992dd0059ce25b533c5a291261bd",
+    "src/35-components.js|async function modal(": "b2433d16117f15cc96b0e7a2bb73255d9585521840879fa52487a44fe9ab70fa",
+    "src/35-components.js|function sectionTarget(": "47893bc63a3598f2474e725181849521467a0a180fb27a54d65a48d6fb01a108",
+    "src/35-components.js|async function refreshSection(": "a226dfd42acb5c899e452b3cc66b6de084d460f7196c054b9ef1ef3f1ca2362b",
+    "src/36-ui-kit.js|const ui=|function component(": "00883676e0fa032707c1a16c767a307ca86d55b84cfa1ee5a6bc1257d19dcd0b",
+    "src/36-ui-kit.js|const ui=|const activate=": "2dd3400da934475f00f14104f001fd3692973e1c5b88f8a9e9ceffbddd44d860",
+    "src/36-ui-kit.js|const ui=|function field(": "d44079d3811a7a99774cc22c73cae66b580bbff2fd9641443812639052c99266",
+    "src/36-ui-kit.js|const ui=|function sheet(": "157fd7cd4e6e4c96e60f23dba45deaf1e5970acf5ba85dbefebea276991568be",
+    "src/36-ui-kit.js|const ui=|function confirm(": "6e50def5db7e59e759711efe670834ec15479cc5b63766ddbc9ed6b387379005",
+    "src/36-ui-kit.js|const ui=|return {": "744b7f7ac94ac0534f9ee59bc9b649188314fc0965d9714bf4517d215b2d2533",
+    "src/76-field-setup.js|function fieldSetupValues(": "b7855fa74a4fef800b6201ebad6a37d74d9445664be5f056b71bc8f38cecb58b",
+    "src/76-field-setup.js|function fieldSetupDirty(": "7749913c6def7589a5ffd2ff59f664825ede65e1bc255ebe714f96873006de8c",
+    "src/76-field-setup.js|function fieldSetupBaseline(": "39a9a901ba51790efeb3bbab56bbe4bc93248c59768df912e5df106c7922753d",
+    "src/76-field-setup.js|let fieldSetupOwner=": "b757005452ddbc2bdf26fa52ff01b346bea1fabccf4aabc5959fdb059d357024",
+    "src/76-field-setup.js|function fieldSetupTrackEntry(": "5e6331ac9349edfcac70ff75407c40d76b8a1e9df8598a538a995b791e0fe2a5",
+    "src/76-field-setup.js|function fieldSetupEntry(": "f9ad1b22fed569fad76c610971796bd031c868a520384e6c2d0f102be35821b2",
+    "src/76-field-setup.js|function fieldSetupAt(": "02749170f1e11160b1001212dee26c53dcfd4fb6259bfba7466a2d71b7e02180",
+    "src/76-field-setup.js|function fieldSetupInternal(": "78e608b55d9ebc6fa85df2fb662952db08580b5f097709ae606410227991915a",
+    "src/76-field-setup.js|function fieldSetupReadStart(": "4e234dba155a50b7128da4a73baa090b8a55bf9466eb18c63de908a46ea06614",
+    "src/76-field-setup.js|function fieldSetupReadCurrent(": "342896690a4a6d6b47a532670c0763eed47043f002c6365950586e4a91380270",
+    "src/76-field-setup.js|function fieldSetupWriteStart(": "c1f543ab5c6fea8e4c4de6b7f966dd28a8e58ca6bd6458c0d8fc06467cd209a8",
+    "src/76-field-setup.js|function fieldSetupWriteEnd(": "cf340b26ac204c1c1d2f6828fd291163658aa5656764325d25902afd846a1b59",
+    "src/76-field-setup.js|function fieldSetupOwn(": "da5e602eb82092473271737c9d7d5d2b609bc4d62e985b196fae32bb4a6c9202",
+    "src/80-configuration.js|function ownConfiguration(": "95b6c26395e76adba4a1d28a3248b70a11cb97ebb5b8edfdc3566ea4ae35161a",
+    "src/80-configuration.js|let pendingConfigEdit=": "a206cac69aa16a6b0f079b5ff67a730db85b2f51a81dff8bc351937d939ef378",
+    "src/80-configuration.js|const CONFIG_FIELD_ATTRS=": "b4964f8cf2b9116f451fdd10da3afdc794eb97ba1937bfe0567006696def8134",
+    "src/80-configuration.js|function configStaging(": "c56c8674a6e2863274a491df62f4c42a56e6be2219e37fbafd869e6d0f7e762f",
+    "src/80-configuration.js|function configFormValues(": "8df081d6b3eab4632029525cf3b0f7a992487e313ff253daf1da9f264a3c585d",
+    "src/80-configuration.js|function syncConfigForm(": "0a7f4934c547a8e53b3d47d43a3b789ef834823e7289da43773f400178f988d3",
+    "src/80-configuration.js|async function mountConfiguration(|const scan=": "9515dc3fdde6d4e600c8db5db60db521899899b5ef7d2cd6cfc598103c3575ed",
+    "src/80-configuration.js|async function mountConfiguration(|const discard=": "6718f550d69453552ed4dc0e3a1b8e7337e7910f18f4dd0f970044f69d3675fc",
+    "src/80-configuration.js|async function mountConfiguration(|form.restoreShell=": "bab075f0613664b23a1899791d46cdda3d3afb8e2912cc0b61df1a1f5dfd4fc2",
+    "src/80-configuration.js|async function mountConfiguration(|let reviewSerial=": "8bcb7655fa0e4b9c8af152a1a49357c68fb312f8c79be0f4be514fa2593f4640",
+    "src/80-configuration.js|async function mountConfiguration(|const closeReview=": "3218ccd9073d5581c1a4394b322d25de874b447c47a248f9ba6391264bf2025c",
+    "src/80-configuration.js|async function mountConfiguration(|const lock=": "9bcc38a866757be5790d148a6f537e474b15b17ce990cbdcd03077f38163ae20",
+    "src/80-configuration.js|async function mountConfiguration(|form.addEventListener(\"input\",": "28678e33e125e33ee0031d5eed5a364bc40ed70cc7ea001d33ebe698753327e0",
+    "src/80-configuration.js|async function mountConfiguration(|const openReview=": "78f0b27f3f7160ed54e17b6ea4cacb29c3433b743a9b4f2959a4340e393a1790",
+    "src/80-configuration.js|async function mountConfiguration(|const saveFailed=": "08c24d43bf3fc8e794ac109268ecbd031755ab0911a30d5cb2ce3c5a5ad141f3",
+    "src/80-configuration.js|async function mountConfiguration(|const saved=": "e5883a1b25c5e30a6e1cd1245b59d1dd99d3b4e9d866d4f140f5819f312f1d90",
+    "src/80-configuration.js|async function mountConfiguration(|const saveChanges=": "e6c65b0b9f2e2d58eea34409c170e6f3c5d97dcbe63bef7d2d4cd2d1cd2e66f4",
+    "src/80-configuration.js|async function mountConfiguration(|form.addEventListener(\"submit\",": "9a077f41c58ad5a58c7bee0fca10c858c6377fed0512bf37d3bf37fa709850d9",
+    "src/80-configuration.js|async function mountConfiguration(|const edit=": "349d729291a4d0c58abeac3b71ecc81a603b04798c05dabd19461001848ab23f",
+    "src/80-configuration.js|async function mountConfiguration(|pendingConfigEdit=": "0c406578d9f7249f7dd2b751f0dd0e4574db78bb064a577aa3ffffa3e7695988",
+    "src/68-export-flow.js|function exportCloseQuestion(": "631c6e5dc385da65b22d2f60f7f77afa8e757f4421a5418d4753fa72e7dab78f",
+    "src/55-notices.js|function reportLegacySkipped(": "6666af32e5ff50aaebc8c5373237dc502b40e29b840ef3f3d7edbfc507787dd7",
+    "src/55-notices.js|function onMeasureScreen(": "6ff7192911637312869927b92071dab724af81fc1438ebb77ce2446f07f99d5e",
+    "src/55-notices.js|function feedbackNode(": "3b87c384bf5ee6bc03377ee5c26cd91d387ed4738fd64ae5feed7498e9786b69",
+    "src/55-notices.js|function measureCaptureNode(": "b1608b9ff087a60f12c0d6e164a9e8540ccf70b8868b9fc2f3c56a1e40b2980b",
+    "src/55-notices.js|const captureDisplayTick=": "191a2f535745ffb3609d88b03276d469d5ce8c3fbe0461c01297140dff868aaf",
+    "src/53-session-map.js|function renderSessionMap(|const data=": "2edf3bd0d33ebce98d070a53c45e3069b3e7d7159bb493dbbae5bbc337a13d28",
+    "src/53-session-map.js|function renderSessionMap(|const active=": "cec9d5d179b2ccb0696b537252ed4f64b2b1f66ee2165409c5777e97e162cd8d",
+    "src/53-session-map.js|function renderSessionMap(|let previous=": "43f47d431d2d862c94eece1c3ec61c0a0d1f29da753fdeb5d1fc298ea7aabd0e",
+    "src/53-session-map.js|function renderSessionMap(|vertices.forEach(": "aa6626b8080da77df10c87dfa8b6bf0fbb443939c7205945e0a441a34b84ae78",
+    "src/53-session-map.js|function mountSessionMap(|bindLive(": "5e879073aeb36f58b32ad3f85d95bf3ba94425d5f89db3d4916184b6819b4ad1",
+    "src/53-session-map.js|function mountSessionMap(|signal.addEventListener(": "fbc85c18a7a03133a2341ff78d523e7bdd1046f67a986d8b2204e18fc549835d",
+    "src/99-boot.js|addEventListener(\"beforeunload\",": "cbf3dfe56eb5d6266977d9a80f839a69d1427201245e7459c6e6ecebce3d8475",
+    "src/10-core.js|const RTCM_EPOCH_WARN_SEC=": "15b370451228d96b8c34fa945227afcb8ea843e107a418da13e00df7599a670f"
+  },
+  "writers": {
+    "EXPORT_SHEET_GUARDS": [
+      "src/68-export-flow.js|function guardExportSheetClose("
+    ],
+    "capacityWarningLevel": [
+      "src/45-capacity.js|function observeCapacity("
+    ],
+    "captureRun": [
+      "src/55-notices.js|async function captureAction("
+    ],
+    "closingSheetFromHistory": [
+      "src/20-navigation.js|function bindSheetHistory(",
+      "src/20-navigation.js|function onSheetPopstate("
+    ],
+    "customHeader": [
+      "src/35-components.js|const shell=|return {|beginRoute(",
+      "src/35-components.js|const shell=|return {|setHeader("
+    ],
+    "explicitActions": [
+      "src/35-components.js|const shell=|return {|beginRoute(",
+      "src/35-components.js|const shell=|return {|setActionBar("
+    ],
+    "feedbackItems": [
+      "src/55-notices.js|function dismissFeedback(",
+      "src/55-notices.js|function renderFeedback(",
+      "src/55-notices.js|function showFeedback("
+    ],
+    "feedbackRoutePath": [
+      "src/55-notices.js|function feedbackStoreWatch("
+    ],
+    "feedbackTimer": [
+      "src/55-notices.js|function renderFeedback("
+    ],
+    "fieldSetupDraft": [
+      "src/76-field-setup.js|function fieldSetupClose(",
+      "src/76-field-setup.js|function fieldSetupOwn("
+    ],
+    "fieldSetupOwner": [
+      "src/76-field-setup.js|function fieldSetupClose(",
+      "src/76-field-setup.js|function fieldSetupOwn("
+    ],
+    "freshnessUptime": [
+      "src/25-fix-gate.js|function ingestFreshness(",
+      "src/95-stakeout.js|function resetFixLatchAfterRestart("
+    ],
+    "ignoredSheetPops": [
+      "src/20-navigation.js|function bindSheetHistory(",
+      "src/20-navigation.js|function onSheetPopstate("
+    ],
+    "lastChangeClosed": [
+      "src/80-configuration.js|async function lastChangeNotice("
+    ],
+    "legacyDock": [
+      "src/35-components.js|const shell=|const adoptLegacy=",
+      "src/35-components.js|const shell=|const clearActions=",
+      "src/35-components.js|const shell=|return {|setActionBar("
+    ],
+    "liveAt": [
+      "src/25-fix-gate.js|function noteLiveAnswer("
+    ],
+    "liveBindings": [
+      "src/90-live-router.js|function bindLive("
+    ],
+    "liveFixSeen": [
+      "src/25-fix-gate.js|function noteLiveAnswer("
+    ],
+    "liveSince": [
+      "src/25-fix-gate.js|function noteLiveAttempt("
+    ],
+    "locked": [
+      "src/80-configuration.js|async function mountConfiguration(|const lock="
+    ],
+    "owner": [
+      "src/35-components.js|const shell=|return {|beginRoute("
+    ],
+    "part": [
+      "src/53-session-map.js|function renderSessionMap(|vertices.forEach("
+    ],
+    "pendingConfigEdit": [
+      "src/80-configuration.js|async function applyStagedChanges(",
+      "src/80-configuration.js|async function mountConfiguration(|pendingConfigEdit=",
+      "src/82-restart-panel.js|function restartAction("
+    ],
+    "previous": [
+      "src/53-session-map.js|function renderSessionMap(|vertices.forEach("
+    ],
+    "projectSheetOwner": [
+      "src/68-export-flow.js|async function openProjectSheet("
+    ],
+    "reactivationArchiveId": [
+      "src/40-tracking-actions.js|function runReactivation("
+    ],
+    "reactivationRun": [
+      "src/40-tracking-actions.js|function runReactivation("
+    ],
+    "reapplyingSheetNavigation": [
+      "src/20-navigation.js|function onSheetPopstate("
+    ],
+    "reviewSerial": [
+      "src/80-configuration.js|async function mountConfiguration(|const closeReview=",
+      "src/80-configuration.js|async function mountConfiguration(|const openReview="
+    ],
+    "route": [
+      "src/35-components.js|const shell=|return {|beginRoute(",
+      "src/35-components.js|const shell=|return {|adopt("
+    ],
+    "setupHistoryHash": [
+      "src/76-field-setup.js|function fieldSetupTrackEntry("
+    ],
+    "setupHistoryPosition": [
+      "src/76-field-setup.js|function fieldSetupTrackEntry("
+    ],
+    "sheetNavigation": [
+      "src/20-navigation.js|function onSheetPopstate("
+    ],
+    "staleSinceSeq": [
+      "src/25-fix-gate.js|function ingestFreshness(",
+      "src/95-stakeout.js|function resetFixLatchAfterRestart("
+    ]
+  },
+  "registries": {
+    "liveDialogChecks": {
+      "methods": [
+        "add",
+        "delete"
+      ],
+      "reason": "The one-second freshness ticker: views register and remove their own checks; clearing or any other mutation stays forbidden."
+    }
+  },
+  "runtime_values": {
+    "ACCURACY_PREVIOUS_LATE_MS": "9f69998560dcfd8016442e0a32e959191df095817a164ce844c64ec5a8b0cc1b",
+    "CAPTURE_TAGGED": "1f3bd8f21bac9c4c9b985ca752599576ec78736e7693bf675efbba416215f885",
+    "CAPTURE_VERIFY_MS": "5872238ba9244bfd95e26d12c0379591819f6d023ea18eba14d7ceeae26d25af",
+    "CAPTURE_VERIFY_STEP_MS": "81a83544cf93c245178cbc1620030f1123f435af867c79d87135983c52ab39d9",
+    "CONFIG_FIELD_ATTRS": "a65fc14737a72b9caa2d1261db66f24ac2938ecab59a3064b3b651ebc3204c6b",
+    "CONTROL_TOLERANCE_H_M": "0602d7c813c1f6e7351a5832730f29daf739674976caba8d9dd955be838d46ea",
+    "CONTROL_TOLERANCE_V_M": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310",
+    "EXPORT_SHEET_GUARDS": "27d55d7f45a44b99bbb342e9f7609eb242fbb8b99c40c873828811eb8cb989d1",
+    "EXPORT_STALL_MS": "891937cb335016e9c7074c3781dcb1364e0c660733a8889bbeae83e6aa759be6",
+    "EXPORT_TICK_MS": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58",
+    "FEEDBACK_LIMIT": "bd17160584764d1c77a7bce478aeb01e3c4dcc05fce3cfa40d98eadcd16295d9",
+    "FEEDBACK_NOTICE_MS": "39e5b4830d4d9c14db7368a95b65d5463ea3d09520373723430c03a5a453b5df",
+    "FEEDBACK_RANK": "c0e193cedbe2eea79ff56dbfd7e3cd2aaabf21527bc9ee8268b39465d5ed54e0",
+    "FEEDBACK_SUCCESS_MS": "b090147020e033534635010c4f7eb6fc270d44e5df67ea9e744a8087df9ca106",
+    "FEEDBACK_UNDO_MS": "8d284220975da66c6cba4a32aaedfa0b897187d86ed9f7a2419c9bd10a103505",
+    "FIX_AGE_SHOWN_MS": "a176eeb31e601c3877c87c2843a2f584968975269e369d5c86788b4c2f92d2a2",
+    "LIVE_DELAYED_MS": "a176eeb31e601c3877c87c2843a2f584968975269e369d5c86788b4c2f92d2a2",
+    "LIVE_LOST_MS": "39e5b4830d4d9c14db7368a95b65d5463ea3d09520373723430c03a5a453b5df",
+    "RTCM_ARRIVAL_LIVE_SEC": "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+    "RTCM_EPOCH_STALE_FALLBACK_SEC": "e629fa6598d732768f7c726b4b621285f9c3b85303900aa912017db7617d8bdb",
+    "RTCM_EPOCH_WARN_SEC": "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+    "SESSION_CONTEXT_LIMIT": "2c624232cdd221771294dfbb310aca000a0df6ac8b66b696d90ef06fdefb64a3",
+    "SESSION_MAP_LIMIT": "2747b7c718564ba5f066f0523b03e17f6a496b06851333d2d59ab6d863225848",
+    "STORAGE_RESERVE_RATIO": "44896b09365746b5f7167ee4d64988a38f7f4628803cbf86224e74eeb7c69e9d",
+    "TRACKING_LIVE_KEYS": "ae2573a273a4cbfa6285506d736d512d49617ebccfaf26cc314b2e0d6ff5de83",
+    "WHY_ROW_STEP": "79653b2667d8db8092d8949f33224b3a6f8f8fe420f7c306ed1cddb9548c2027",
+    "WHY_STEPS": "b22785a1ddba52d9d3c748cd9e857e3d7b76ea963d4cb1d263a15fc1894f3ae3",
+    "capacityEstimate": "0edc2e099923b77669789a9c3b98c4937ede4f831664dd8ea4e2b4fb978da129",
+    "capacityWarningLevel": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+    "captureDisplayTick": "d1a9144c87d60095e37d0f7dcfec27e35f3852a997c543cacb9ce2a3cdca9016",
+    "captureLockTick": "d1a9144c87d60095e37d0f7dcfec27e35f3852a997c543cacb9ce2a3cdca9016",
+    "captureRun": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "closingSheetFromHistory": "fcbcf165908dd18a9e49f7ff27810176db8e9f63b4352213741664245224f8aa",
+    "feedbackItems": "fe6fc360497c1dce10544c0451b725931cd4353a10164b45ebaeb9431fa05b53",
+    "feedbackRoutePath": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "feedbackStoreSubscription": "bb8ae210fd1e841f6dbda143fcb3d0f451284e35c469903a96b5fffdfdaf894b",
+    "feedbackTimer": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+    "fieldSetupDraft": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "fieldSetupOwner": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "freshnessUptime": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "ignoredSheetPops": "fe6fc360497c1dce10544c0451b725931cd4353a10164b45ebaeb9431fa05b53",
+    "lastChangeClosed": "fcbcf165908dd18a9e49f7ff27810176db8e9f63b4352213741664245224f8aa",
+    "liveAt": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "liveBindings": "161038afa519893050bbedae8ce10509519c7770d9621168a87d8a38f7336c4d",
+    "liveDialogChecks": "d1a9144c87d60095e37d0f7dcfec27e35f3852a997c543cacb9ce2a3cdca9016",
+    "liveFixSeen": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "liveSince": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58",
+    "pendingConfigEdit": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "projectSheetOwner": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "reactivationArchiveId": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "reactivationRun": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "reapplyingSheetNavigation": "fcbcf165908dd18a9e49f7ff27810176db8e9f63b4352213741664245224f8aa",
+    "sessionSurvey": "56c2b1b720847dd98b4c1289c2589185be0232beec29f72ae310a68b3e119b88",
+    "setupHistoryHash": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "setupHistoryPosition": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "sheetNavigation": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+    "staleSinceSeq": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+  },
+  "functions": {
+    "async function trackingAction(": "863e0cdcfd126f5af69c0bac9d0c1b987a931e98eb722220be25e7527742fda2",
+    "async function monitorReactivation(": "24360405253d11d70f752073c16a1a2c2590a01a225a8a1f5e4ca0a2223614c2",
+    "function runReactivation(": "791458bb63f789fa2717bc70804d94912c5d47d38a0b5e17f569a973a0c02fb9",
+    "async function measureActivate(": "7d975ec0637acfaedb323500cf9ac72921ae6e39ed65c3a0cd570c7e125ae7ec",
+    "function measureCaptureObserved(": "dc71049c43304355c0c237599647657dd5fd321aee46d541936508fbabfab9f5",
+    "async function captureAction(": "2b3b70d2f9920c6df32ed228e257c2529738bce78bcbac851f5e241b24a950b1",
+    "function showFeedback(": "7748c93f5bf3292704fcff4be9927caf7f6e806ed9eb1c26d766d7e66d6b900f",
+    "function feedbackUpsert(": "5c5e6b8a8f642b6649ba356e3942ee6904b8a589eaefda3b662e4fd1d62d1eca",
+    "function renderCaptureCountdown(": "1ffeab5273f4edf280c65993c464a836bc7dd6b08fb6800ed98df846a0dcd107",
+    "function capturedPointSpec(": "c20e3d6a2e111a7488f07029146f1725c54ea911144b738d1c3934d0f8844b26"
+  },
+  "accuracy_display_105": {
+    "reason": "Intentional #105 display helpers, unknown values, previous UTC provenance and conservative HTTP-request age; gate hold/approval and commands remain unchanged.",
+    "source_base": "2d937b719d46a7bbb396b25ce926c36f6cf8c67e"
+  }
+}

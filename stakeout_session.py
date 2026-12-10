@@ -42,6 +42,7 @@ import math
 import time
 
 import geo
+from fsutil import _ticks_us as _clock_ticks_us
 from cfg import CONFIG
 
 FAR_M = 50000
@@ -78,11 +79,8 @@ _SIGNATURE_KEYS = _GATE_KEYS + ("stakeout_tolerance_m", "stakeout_fine_radius_m"
 
 
 def _ticks_us():
-    """Microsecond tick counter. CPython has no time.ticks_us, so use the wall clock there."""
-    try:
-        return time.ticks_us()
-    except AttributeError:
-        return int(time.time() * 1000000)
+    # Keep whole-module time replacement usable by session clock tests.
+    return _clock_ticks_us(time)
 
 
 def _is_e8(value):
@@ -491,7 +489,8 @@ class StakeoutSession:
 
         ``fix_view`` is the (fix, quality) pair of web.current_fix_view(now_ms)
         (fix_seq, fix_rev, fix_age_ms, stale, the held accuracy while the GST
-        is pending), ``rtcm`` the NTRIP summary and ``link`` the
+        is pending, the #105 previous_receiver_accuracy that dates it, read
+        only), ``rtcm`` the NTRIP summary and ``link`` the
         web.link_health(now_ms, rtcm) of the same reading, ``stats`` app.stats
         (ntrip_state, access_state). ``fix_stale`` and ``corrections_missing``
         are display reasons of the gate; they never touch the window.
@@ -506,14 +505,28 @@ class StakeoutSession:
         if _is_e8(lat_e8) and _is_e8(lon_e8):
             # The accuracy the live display shows: the fix's own GST, or the
             # held one while this epoch's GST is on its way.
-            accuracy = (fix.get("receiver_accuracy") or
-                        fix.get("pending_gst") and fix.get("held_receiver_accuracy") or {})
+            own = fix.get("receiver_accuracy")
+            held = not own and fix.get("pending_gst") and fix.get("held_receiver_accuracy")
+            accuracy = own or held or {}
+            # Its age (#122, #111 R-18): the epoch's own GST is as old as the fix;
+            # a held one is the #105 previous estimate of the same epoch (None past
+            # GST_GRACE_MS or when the epochs differ).
+            previous = fix.get("previous_receiver_accuracy") or {}
+            if stale:
+                age = None
+            elif own:
+                age = fix.get("fix_age_ms")
+            elif held and held.get("utc") is not None and held.get("utc") == previous.get("utc"):
+                age = previous.get("age_ms")
+            else:
+                age = None
             position = {"lat_e8": lat_e8, "lon_e8": lon_e8, "alt_mm": fix.get("alt_mm"),
                         "qual": fix.get("qual"), "fix_status_text": fix.get("fix_status_text"),
                         "sats": fix.get("sats"), "hdop": fix.get("hdop"),
                         "correction_age_sec": fix.get("correction_age_sec"),
                         "gst_h_sigma_m": accuracy.get("horizontal_sigma_m"),
-                        "gst_v_sigma_m": accuracy.get("altitude_sigma_m")}
+                        "gst_v_sigma_m": accuracy.get("altitude_sigma_m"),
+                        "accuracy_age_ms": age}
         corrections = link["corrections"]
         reasons = list(quality["reasons"])
         if stale:

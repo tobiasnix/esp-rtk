@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
+
 import json
+import hashlib
 import os
 import tempfile
 import unittest
@@ -74,7 +77,7 @@ class TestParallelTrackingTool(unittest.TestCase):
                  "active_line_id": "line-1", "auto_distance_m": 1.0}]
         raw = b"".join((json.dumps(row) + "\n").encode() for row in rows)
         return raw + (json.dumps({"record": "integrity", "records": len(rows),
-            "algorithm": "sha256", "content_sha256": tool.hashlib.sha256(raw).hexdigest()}) + "\n").encode()
+            "algorithm": "sha256", "content_sha256": hashlib.sha256(raw).hexdigest()}) + "\n").encode()
 
     def test_export_requires_matching_integrity_and_point_count(self):
         raw = self.export_fixture()

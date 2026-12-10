@@ -200,33 +200,6 @@ def configured_networks(config):
     return networks
 
 
-def configured_networks_text(networks):
-    return "\n".join(str(entry[0]) for entry in (networks or [])
-                     if isinstance(entry, (list, tuple)) and entry and entry[0])
-
-
-def parse_configured_networks(text, existing):
-    old = {}
-    for entry in existing or []:
-        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-            old[entry[0]] = entry[1]
-    new = []
-    for line in (text or "").split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        if ":" in line:
-            ssid, password = line.split(":", 1)
-            ssid, password = ssid.strip(), password.strip()
-        else:
-            ssid, password = line, old.get(line)
-            if password is None:
-                continue
-        if ssid:
-            new.append([ssid, password])
-    return new
-
-
 def subnet_prefix(ip):
     parts = (ip or "").split(".")
     return ".".join(parts[:3]) + "." if len(parts) == 4 else ""
@@ -350,7 +323,7 @@ def validate_measurement_samples(values):
     if isinstance(value, str) and value == "quality":
         return {"measurement_samples": value}, None
     number = whole_number(value)
-    if number is not None and number in (1, 5, 10):
+    if number is not None and number in MEASUREMENT_SAMPLES_CHOICES:
         return {"measurement_samples": number}, None
     return None, "measurement_samples must be 1, 5, 10 or quality."
 

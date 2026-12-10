@@ -4,8 +4,10 @@
 const ROUTE_CACHE_LIMIT=6;
 const CACHED_VIEWS=new Set(["projects","archive","project"]);
 const routeCache=new Map();
-function cacheGet(route){if(!route||!CACHED_VIEWS.has(route.view)||!routeCache.has(route.path))return null;const entry=routeCache.get(route.path);routeCache.delete(route.path);routeCache.set(route.path,entry);return entry;}
-function cachePut(route,data){if(!route||!CACHED_VIEWS.has(route.view))return null;const entry={data,savedAt:Date.now()};routeCache.delete(route.path);routeCache.set(route.path,entry);while(routeCache.size>ROUTE_CACHE_LIMIT)routeCache.delete(routeCache.keys().next().value);return entry;}
+// A project page is one entry whatever its focus (#113 A1.3, R-83 Q3): projects/:id, …/lines, …/points, …/stakeout, …/import.
+function cacheKey(route){return route.view==="project"?routeHash("project",{id:route.params.id}):route.path;}
+function cacheGet(route){const key=route&&cacheKey(route);if(!route||!CACHED_VIEWS.has(route.view)||!routeCache.has(key))return null;const entry=routeCache.get(key);routeCache.delete(key);routeCache.set(key,entry);return entry;}
+function cachePut(route,data){if(!route||!CACHED_VIEWS.has(route.view))return null;const key=cacheKey(route),entry={data,savedAt:Date.now()};routeCache.delete(key);routeCache.set(key,entry);while(routeCache.size>ROUTE_CACHE_LIMIT)routeCache.delete(routeCache.keys().next().value);return entry;}
 function cacheForget(path){routeCache.delete(path);}
 // Own mutations (E4): with a project id both overviews and that project's page; without one every project page as well.
 function forgetTrackingCache(projectId){cacheForget("projects");cacheForget("archive");if(projectId!==undefined){cacheForget(routeHash("project",{id:projectId}));return;}for(const path of [...routeCache.keys()])if(path.startsWith("projects/"))cacheForget(path);}

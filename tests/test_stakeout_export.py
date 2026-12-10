@@ -7,6 +7,7 @@ The fixture tests/fixtures/stakeout_export_sample.geojson is the export of the
 WP1 sample set in a fixed environment (sample_export); write it again with
 `python3 tests/test_stakeout_export.py --write-fixture`.
 """
+import host_fakes  # noqa: F401 - blocks real serial access in host tests
 import ast
 import asyncio
 import csv
@@ -32,11 +33,11 @@ import stakeout_progress
 import tracking
 import web
 import web_routing
-from test_access_v11 import FakeHttpWriter, FakeReader
-from test_http import _real_open
-from test_stakeout_confirm import CMD, NDJSON, PROGRESS, ReopenFixture
-from test_stakeout_session_http import SET_ID, TID, TRACKING
-from test_stakeout_store import compact, make_package, sample_package
+from http_request_fixtures import FakeHttpWriter, FakeReader
+from http_fixtures import _real_open
+from stakeout_confirm_fixtures import CMD, NDJSON, PROGRESS, ReopenFixture
+from stakeout_session_http_fixtures import SET_ID, TID, TRACKING
+from stakeout_store_fixtures import compact, make_package, sample_package
 
 EXPORT = "/api/stakeout/export"
 STAKEOUT = "/api/stakeout"
@@ -48,12 +49,14 @@ CSV_HEADER = ["tid", "set_id", "part_id", "seq", "gen", "name", "target_longitud
               "actual_latitude", "actual_altitude_msl_m", "actual_quality", "dn_m", "de_m",
               "dist_m", "tolerance_m", "point_id", "fix_quality", "samples",
               "gst_horizontal_sigma_max_m", "horizontal_spread_max_m", "correction_age_sec",
-              "note"]
+              "note", "target_reference_frame", "target_reference_frame_epoch",
+              "actual_reference_frame", "actual_reference_frame_epoch"]
 OBSERVATION_KEYS = {"point_id", "recorded_at", "lat_e8", "lon_e8", "alt_mm", "dn_m", "de_m",
                     "dist_m", "tolerance_m", "accepted", "fix_quality", "samples",
-                    "gst_h_sigma_max_m", "spread_max_m", "correction_age_sec", "note"}
+                    "gst_h_sigma_max_m", "spread_max_m", "correction_age_sec", "note",
+                    "reference_frame", "reference_frame_epoch"}
 PROPERTY_KEYS = {"tid", "set_id", "part_id", "seq", "name", "props", "alt_import", "status",
-                 "mode", "gen", "source", "observation"}
+                 "mode", "gen", "source", "observation", "reference_frame", "reference_frame_epoch"}
 FEATURE = b'"type": "Feature"'
 _PARTS_HEAD = b'"parts": [\n'
 _TARGETS_HEAD = b'\n],\n"targets": [\n'
@@ -274,7 +277,8 @@ class TestExportShape(ExportFixture, unittest.TestCase):
         summary = stored["summary"]
         self.assertEqual(doc["stakeout_sets"], [{
             "set_id": SET_ID, "state": "ok", "imported_at": summary["imported_at"],
-            "source": summary["source"], "parts": file_part_lines(self.path())}])
+            "source": summary["source"], "parts": file_part_lines(self.path()),
+            "reference_frame": None, "reference_frame_epoch": None}])
         self.assertEqual(doc["stakeout_sets"][0]["parts"], stored["parts"])
         for feature, target in zip(doc["features"], stored["targets"]):
             with self.subTest(tid=target["tid"]):
@@ -369,7 +373,9 @@ class TestExportShape(ExportFixture, unittest.TestCase):
                     "gst_h_sigma_max_m": observation["gst_h_sigma_max_m"],
                     "spread_max_m": observation["spread_max_m"],
                     "correction_age_sec": observation["correction_age_sec"],
-                    "note": point["note"]})
+                    "note": point["note"],
+                    "reference_frame": measurement.get("reference_frame"),
+                    "reference_frame_epoch": measurement.get("reference_frame_epoch")})
         # The old point of the reopened target is history, not its observation.
         self.assertIn(old["point_id"], points)
 
@@ -384,7 +390,8 @@ class TestExportShape(ExportFixture, unittest.TestCase):
             "lon_e8": 1000000123, "alt_mm": 412345, "dn_m": -0.012, "de_m": 0.034,
             "dist_m": 0.036, "tolerance_m": None, "accepted": False, "fix_quality": 4,
             "samples": 5, "gst_h_sigma_max_m": 0.011, "spread_max_m": 0.008,
-            "correction_age_sec": 1.0, "note": "found"})
+            "correction_age_sec": 1.0, "note": "found",
+            "reference_frame": None, "reference_frame_epoch": None})
         self.assertIsNone(module.observation(None))
 
     def test_set_filter(self):
@@ -511,7 +518,8 @@ class TestExportShape(ExportFixture, unittest.TestCase):
         doc = self.geojson()
         damaged, = [item for item in doc["stakeout_sets"] if item["set_id"] == SET_ID]
         self.assertEqual(damaged, {"set_id": SET_ID, "state": "damaged", "source": None,
-                                   "imported_at": None, "parts": []})
+                                   "imported_at": None, "parts": [],
+                                   "reference_frame": None, "reference_frame_epoch": None})
         self.assertEqual(set(feature["properties"]["set_id"] for feature in doc["features"]),
                          {second})
         self.assertEqual(len(self.table()), 4)
@@ -610,9 +618,9 @@ class TestExportSnapshot(ExportFixture, unittest.TestCase):
         status, compacted = answers["compacted"]
         self.assertEqual(status, 200)
         states = dict((row[0], row) for row in json.loads(compacted)["states"])
-        self.assertEqual(states[five], [five, "open", 1, None, None])
-        self.assertEqual(states[seven], [seven, "open", 1, None, None])
-        self.assertEqual(states[nine], [nine, "skipped", 0, None, None])
+        self.assertEqual(states[five], [five, "open", 1, None, None, None, None, None])
+        self.assertEqual(states[seven], [seven, "open", 1, None, None, None, None, None])
+        self.assertEqual(states[nine], [nine, "skipped", 0, None, None, None, None, None])
         status, after = answers["after"]
         self.assertEqual((status, json.loads(after)["floors"], json.loads(after)["states"]),
                          (200, {SET_ID: 2}, []))
@@ -643,7 +651,7 @@ class TestExportSnapshot(ExportFixture, unittest.TestCase):
         data, at_stop, undone = self.gated(EXPORT + "?format=csv", during, marker=b"\r\n")
         self.assertEqual(undone[0], 200, undone)
         self.assertNotIn(TID.encode(), at_stop)
-        self.assertEqual(self.row(), [TID, "open", 1, None, None])
+        self.assertEqual(self.row(), [TID, "open", 1, None, None, None, None, None])
         table = list(csv.reader(io.StringIO(self.body(data).decode(), newline="")))
         row = self.rows(table)[TID]
         self.assertEqual((row["status"], row["mode"], row["gen"], row["point_id"]),
@@ -658,7 +666,8 @@ class TestExportSnapshot(ExportFixture, unittest.TestCase):
         data, _at_stop, confirmed = self.gated(EXPORT, during)
         self.assertEqual(confirmed[0], 200, confirmed)
         self.assertEqual(self.row(), [TID, "confirmed", 0, "manual",
-                                      confirmed[1]["point_id"]])
+                                      confirmed[1]["point_id"], confirmed[1]["dist_m"],
+                                      confirmed[1]["dn_m"], confirmed[1]["de_m"]])
         properties = self.by_tid(decimals(self.body(data)))[TID]["properties"]
         self.assertEqual((properties["status"], properties["observation"]), ("open", None))
 
@@ -890,3 +899,46 @@ if __name__ == "__main__":
         write_fixture()
     else:
         unittest.main()
+
+
+class TestFrameAndNullObservationExport(ExportFixture, unittest.TestCase):
+    def test_per_set_export_carries_target_and_independent_observation_frames(self):
+        package = dict(make_package(project_id=self.pid, offset=71, targets=2),
+                       reference_frame="Target-Frame", reference_frame_epoch="2020.0")
+        status, imported = self.import_(package)
+        self.assertEqual(status, 200, imported)
+        set_id = imported["set_id"]
+        tid = set_id + "/1/1"
+        self.found(tid)
+        point, = self.points(tid)
+        # Synthetic committed observation deliberately differs from its target.
+        point["measurement"].update(reference_frame="Measured-Frame", reference_frame_epoch="2021.5")
+        doc = self.geojson(set_id=set_id)
+        self.assertEqual(len(doc["features"]), 2)
+        self.assertEqual(doc["stakeout_sets"][0]["reference_frame"], "Target-Frame")
+        first, second = [feature["properties"] for feature in doc["features"]]
+        self.assertEqual(first["reference_frame"], "Target-Frame")
+        self.assertEqual(first["observation"]["reference_frame"], "Measured-Frame")
+        self.assertEqual(first["observation"]["reference_frame_epoch"], "2021.5")
+        self.assertIsNone(second["observation"])
+        rows = self.rows(self.table(set_id=set_id))
+        self.assertEqual(rows[tid]["target_reference_frame"], "Target-Frame")
+        self.assertEqual(rows[tid]["target_reference_frame_epoch"], "2020.0")
+        self.assertEqual(rows[tid]["actual_reference_frame"], "Measured-Frame")
+        self.assertEqual(rows[set_id + "/1/2"]["actual_reference_frame"], "")
+        # An export snapshot retains the null-position completion across reopen.
+        self.assertEqual(self.confirm_target("manual", set_id + "/1/2", record_position=False)[0], 200)
+        self.assertEqual(self.geojson(set_id=set_id)["features"][1]["properties"]["observation"], None)
+
+    def test_manual_without_position_has_null_observation_and_empty_deviations(self):
+        status, answer = self.confirm_target("manual", record_position=False)
+        self.assertEqual(status, 200, answer)
+        self.restart()
+        feature = self.by_tid(self.geojson(set_id=SET_ID))[TID]["properties"]
+        self.assertEqual((feature["status"], feature["mode"], feature["observation"]),
+                         ("confirmed", "manual", None))
+        row = self.rows(self.table(set_id=SET_ID))[TID]
+        for key in ("actual_longitude", "actual_latitude", "dn_m", "de_m", "dist_m",
+                    "point_id", "actual_reference_frame", "actual_reference_frame_epoch"):
+            self.assertEqual(row[key], "", key)
+        self.assertEqual(row["status"], "confirmed")

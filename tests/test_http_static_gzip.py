@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import gzip
+
+from support import FakeStreamWriter as ResponseWriter
 import os
 import tempfile
 import unittest
@@ -7,21 +9,6 @@ import unittest
 from support import web, REPO
 
 
-class Writer:
-    def __init__(self):
-        self.data = bytearray()
-
-    def write(self, d):
-        self.data += d
-
-    async def drain(self):
-        pass
-
-    def close(self):
-        pass
-
-    async def wait_closed(self):
-        pass
 
 
 class TestStaticGzip(unittest.IsolatedAsyncioTestCase):
@@ -39,7 +26,7 @@ class TestStaticGzip(unittest.IsolatedAsyncioTestCase):
             fh.write(self.packed)
 
     async def send(self, accept, method="GET"):
-        w = Writer()
+        w = ResponseWriter()
         await web._http_send_file(w, "x.js", "application/javascript", method, accept)
         head, body = bytes(w.data).split(b"\r\n\r\n", 1)
         return head.split(b"\r\n"), body
@@ -70,7 +57,7 @@ class TestStaticGzip(unittest.IsolatedAsyncioTestCase):
 
     def test_i18n_route_serves_the_precompressed_copy(self):
         os.chdir(REPO)
-        from test_access_v11 import http_request
+        from http_request_fixtures import http_request
         head, _, body = http_request(
             b"GET /i18n.js?v=15.9.1 HTTP/1.1\r\nHost: 192.168.4.1\r\n"
             b"Accept-Encoding: gzip, deflate, br\r\n\r\n").partition(b"\r\n\r\n")

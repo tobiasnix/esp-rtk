@@ -1,0 +1,53 @@
+{
+ "_comment": "#119 plan table (Gemeinsame Namen): [EN, DE] per key and the task that introduces it.",
+ "1.2": {
+  "ntrip.section_wifi": [
+   "WI-FI · INTERNET FOR CORRECTIONS",
+   "WLAN · INTERNET FÜR KORREKTUREN"
+  ],
+  "ntrip.section_caster": [
+   "NTRIP · CORRECTION SOURCE",
+   "NTRIP · KORREKTURQUELLE"
+  ],
+  "ntrip.networks_placeholder": [
+   "Name:Password · one line per network",
+   "Name:Passwort · eine Zeile je Netz"
+  ],
+  "ntrip.networks_help": [
+   "Order = order of attempts; a name alone keeps its saved password.",
+   "Reihenfolge = Versuchsreihenfolge; nur der Name behält das gespeicherte Passwort."
+  ],
+  "ntrip.networks_more": [
+   "More about further networks",
+   "Mehr zu weiteren Netzen"
+  ],
+  "ntrip.hotspot": [
+   "If the device finds no Wi-Fi network, it opens its own hotspot; that can take a moment while it still tries to connect. Name and password are on the label.",
+   "Findet das Gerät kein WLAN, öffnet es seinen eigenen Hotspot; das kann einen Moment dauern, solange es noch zu verbinden versucht. Name und Passwort stehen auf dem Etikett."
+  ],
+  "ntrip.hotspot_ap": [
+   "You are using the device's own hotspot. It can drop for a moment while the device tries to join a Wi-Fi network.",
+   "Du nutzt den Hotspot des Geräts. Er kann kurz ausfallen, während das Gerät ein WLAN zu erreichen versucht."
+  ]
+ },
+ "1.3": {
+  "ntrip.fallback": [
+   "Fallback caster",
+   "Ersatz-Caster"
+  ],
+  "ntrip.fallback_empty": [
+   "not set up (optional)",
+   "nicht eingerichtet (optional)"
+  ]
+ },
+ "2.2": {
+  "ntrip.progress": [
+   "SAVING AND CONNECTING",
+   "SPEICHERN UND VERBINDEN"
+  ],
+  "ntrip.dock_fallback": [
+   "Without a complete valid epoch in that time the device returns to {endpoint}.",
+   "Ohne vollständige gültige Epoche in dieser Zeit kehrt das Gerät zu {endpoint} zurück."
+  ]
+ }
+}

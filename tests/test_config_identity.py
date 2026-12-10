@@ -5,101 +5,32 @@ cfg.BOOT_ID is random per boot (RAM only); the configuration result carries the
 boot that wrote it and the apply id of the request it belongs to. A final record
 inherits the apply id only from the `pending` record it replaces.
 """
+
+from config_identity_fixtures import (
+    APPLY_ID,
+    DISPATCHER_LINES,
+    _IdentityCase,
+    eio_for
+)
 import asyncio
-import errno
 import inspect
 import json
 import os
 import re
-import tempfile
 import unittest
 from unittest import mock
 
 from support import cfg, state, web
 import cfg_factory
 import cfg_store
-from test_access_v11 import FakeHttpWriter
+from http_request_fixtures import FakeHttpWriter
 
 
-APPLY_ID = "0123456789abcdef"
 # Measured at the #23c base (Task 0); the dispatcher stays as it is.
-DISPATCHER_LINES = 277
 
 
-def eio_for(real, path):
-    """A stand-in for os.remove/os.rename that fails with EIO for one source path."""
-    def call(source, *args):
-        if source == path:
-            raise OSError(errno.EIO, "EIO")
-        return real(source, *args)
-    return call
 
 
-class _IdentityCase(unittest.TestCase):
-    """A device with Wi-Fi "Old" in a temporary directory (as TestTransactionalConfiguration)."""
-
-    def setUp(self):
-        self.cwd = os.getcwd()
-        self.tmp = tempfile.mkdtemp(prefix="esp-rtk-23c-")
-        os.chdir(self.tmp)
-        self.saved = dict(cfg.CONFIG)
-        self.saved_access_state = state.app.stats.get("access_state")
-        state.app.stats["access_state"] = "ONLINE"
-        cfg._ROLLBACK_OPEN, cfg._ROLLBACK_CODE, cfg._STAGING_UNRECOVERED = False, None, False
-        cfg._STAGING_LOG.reset()
-        cfg._CONFIG_FILE_PROTECTED = False
-        cfg.discard_staged_config()
-        cfg.CONFIG["wifi_ssid"] = "Old"
-        cfg.CONFIG["wifi_pass"] = "legacy-password"
-        cfg.save_config()
-        self.boot = None
-
-    def tearDown(self):
-        cfg.CONFIG.clear()
-        cfg.CONFIG.update(self.saved)
-        cfg._ROLLBACK_OPEN, cfg._ROLLBACK_CODE, cfg._STAGING_UNRECOVERED = False, None, False
-        cfg.set_task_reloader(None)
-        cfg.discard_staged_config()
-        state.app.stats["access_state"] = self.saved_access_state
-        cfg._CONFIG_FILE_PROTECTED = False
-        del cfg.CONFIG_WARNINGS[:]
-        os.chdir(self.cwd)
-
-    def write_json(self, path, data):
-        with open(path, "w") as fh:
-            json.dump(data, fh)
-
-    def result_file(self):
-        with open(cfg.CONFIG_RESULT_FILE) as fh:
-            return json.load(fh)
-
-    def restart(self, boot_id):
-        """Simulate a new boot with boot_id: a patched BOOT_ID, then load_config()."""
-        if self.boot is None:
-            self.addCleanup(lambda: self.boot.stop())
-        else:
-            self.boot.stop()
-        self.boot = mock.patch.object(cfg, "BOOT_ID", boot_id)
-        self.boot.start()
-        cfg.load_config()
-
-    def armed(self):
-        """Staged wifi_ssid "New" applied with APPLY_ID, then a restart into boot feedbeef."""
-        cfg.stage_config({"wifi_ssid": "New"})
-        self.assertTrue(cfg.apply_staged_config(apply_id=APPLY_ID))
-        self.restart("feedbeef")
-
-    def call(self, handler, path, method="POST", query="", body=b""):
-        """(status, body) of one request; the restart is mocked and never scheduled."""
-        writer = FakeHttpWriter()
-        with mock.patch.object(web, "_admin_allowed", return_value=True), \
-                mock.patch.object(web, "do_soft_reboot_deferred", mock.Mock(return_value="reboot")), \
-                mock.patch.object(web.asyncio, "create_task") as create_task, \
-                mock.patch.object(web.app, "reevaluate_gate"):
-            asyncio.run(handler(writer, path, method, query, body, False, {}))
-        self.create_task = create_task
-        head, _sep, answer = bytes(writer.data).partition(b"\r\n\r\n")
-        return int(head.split(b" ", 2)[1]), json.loads(answer)
 
 
 class TestBootAndApplyIdentity(_IdentityCase):
@@ -328,7 +259,7 @@ class TestIdentityFailurePaths(_IdentityCase):
         os.remove(cfg.CONFIG_RESULT_FILE)
         self.write_json(cfg.CONFIG_RESULT_FILE + ".tmp", record)
         self.assertEqual(cfg.config_result_read(), record)
-        self.assertEqual(web.config_result_for_clients(), record)
+        self.assertEqual(web.config_result_for_clients(), dict(record, open_change=True))
         self.assertFalse(os.path.exists(cfg.CONFIG_RESULT_FILE + ".tmp"))
         self.assertEqual(self.result_file(), record)
 
@@ -356,7 +287,7 @@ class TestIdentityFailurePaths(_IdentityCase):
         rename = eio_for(cfg_store.os.rename, cfg.CONFIG_RESULT_FILE + ".tmp")
         with mock.patch.object(cfg_store.os, "rename", side_effect=rename):
             self.assertEqual(cfg.config_result_read(), record)
-            self.assertEqual(web.config_result_for_clients(), record)
+            self.assertEqual(web.config_result_for_clients(), dict(record, open_change=True))
         self.assertFalse(os.path.exists(cfg.CONFIG_RESULT_FILE))
 
     def test_unreadable_result_carries_no_identity(self):
@@ -367,7 +298,7 @@ class TestIdentityFailurePaths(_IdentityCase):
         self.assertEqual(web.config_result_for_clients(),
                          {"schema_version": 2, "status": "pending",
                           "details": {"code": "result_unreadable"},
-                          "boot_id": None, "apply_id": None})
+                          "boot_id": None, "apply_id": None, "open_change": True})
         self.assertIs(cfg.commit_pending_config("New"), False)
         with open(cfg.CONFIG_RESULT_FILE, "rb") as fh:
             self.assertEqual(fh.read(), b"{")            # nothing new was written

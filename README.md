@@ -7,7 +7,7 @@ Bluetooth LE or TCP. Projects, lines, and asset points are stored on the device
 itself and can be exported as GeoJSON, CSV, or a backup file, and target sets
 imported from GeoJSON can be staked out in the field.
 
-Current firmware: **V16.0.0**
+Current firmware: **V17.0.0**
 
 A short German quick guide for device users is in
 [README.de.md](README.de.md). All technical documentation is English.
@@ -110,12 +110,13 @@ native ESP32-S3 USB port is used for development and upload.
 3. Copy the firmware files to the board over the serial port:
 
    ```sh
-   python3 push.py . /dev/ttyACM0 --skip-unchanged
+   python3 push.py . /dev/ttyACM0
    ```
 
 `push.py` transfers only the files on its allowlist, verifies every written
-file by SHA-256, and restarts the board at the end. `--skip-unchanged` skips
-files whose checksum on the board already matches.
+file by SHA-256, skips files whose checksum already matches, and restarts the
+board at the end. A serial port is required; pass `auto` explicitly to request
+discovery. `--skip-unchanged` is deprecated and warns for one release.
 
 ## Quick start
 
@@ -126,8 +127,7 @@ files whose checksum on the board already matches.
    `RTK-A1B2C3-SETUP`, and the portal answers at `http://192.168.4.1/`.
 3. The captive portal opens the field app; log in with the device code from
    the label. If the phone's captive-portal window cannot run the field app,
-   open `http://192.168.4.1/` in the browser, or use the basic setup page
-   `http://192.168.4.1/setup`.
+   open `http://192.168.4.1/` in the browser with JavaScript enabled.
 4. Under **Device -> Connections** configure Wi-Fi and NTRIP, check the changes,
    and save.
 5. Under **Measure -> Field setup** set the antenna height and the reference
@@ -219,8 +219,14 @@ remaining limits are listed in [Known limitations](docs/known-limitations.md).
 
 ### Stakeout
 
-Open a project and then **Stakeout**, below the project map or with the button
-on the map. Import a GeoJSON file: the browser checks it and shows a preview in
+After measuring, switch to **Stake out** and choose **Use measured points as
+targets**. This copies saved object points from the active project and starts
+guidance to the first open target. The original measurements stay unchanged.
+The same action is available on the project's **Stakeout** tab. Line vertices
+and stakeout checks are not copied.
+
+For external targets, choose **Import GeoJSON** on the project's **Stakeout**
+tab. The browser checks the file and shows a preview in
 which you choose the parts and vertices to stake out; only the chosen targets
 are sent, and the device checks the package again (up to 4 sets per project,
 500 targets per set, 128 KiB per import). Guidance needs the project to be
@@ -274,12 +280,10 @@ The interface contract for integrators is in
 - **Bluetooth does not connect:** delete the existing pairing on the phone and
   pair again with the BLE passkey.
 - **Factory reset:** hold **BOOT for ten seconds**. Wi-Fi and NTRIP
-  credentials, the legacy tokens, and the BLE bonds are deleted, and the TCP
-  stream token is rotated. **The point store and archived projects are not
-  removed by a factory reset** — delete projects in the portal before handing
-  a device on (see [Known limitations](docs/known-limitations.md)). The
-  device identity, and therefore the device name, hostname, and device code,
-  is retained.
+  credentials and the BLE bonds are deleted, and the TCP
+  stream token is rotated. Survey points, archived projects, imported stakeout
+  sets, and field-diagnostics recordings are removed. The device identity,
+  access-point password, device name, hostname, and device code are retained.
 
 Backups contain Wi-Fi and NTRIP credentials in clear text. They do not belong
 in public storage or in support tickets.
@@ -324,26 +328,28 @@ Contribution rules, the commit conventions, and the review checklist are in
 
 ## Related projects
 
-Other open projects work on neighbouring problems and may fit better,
-depending on the goal. ESP-RTK is not affiliated with any of them.
+These projects cover surveying, receiver control, and correction transport.
+ESP-RTK is not affiliated with any of them. Hardware requirements and licences
+vary; sharing NTRIP or NMEA support does not make firmware interchangeable.
 
-- [esp32-gps](https://github.com/mrichar1/esp32-gps): MicroPython on an
-  ESP32 with a Quectel LC29H, like ESP-RTK, but configured through a config
-  file instead of a web portal. It focuses on forwarding data: NTRIP client,
-  server, and caster, BLE output, ESP-Now links between devices, and a remote
-  shell. A good fit for a headless base station or a correction relay.
-- [SparkFun RTK Everywhere](https://github.com/sparkfun/SparkFun_RTK_Everywhere_Firmware):
-  ESP32 firmware for SparkFun's ready-made RTK devices with multi-band
-  receivers, base and rover modes, and output over Bluetooth, Wi-Fi, and
-  Ethernet.
-- [ESP32-XBee](https://github.com/nebkat/esp32-xbee): ESP-IDF firmware for
-  ESP32 boards in XBee form factor, such as the ArduSimple Wi-Fi NTRIP Master.
-  It bridges a receiver's UART over Wi-Fi with NTRIP client, server, and
-  caster modes and TCP/UDP sockets, configured through a web interface.
-- [ESPrtk](https://esprtk.com/): a commercial ESP32 board and firmware that
-  links RTK receivers from u-blox, Navspark, and others over NTRIP, MQTT,
-  Wi-Fi, LoRa, and Bluetooth. Despite the similar name, it is a separate
-  project.
+Sources were checked on **2026-11-02**, against the ESP-RTK V16.0.1
+functionality documented in this checkout. External features below are
+documented by their projects, rather than tested here.
+
+| Project | What it provides | Main difference from ESP-RTK |
+|---|---|---|
+| [esp32-gps](https://github.com/mrichar1/esp32-gps) | MicroPython, ESP32 and LC29H; NTRIP client/server/caster, BLE, ESP-NOW, remote shell. | Focuses on forwarding data and running a base or relay; configured through files or a shell rather than a survey portal. |
+| [SparkFun RTK Everywhere](https://github.com/sparkfun/SparkFun_RTK_Everywhere_Firmware) | Firmware for SparkFun RTK hardware; base/rover operation, multiple receiver families, browser configuration, logging and correction services. | More receiver and connection options, with model-dependent Ethernet, LTE and tilt compensation; surveying commonly uses an external GIS app. |
+| [ESP32-XBee](https://github.com/nebkat/esp32-xbee) | ESP-IDF UART/Wi-Fi bridge with a web interface, NTRIP client/server/caster and TCP/UDP. | A configurable transport bridge for the ArduSimple WiFi NTRIP Master and adaptable ESP32 boards; a project and stakeout workflow is not documented. |
+| [ESPrtk](https://esprtk.com/) | Commercial 3.x firmware for the original ESP32: NTRIP client/base/caster, MQTT, Wi-Fi/LoRa links, Bluetooth, optional Ethernet/cellular and SD logging. | Broader transport and receiver-control functions; our project and stakeout workflow is not documented there. ESP32-S3 and LC29H support is unverified. ESPrtk-BT 4.x is a separate product for data bridging. |
+| [RTKino](https://github.com/flyingsurveyor/RTKino) | ESP32-S3/ZED-F9P firmware with web surveying, quality gates, stakeout, BLE, GeoJSON/CSV, base mode and raw UBX logging. | The closest device-level feature peer; uses C++ and a different receiver, and also offers OLED/encoder operation and SD logging. |
+| [RTK-with-LC29H](https://github.com/krulkip/RTK-with-LC29H) | ESP32/LC29H(EA) Arduino sketches for phone/Bluetooth operation, base upload to two casters and ESP-NOW. | A collection of receiver and transport examples; LoRa is described as future work, and an integrated survey portal is not documented. |
+| [lc29h](https://github.com/phryniszak/lc29h) | Browser application for LC29H(BS/DA), Web Serial/WebUSB, RTCM over WebRTC, and NMEA/GPX recording. | Runs the base/rover link through compatible browsers and USB connections instead of ESP32 firmware. |
+| [GNSS RTK Planner](https://github.com/karolew/GNSS_RTK_Planner) | MicroPython ESP32/PX1122R rover plus a web service for drawing and following routes. | Explicit proof of concept for navigation and remote rover control; different receiver and workflow from survey capture and stakeout. |
+| [RTKBase](https://github.com/Stefal/rtkbase) | Linux base-station software with a web interface, NTRIP/RTCM distribution, raw logging and RINEX conversion. | Complements a rover with its own correction source; runs on a Raspberry Pi or similar computer. |
+| [RilievoPY](https://github.com/flyingsurveyor/rilievopy) | Python web surveying and RTKLIB-based PPK on Android/Termux or Raspberry Pi; quality gates, stakeout and GIS/CAD exports. | A separate application designed around RTKino, with more processing tools; ESP-RTK integration has not been verified. |
+| [LC29H GNSS Library](https://github.com/bnorth12/LC29H_GNSS-Library) | Arduino library for LC29H variants, receiver configuration, UART handling and base/rover/BLE examples. | A receiver-control building block and technical reference; an integrated field application is not documented. |
+| [LC29HEA Rover Webpage](https://github.com/andreadebortoli01/RTK_ESP_LC29HEA_Rover_Webpage) | Small ESP32/C++ rover with NTRIP, GGA upload, NMEA logging, web map, JSON API and IMU data. | Similar receiver and dashboard concept, but project management and stakeout are not documented; no licence file was identified. |
 
 ## License
 

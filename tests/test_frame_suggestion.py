@@ -14,10 +14,10 @@ from unittest import mock
 
 from support import cfg, net, state, web
 from field_diagnostics import FieldRecorder
-from test_live_snapshot import FakeWriter, contract_env, response_body
-from test_rtcm import msm_epoch
-from test_rtcm_service_crs import crs_1300, crs_1302, todays_caster_stream
-import test_ntrip_flow
+from live_snapshot_fixtures import FakeWriter, contract_env, response_body
+from fakes import msm_epoch
+from rtcm_service_crs_fixtures import crs_1300, crs_1302, todays_caster_stream
+import ntrip_flow_fixtures as test_ntrip_flow
 
 ETRS89_2010 = crs_1300("ETRS89", 11000)
 SUGGESTED = {"reference_frame": "ETRS89", "reference_frame_epoch": "2010.0"}
@@ -201,10 +201,10 @@ class TestSuggestionFollowsTheStream(unittest.IsolatedAsyncioTestCase):
     """The real NTRIP loop and #23b reload: a suggestion never outlives its stream."""
 
     # The scripted caster of TestNtripFlow and its helpers, without running its tests twice.
-    run_caster = test_ntrip_flow.TestNtripFlow.run_caster
-    end_events = test_ntrip_flow.TestNtripFlow.end_events
-    backoff_delays = test_ntrip_flow.TestNtripFlow.backoff_delays
-    hosts = test_ntrip_flow.TestNtripFlow.hosts
+    run_caster = test_ntrip_flow.NtripFlowFixture.run_caster
+    end_events = test_ntrip_flow.NtripFlowFixture.end_events
+    backoff_delays = test_ntrip_flow.NtripFlowFixture.backoff_delays
+    hosts = test_ntrip_flow.NtripFlowFixture.hosts
 
     def view(self):
         with mock.patch.dict(web._instances, {"ntrip": self.client}, clear=True):

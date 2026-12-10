@@ -426,6 +426,8 @@ class FrameAssignmentMixin:
                 "vertices": scan["vertices"], "points": scan["point_count"],
                 "lines": scan["line_counts"], "more_lines": scan["more_lines"],
                 "other_unknown": scan["other_unknown"], "assignment": summary,
+                "recorded_frame_count": (sum(scan["frames"].values()) -
+                                         scan["total"] - scan["other_unknown"]),
                 "scope_token": scan["token"]}
 
     # Assign a frame to the RTK points without one that the preview showed
