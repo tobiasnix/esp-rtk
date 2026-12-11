@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Single cache-busting version for every browser asset."""
 
-ASSET_VERSION = "17.0.0"
+ASSET_VERSION = "17.1.0"
 
 
 def version_html(value):

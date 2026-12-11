@@ -86,6 +86,7 @@ STATIC_ASSETS = {
     "/fonts/fira-code-600.woff2": ("fonts/fira-code-600.woff2", "font/woff2"),
     "/changelog.txt": ("changelog.txt", "text/plain; charset=utf-8"),
     "/i18n.js": ("i18n.js", "application/javascript; charset=utf-8"),
+    "/i18n-pl.json": ("i18n-pl.json", "application/json; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/qr.js": ("qr.js", "application/javascript; charset=utf-8"),
@@ -1201,16 +1202,9 @@ def board_metrics(fresh=False):
     }
     if (fresh or _BOARD_SLOW_AT is None or
             time.ticks_diff(now, _BOARD_SLOW_AT) >= 60000):
-        slow = {"flash_bytes": None, "fs_total_bytes": None,
-                "fs_free_bytes": None, "idf_heap_free_bytes": None,
+        slow = {"flash_bytes": None, "idf_heap_free_bytes": None,
                 "idf_heap_largest_block_bytes": None,
                 "idf_heap_minimum_free_bytes": None}
-        step = time.ticks_ms()
-        stat = _still(os.statvfs, "/")
-        note_storage_step("board_statvfs", step)
-        if stat:
-            slow["fs_total_bytes"] = stat[0] * stat[2]
-            slow["fs_free_bytes"] = stat[0] * stat[3]
         try:
             import esp
             slow["flash_bytes"] = _still(esp.flash_size)
@@ -1249,6 +1243,17 @@ def board_metrics(fresh=False):
         _BOARD_RADIO_CACHE, _BOARD_RADIO_AT = radio, now
     values.update(_BOARD_SLOW_CACHE)
     values.update(_BOARD_RADIO_CACHE)
+    # A full LittleFS traversal can block the device for over a second. Only
+    # an explicit diagnostic probe may request one, never live or status data.
+    total, free = tracker.cached_flash_space()
+    if fresh:
+        step = time.ticks_ms()
+        stat = _still(os.statvfs, "/")
+        note_storage_step("board_statvfs", step)
+        if stat:
+            total, free = stat[0] * stat[2], stat[0] * stat[3]
+    values["fs_total_bytes"] = total
+    values["fs_free_bytes"] = free
 
     return values
 

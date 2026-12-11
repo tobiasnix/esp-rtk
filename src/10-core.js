@@ -5,14 +5,14 @@ const trText=(key,fallback,values)=>tr(key,fallback).replace(/\{(\w+)\}/g,(match
 // Z1d: the build drops the English fallbacks, so a missing i18n.js shows keys; say why in the persistent shell slot.
 if(!globalThis.RtkI18n){const n=$("i18n-missing");if(n)n.hidden=false;}
 const V2_DE=globalThis.RtkI18n&&RtkI18n.v2de||{};
-function localText(value){const source=value==null?"":String(value);return globalThis.RtkI18n&&RtkI18n.getLanguage()==="de"&&V2_DE[source]||source;}
+function localText(value){const source=value==null?"":String(value),i18n=globalThis.RtkI18n;return i18n&&(i18n.local?i18n.local(source):i18n.getLanguage()==="de"&&V2_DE[source])||source;}
 const text=value=>document.createTextNode(localText(value));
 // User data (names, notes, SSIDs, log lines) is shown verbatim: never run it through the dictionary.
 const raw=value=>document.createTextNode(value==null?"":String(value));
 function h(tag,attrs,...children){const node=document.createElement(tag);Object.entries(attrs||{}).forEach(([key,value])=>{if(value==null||(value===false&&!key.startsWith("aria-")))return;if(key==="class")node.className=value;else if(key==="text")node.textContent=localText(value);else if(key==="textRaw")node.textContent=value==null?"":String(value);else if(key.startsWith("on"))node.addEventListener(key.slice(2),value);else if(key in node&&key!=="form")node[key]=value;else node.setAttribute(key,value===true&&!key.startsWith("aria-")?"":String(value));});children.flat(Infinity).forEach(child=>node.append(child instanceof Node?child:text(child)));return node;}
 const replace=(target,...children)=>target.replaceChildren(...children.flat(Infinity));
 // Measurement numbers follow the language (decimal mark); one formatter per language and digit count.
-const fmt=((cache)=>(value,digits=2)=>{if(value==null)return"—";const locale=globalThis.RtkI18n&&RtkI18n.getLanguage()==="de"?"de-DE":"en-US",key=locale+digits;return(cache[key]||(cache[key]=new Intl.NumberFormat(locale,{minimumFractionDigits:digits,maximumFractionDigits:digits,useGrouping:false}))).format(Number(value));})({});
+const fmt=((cache)=>(value,digits=2)=>{if(value==null)return"—";const i18n=globalThis.RtkI18n,locale=i18n&&i18n.locale?i18n.locale():i18n&&i18n.getLanguage()==="de"?"de-DE":"en-US",key=locale+digits;return(cache[key]||(cache[key]=new Intl.NumberFormat(locale,{minimumFractionDigits:digits,maximumFractionDigits:digits,useGrouping:false}))).format(Number(value));})({});
 // D9: relative age of a live value only (lists and details show absolute dates); invalid input -> "".
 const formatAge=ms=>{if(!(Number.isFinite(ms)&&ms>=0))return"";const s=Math.floor(ms/1000),i=s<60?0:s<3600?1:2;return trText(["format.age_s","format.age_min","format.age_h"][i],["{n} s ago","{n} min ago","{n} h ago"][i],{n:Math.floor(s/[1,60,3600][i])});};
 // D12 note of a held live value (contract R-7 with the kit): pure, never empty.
@@ -21,7 +21,7 @@ function heldValueAge(ageMs,{pendingGst=false}={}){return pendingGst?tr("format.
 function deviceDateText(sec2000){if(!(Number.isFinite(sec2000)&&sec2000>0))return"—";const date=new Date((sec2000+946684800)*1e3);return globalThis.RtkI18n?RtkI18n.formatDate(date):[date.getFullYear(),date.getMonth()+1,date.getDate()].map(n=>String(n).padStart(2,"0")).join("-");}
 // Decimal mark for an exact, preformatted number text (e8Text, mmText, gate limits); never for versions, IPs or dates.
 // Empty, NaN or Infinity texts show the placeholder.
-const decimalText=text=>{const value=text==null?"":String(text);return!value||/NaN|Infinity/.test(value)?"—":globalThis.RtkI18n&&RtkI18n.getLanguage()==="de"?value.replace(/(\d)\.(?=\d)/g,"$1,"):value;};
+const decimalText=text=>{const value=text==null?"":String(text);return!value||/NaN|Infinity/.test(value)?"—":globalThis.RtkI18n&&RtkI18n.getLanguage()!=="en"?value.replace(/(\d)\.(?=\d)/g,"$1,"):value;};
 function e8Text(value){const negative=value<0,digits=String(Math.abs(value)).padStart(9,"0");return`${negative?"-":""}${digits.slice(0,-8)}.${digits.slice(-8)}`;}
 function coordText(e8,degrees){return Number.isSafeInteger(e8)?e8Text(e8):Number(degrees).toFixed(7);}
 function coordToDeg(c){return[c[0]/1e8,c[1]/1e8,c[2]/1000];}
@@ -42,7 +42,7 @@ function routeStartupLabel(live){
 }
 const duration=value=>{let seconds=Math.max(0,Math.floor(Number(value)||0)),hours=Math.floor(seconds/3600);seconds%=3600;const minutes=Math.floor(seconds/60);return hours?`${hours} h ${minutes} min`:`${minutes} min ${seconds%60} s`;};
 const formatClock=value=>{const seconds=Math.max(0,Math.floor(Number(value)||0)),minutes=Math.floor(seconds/60);return`${String(minutes).padStart(2,"0")}:${String(seconds%60).padStart(2,"0")}`;};
-const quantity=(count,one,many)=>`${count} ${localText(Number(count)===1?one:many)}`;
+const quantity=(count,one,many)=>`${count} ${globalThis.RtkI18n&&RtkI18n.quantityWord?RtkI18n.quantityWord(count,one,many):localText(Number(count)===1?one:many)}`;
 // Deprecated (D9): lists use deviceDateText; removed with #116.
 // The measurement method is a device value (#24-UI); drop the old browser-local copy once.
 try{localStorage.removeItem("rtk-samples");}catch(_){}

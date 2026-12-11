@@ -51,7 +51,7 @@ MEMBERSHIP = {
     "include": ["*.js", "*.css", "src/*.js", "i18n/*.js", "styles/*.css", "fonts/*.woff2", "fonts/*.txt", "fonts/*.json",
                 "tests/*.js", "tests/acceptance/*.js", "tests/acceptance/lib/*.js", "tests/acceptance/lib/*.json",
                 "tests/fixtures/*.json", "tests/fixtures/*.geojson", "tests/fixtures/*.py"],
-    "files": ["assets.py", "push.py", "ui.py", "web.py"],
+    "files": ["assets.py", "i18n-pl.json", "push.py", "ui.py", "web.py"],
     "exclude": ["tests/gst_display_acceptance.js", "tests/acceptance/lib/gst-expiry.js",
                 "tests/acceptance/lib/visual-state-cue-checks.js", "tests/acceptance/lib/visual-state-cue-paint-checks.js",
                 "tests/acceptance/lib/visual-state-cues.js", PINS],

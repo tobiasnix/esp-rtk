@@ -44,7 +44,7 @@ class DisplayMaintenanceContracts(unittest.TestCase):
 
     def test_display_section_is_browser_only(self):
         # #118 (R-S15-05): one container, two rows, one sentence for the browser scope and the wake lock; no request.
-        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "function themeLabel(", "function themeControl(", "function fillDisplaySection("), r"""
+        out = run_app_node(("const tr=", "const V2_DE=", "function localText(", "function themeLabel(", "function themeControl(", "function displayLanguages(", "function fillDisplaySection("), r"""
 const run=(lang,secure,lock)=>{RtkI18n.setLanguage(lang);globalThis.isSecureContext=secure;navigator.wakeLock=lock?{}:undefined;api.calls=[];listeners.length=0;wake.length=0;
  const section={body:settingsNode('div',{class:'device-section-body'})};fillDisplaySection(section,new AbortController().signal);return section.body;};
 const notes=node=>walk(node).filter(item=>/display-note/.test((item.attrs||{}).class||'')).map(item=>item.attrs.textRaw);

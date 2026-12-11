@@ -2673,7 +2673,7 @@ out.deText = [row(2.5, []).detail, german.diagnostic.text].join("");
                       'localStorage.setItem(THEME_KEY, theme)'):
             self.assertIn(value, i18n_source)
         self.assertIn('data-theme-toggle aria-pressed="false"', ui.sign_in_page("RTK"))
-        self.assertEqual(dictionary_texts("login.high_contrast"), ["High contrast", "Hoher Kontrast"])
+        self.assertEqual(dictionary_texts("login.high_contrast"), ["High contrast", "Hoher Kontrast", "Wysoki kontrast"])
 
     def test_field_app_css_has_tap_focus_and_overlap_rules(self):
         self.assertIn("--warn-soft:", APP_CSS)
@@ -2825,7 +2825,7 @@ eq("accepted details de", g.gateRows(withVerdict({accepted: true, reasons: [], l
   ["GPS FIX · " + fill(de["ui.gate_fix_required"], {fix: "RTK FIXED"}),
    fill(de["ui.corrections_age"], {seconds: "12,0"}) + deMax("5,0 s"),
    "H 0,051 m" + deMax("0,035") + " · V 0,083 m" + deMax("0,040"),
-   "7 satellites (" + fill(de["ui.gate_min"], {value: "10"}) + ") · HDOP 2,25" + deMax("1,50"),
+   "7 " + RtkI18n.v2de.satellites + " (" + fill(de["ui.gate_min"], {value: "10"}) + ") · HDOP 2,25" + deMax("1,50"),
    de["ui.gate_gst_present"], de["ui.gate_position_ok"]]);
 RtkI18n.setLanguage("en");
 eq("labels", accepted.map(row => row.label), ["Fix type", "Corrections", "Accuracy H/V",

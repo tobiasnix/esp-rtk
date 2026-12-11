@@ -1,15 +1,15 @@
 [
   {
     "path": "app.css",
-    "sha256": "347ca4acf273c4b37eb6833df659e4e47a631915bcd617bc45facb48d53caf35"
+    "sha256": "9cc69ece7611ab05ffc6f9dea77fe6731eb65076810d5580ebd04453cee2b2b8"
   },
   {
     "path": "app.js",
-    "sha256": "78c1e3386e205de4523fad0a956ba954a041e5cfa89ad6013a5482e7806cef44"
+    "sha256": "d4a60c05ff41889343aa15a2f6cc558c788f0a9e5d603162729c55a980853e9b"
   },
   {
     "path": "assets.py",
-    "sha256": "fb7c56296cc849f1396c11db078f407879aa35aa9ac54ec07a8c981bf31452d0"
+    "sha256": "6179315e90a328fc0d03ef943ee456bb8111cb881d71b64773b46faea9a2846a"
   },
   {
     "path": "fonts/OFL-Code.txt",
@@ -25,19 +25,23 @@
   },
   {
     "path": "fonts/fira-sans-400.woff2",
-    "sha256": "24fe1b4aabd25d75b4e970e822961e150235201b0e48f8b664b9a394da9c3017"
+    "sha256": "e8608d489c529603a38ac09746f7813d6f732e23cf2a35b8984f41068de1c025"
   },
   {
     "path": "fonts/fira-sans-600.woff2",
-    "sha256": "feb1bee12369cd1ef498e146a404f2735349808557e70618aacfdb09ac83bd93"
+    "sha256": "bd556e6cf0af6e6b4fca87b718f3d94649a7d0e1524b08ff73e0601f64ebaa29"
   },
   {
     "path": "fonts/source-manifest.json",
-    "sha256": "c6727d5e673dc9ab15149d0fb0ede5301426f3c982e157af8d06100f47e0e6c5"
+    "sha256": "68bb23f3020d35f527a1ef2626ff35c9227ad1ebf9d0b7fbb2603e51e3a1542c"
+  },
+  {
+    "path": "i18n-pl.json",
+    "sha256": "fb9b96d4c5fcbfd3a408033b45e6c501b5a28dde3c6c71ecafce48e84a7e978b"
   },
   {
     "path": "i18n.js",
-    "sha256": "8f9ea0edfa5a67a498b4a3f47f51f5370e5e904f130e0b946db98913a42c2ead"
+    "sha256": "d733226474de9b5d237a090b5eb4c71d714acd74a155f5646d5642c11ae463d8"
   },
   {
     "path": "i18n/00-core.js",
@@ -45,7 +49,7 @@
   },
   {
     "path": "i18n/10-shell.js",
-    "sha256": "d339c2da50f2e5908528f4dc7ed30a457ee8361f0955a1146c8d228c0560ee01"
+    "sha256": "3f5860218b45f921e4163583dfcbc2e63f28ca5763d57e86d59629630a4b736b"
   },
   {
     "path": "i18n/15-format.js",
@@ -120,16 +124,20 @@
     "sha256": "f1322e19a6fd905bea0770d425636bc66befc75eb6f954d5ed9d996d2180c5b0"
   },
   {
+    "path": "i18n/97-pl-login.js",
+    "sha256": "b9de59bde877fa1d92f7a4d2d263fc1e5531960666eb18b0848d5b52f34e3360"
+  },
+  {
     "path": "i18n/98-runtime.js",
-    "sha256": "3bc6f55c5d1b75a15c4e4ac74ad41246a153ea44c7ff43e558bd1ac3db162023"
+    "sha256": "c4f53ab3f62efa7da9d1bd9287212a7cdfe524430bcc88aa4cb66c96267f3e20"
   },
   {
     "path": "i18n/99-api.js",
-    "sha256": "0f191eb7a7c230512f474fb8f96202a9f51eceffee7d33b4e289ccba0d2b3fd7"
+    "sha256": "9a2a21eb6d750ffd8f7cd24d0fd9b41022bd14a82df3c485dea3fb8c74a7d42f"
   },
   {
     "path": "push.py",
-    "sha256": "6e61cc6b79c1759bb73d8261576f53da11ad524c81a854ce6edcf95bb17e356e"
+    "sha256": "7dbbcb69560f5fb67d8ccc9180c7d4195a69c115a3dced95396d7bbd7db4809f"
   },
   {
     "path": "qr.js",
@@ -141,7 +149,7 @@
   },
   {
     "path": "src/10-core.js",
-    "sha256": "e90a173ebdee670477b590c234883cd62f75314475322dc86b1cafd116a5d6c9"
+    "sha256": "298d5b7db908869974e38775265cc206a845384f9fa46b6588c0fdfb83794b48"
   },
   {
     "path": "src/15-store-api.js",
@@ -149,7 +157,7 @@
   },
   {
     "path": "src/17-route-cache.js",
-    "sha256": "10bd237bdb4ff0ebb21ee6f2eaebaa076398a5ff8ef7e46b01255c640ce2e30b"
+    "sha256": "4e61048819c22f9cfcdd930f8896e39e5634a6032e581fbf1a510a69d4727911"
   },
   {
     "path": "src/20-navigation.js",
@@ -169,7 +177,7 @@
   },
   {
     "path": "src/36-ui-kit.js",
-    "sha256": "8498bd1d4947bd425e4e85abe40adca3405bc093c2431bc8209efef47fb573e2"
+    "sha256": "ed91b889944cd51d4b3233a1239eeda7b73837d890441be9721f0dba2ff1d056"
   },
   {
     "path": "src/40-tracking-actions.js",
@@ -177,7 +185,7 @@
   },
   {
     "path": "src/45-capacity.js",
-    "sha256": "e99e13034e61f6b7da24d5f373d8e9c0de237b89eddc6a98aadfe2f016520fbe"
+    "sha256": "815c0979a7f4101f6c768ef5c53e65f8b7a9e88fe3b64cb49708dd1b31948cc7"
   },
   {
     "path": "src/48-field.js",
@@ -229,7 +237,7 @@
   },
   {
     "path": "src/76-field-setup.js",
-    "sha256": "0e5f5642e23d1361aa6fd9e2e3f873d5ac136be3c5b876284d2975ddcec35ea3"
+    "sha256": "250a25dfc20a489519f92cfee29a55e526505cdf58b3375d67a7e9100baefdf5"
   },
   {
     "path": "src/77-device-areas.js",
@@ -249,7 +257,7 @@
   },
   {
     "path": "src/83-display.js",
-    "sha256": "8c4a62bf00fa88f318877d57644f8a976f61fff5b5573a47a60ef1fb2acd5fbb"
+    "sha256": "7a04838369927a6ed83c52994002d1ef4a67261100fd31169a88e2368cb7d76a"
   },
   {
     "path": "src/84-maintenance.js",
@@ -408,6 +416,10 @@
     "sha256": "7761f85a3e0441a911c2f6b93192864926da30d63a9d4f53fb6f4d6b3080e3e4"
   },
   {
+    "path": "tests/acceptance/06-polish.js",
+    "sha256": "e6bc6c97e3205910afa06cedcd014db25c2d14b6d6aa233e1d837d2e6925bac8"
+  },
+  {
     "path": "tests/acceptance/10-shell.js",
     "sha256": "7ce41c7216383fd0a92cb9912e149ede8a0e9868b1bc102b3d7ca46ec9fc4581"
   },
@@ -461,7 +473,7 @@
   },
   {
     "path": "tests/acceptance/83-display.js",
-    "sha256": "de9eebca418ce2bc0559120e73e5a4ea6382f526c12cf25f7cab796ced1884d2"
+    "sha256": "9b0a810dfb6118500d54ebefacb5ffdf7f89428397b937d37a38dd70a89deac1"
   },
   {
     "path": "tests/acceptance/85-diag.js",
@@ -469,7 +481,7 @@
   },
   {
     "path": "tests/acceptance/87-changelog.js",
-    "sha256": "1ec5090c3b2d567e65313d283789ae7667914d23e1a7251127fc13b34e9682d8"
+    "sha256": "a876e167ae1d30febd9e31244b6708fdbd62773a284b70ce89ea675df7b11745"
   },
   {
     "path": "tests/acceptance/90-visual.js",
@@ -501,7 +513,7 @@
   },
   {
     "path": "tests/acceptance/lib/display-language-focus.js",
-    "sha256": "67c2d75aa5897071435cea002440311484594b37d42ec22e8992f261df95fcaf"
+    "sha256": "562b06dc285a4f901c92b68492ed03a4aadfc9a29f7ce005e3999391a578e27a"
   },
   {
     "path": "tests/acceptance/lib/field-fixture.js",
@@ -601,7 +613,7 @@
   },
   {
     "path": "tests/acceptance/lib/mock-board.js",
-    "sha256": "3f42fb48927aa758ded09a08ba3ad639c4f9688c570a67354d56d50af0b45cc4"
+    "sha256": "6040ebc4bfaac134a73393f6e16726212f05b1e5793a7c7b23ce69401a50586d"
   },
   {
     "path": "tests/acceptance/lib/ntrip-authority.js",
@@ -1041,11 +1053,11 @@
   },
   {
     "path": "ui.py",
-    "sha256": "bd4abe2dc000f727e4dfc0bf4d8956db13f505158cce11d05dfbcb5067e5da88"
+    "sha256": "13b1a031b57205a4048b4537f1bb90c09f8ff3396fd070dfe2061aa5f63b7bc0"
   },
   {
     "path": "web.py",
-    "sha256": "45b107e232d4c12c2c474cd0ac8e8da6400872fb06af11d1527642b39d516fb3"
+    "sha256": "d587a055082dad8120f5d98e47a27c4bc366c5187bf925e30269efa1921d90b4"
   },
   {
     "path": "@playwright-core/index.js",

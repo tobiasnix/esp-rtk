@@ -7,7 +7,7 @@ Bluetooth LE or TCP. Projects, lines, and asset points are stored on the device
 itself and can be exported as GeoJSON, CSV, or a backup file, and target sets
 imported from GeoJSON can be staked out in the field.
 
-Current firmware: **V17.0.0**
+Current firmware: **V17.1.0**
 
 A short German quick guide for device users is in
 [README.de.md](README.de.md). All technical documentation is English.
@@ -23,10 +23,11 @@ A short German quick guide for device users is in
   mDNS as `http://<hostname>.local/`. A session is opened with the device code
   printed on the device label; state-changing requests additionally require a
   CSRF token.
-- Field app organised as **Measure · Projects · Device**, with live data from
-  one Server-Sent Events stream (`GET /api/events`) and a polling fallback.
-- Bilingual user interface. German is selected automatically for a German
-  browser, English otherwise, and the choice can be overridden in the portal.
+- Field app organised as **Field · Projects · Device**, with **Measure** and
+  **Stake out** modes in **Field**. Live data uses one Server-Sent Events
+  stream (`GET /api/events`) with a polling fallback.
+- User interface in English, German and Polish. The portal recognises these
+  browser languages, and you can change the choice at sign-in or under Device → Display.
   The appearance can be Automatic (following the phone or computer), Light,
   Dark, or High contrast.
 - NMEA output over Bluetooth LE (Nordic UART Service) and over TCP on port
@@ -46,8 +47,8 @@ A short German quick guide for device users is in
   GeoJSON, CSV, a full backup, or a single archive; backups can be imported
   again. Points recorded without a reference frame can be given one afterwards.
 - Stakeout: GeoJSON target sets are checked and previewed in the browser,
-  imported into a project, and walked in order with a north-up map and a target
-  dial; a target is confirmed, found on site, skipped, or reopened, and each
+  imported into a project, and walked in order with a north-up map and a fine
+  guidance grid. A target is confirmed, found on site, skipped, or reopened, and each
   confirmation is stored as a survey point and can be exported.
 - Setup access point whose captive portal opens the field app, and a device
   label page that renders a Wi-Fi QR code, so a phone can join without typing
@@ -130,7 +131,7 @@ discovery. `--skip-unchanged` is deprecated and warns for one release.
    open `http://192.168.4.1/` in the browser with JavaScript enabled.
 4. Under **Device -> Connections** configure Wi-Fi and NTRIP, check the changes,
    and save.
-5. Under **Measure -> Field setup** set the antenna height and the reference
+5. Under **Field → Field setup** set the antenna height and the reference
    frame of your correction service.
 6. After the device has joined your network, open
    `http://<hostname>.local/`, for example `http://rtk-a1b2c3.local/`. If
@@ -142,35 +143,40 @@ HTTPS.
 
 ## Screenshots
 
-All data shown below is synthetic (a fake device name, network, caster, and
-project) and does not come from a real device or field survey.
+These screenshots show V17.1.0 with synthetic device and survey data.
 
-![Measure view on a phone, showing a released measurement with an active line](docs/img/status-phone.png)
-![Project map on a phone, showing a survey line, an object point, and the Stakeout button](docs/img/project-map-phone.png)
-![Stakeout guidance on a phone in the fine view, with the target dial and the quality bar](docs/img/stakeout-phone.png)
-![Measurement dialog on a phone while an object point is being recorded](docs/img/measure-dialog-phone.png)
-![Measure view on a desktop browser, showing a released measurement with an active line](docs/img/status-desktop.png)
+| Measure on a phone | Project map on a phone |
+|---|---|
+| ![Field in Measure mode with RTK FIXED and all six measurement conditions met](docs/img/status-phone.png) | ![Project map with a survey line and object points](docs/img/project-map-phone.png) |
+
+| Fine stakeout guidance | Point measurement |
+|---|---|
+| ![Stakeout on a phone with a two-centimetre distance, a direction arrow, and the fine guidance grid](docs/img/stakeout-phone.png) | ![Point measurement on a phone showing the averaging progress and GNSS samples](docs/img/measure-dialog-phone.png) |
+
+| Measure on a desktop | Sign-in in Polish |
+|---|---|
+| ![Desktop Field view with the measurement gate, position map, and conditions side by side](docs/img/status-desktop.png) | ![Polish sign-in on a phone with the device-code field and language choices](docs/img/sign-in-polish-phone.png) |
 
 ## Measuring in the field
 
 The portal is organised in three areas:
 
-- **Measure** answers whether a measurement is currently allowed, and why not.
-  It shows the active project and a short summary of the field setup; the field
-  setup itself (measurement method, measurement rules, antenna height,
-  reference frame and epoch) is under **Measure -> Field setup**.
+- **Field** is where you measure and stake out. **Measure** shows whether a
+  measurement is allowed, and why not. The active project is in the header.
+  Measurement method, rules, antenna height, reference frame and epoch are
+  under **Field → Field setup**.
 - **Projects** holds projects, lines, asset points, the map, the exports, the
   archive view, and the stakeout pages of each project.
-- **Device** has four areas: **Connections** (Internet & corrections, device
-  access), **Operation & display**, **Diagnostics** and **Maintenance**
-  (configuration backup, restore and restart).
+- **Device** brings together **Status** (including the log), **Connections**,
+  **Access**, **Display**, and **Maintenance** (configuration backup, restore,
+  and restart).
 
 Before a precise measurement:
 
 1. Set the antenna up stably, vertically, and with a clear view of the sky.
 2. Wait for **RTK FIXED** and the released measurement gate.
 3. Select or create a project and start a line.
-4. Under **Measure -> Field setup**, choose a single shot, an average over 5
+4. Under **Field → Field setup**, choose a single shot, an average over 5
    or 10 samples, or **until quality is OK**; the measurement method applies
    device-wide, in every browser.
 5. Check the quality values of the recorded point and back the project up.
@@ -182,7 +188,7 @@ horizontally and 0.10 m vertically. The open-ended "until quality is OK" mode
 evaluates a rolling window of 5 samples.
 
 All of these thresholds are editable in the authenticated portal (under
-**Measure -> Field setup -> Measurement rules**) within
+**Field → Field setup → Measurement rules**) within
 validated ranges (for example 4 to 60 satellites, HDOP 0.1 to 20.0, correction
 age 0.1 s to 120.0 s, window 3 to 30 samples) and can be reset to the factory
 values. The required fix type can be set to `RTK_FIXED`, `RTK_FLOAT`, or
@@ -219,7 +225,7 @@ remaining limits are listed in [Known limitations](docs/known-limitations.md).
 
 ### Stakeout
 
-After measuring, switch to **Stake out** and choose **Use measured points as
+In **Field**, switch to **Stake out** and choose **Use measured points as
 targets**. This copies saved object points from the active project and starts
 guidance to the first open target. The original measurements stay unchanged.
 The same action is available on the project's **Stakeout** tab. Line vertices
@@ -231,14 +237,14 @@ which you choose the parts and vertices to stake out; only the chosen targets
 are sent, and the device checks the package again (up to 4 sets per project,
 500 targets per set, 128 KiB per import). Guidance needs the project to be
 active (**Activate for stakeout**) and a fix: the search view shows a north-up
-map, and inside the fine radius (5 m by default) the fine view shows a target
-dial with the walking direction, updated once a second. Confirm a target when
+map. Inside the fine radius (5 m by default), the fine view shows a grid, a
+direction arrow and the remaining distance, updated once a second. Confirm a target when
 the device reports it ready within the tolerance (0.1 m by default), or record
 it as **Found on site**; targets can also be skipped and reopened. Every
 confirmation is stored as a survey point of the type "Stakeout check", and the
 stakeout overview exports the state of all targets as GeoJSON or CSV.
 
-The device has no compass, so the map and the dial are always north-up. Target
+The device has no compass, so the map and the fine grid are north-up. Target
 sets are not part of the survey backup, so keep the original GeoJSON files.
 
 ## Connections
@@ -274,7 +280,7 @@ The interface contract for integrators is in
   does not run at all. The setup network then stays up for ten minutes without
   joining a known network; applying the configuration restarts the device, and
   after ten minutes the device resumes joining the configured networks.
-- **No measurement release:** work through the checklist on **Measure** from
+- **No measurement release:** work through the checklist under **Field → Measure** from
   top to bottom, or open "Why not?", in particular the correction stream, RTK
   FIXED, a still antenna, and GST.
 - **Bluetooth does not connect:** delete the existing pairing on the phone and

@@ -10,7 +10,10 @@ globalThis.changelogTest={blocks:changelogBlocks};
 const NOTES = '[data-section="status"] [data-changelog]';
 async function main(){
   const html=fs.readFileSync(process.env.RTK_APP_HTML,"utf8"),notes=fs.readFileSync("changelog.txt","utf8"),mock=createMockBoard({html});
-  mock.status.system.version="ESP-RTK V17.0.0-rc1";
+  const headingMatch=notes.match(/^## V(\d+\.\d+\.\d+) – \d{4}-\d{2}-\d{2}$/m);
+  assert(headingMatch,"the delivered notes start with a release heading");
+  const publishedVersion="ESP-RTK V"+headingMatch[1],candidateVersion=publishedVersion+"-rc1";
+  mock.status.system.version=candidateVersion;
   const browser=await chromium.launch({headless:true});
   try{
     const page=await browser.newPage({viewport:{width:390,height:900}}),errors=[],requests=[],external=[];
@@ -59,12 +62,14 @@ async function main(){
     assert.strictEqual(await releases().count(),parsed.releases.length);
     assert.deepStrictEqual(await releases().evaluateAll(nodes=>nodes.map(node=>node.open)),parsed.releases.map((release,index)=>index===0),"first publication open, older closed");
     const first=parsed.releases[0],date=await page.evaluate(value=>RtkI18n.formatDate(new Date(value+"T12:00:00Z")),first.date);
+    assert.strictEqual(first.version,headingMatch[1],"the latest release was parsed");
     assert.strictEqual(await releases().first().locator(":scope > summary b").innerText(),"Published V"+first.version+" · "+date);
-    const sections=releases().first().locator(".kit-disclosure-body details");
-    assert.strictEqual(await sections.count(),first.sections.length);
-    assert.strictEqual(await sections.evaluateAll(nodes=>nodes.filter(node=>node.open).length),0,"sections start closed");
-    const items=first.sections[0].blocks.filter(block=>block.kind==="item").length;
-    assert.strictEqual(await sections.first().locator(":scope > summary small").innerText(),items+" points");
+    const items=blocks=>blocks.filter(block=>block.kind==="item").length;
+    assert.deepStrictEqual(await releases().evaluateAll(nodes=>nodes.map(node=>({
+      items:node.querySelectorAll(":scope > .kit-disclosure-body > ul > li").length,
+      sections:Array.from(node.querySelectorAll(":scope > .kit-disclosure-body > details"),section=>[section.open,section.querySelector(":scope > summary small").textContent])
+    }))),parsed.releases.map(release=>({items:items(release.blocks),sections:release.sections.map(section=>[false,items(section.blocks)+" points"])})),
+    "flat release items render directly, and optional sections start closed with item counts");
     assert(!(await page.locator(NOTES).textContent()).includes("###"),"no Markdown marks");
     assert.strictEqual(await page.locator(NOTES+" a").count(),0,"no link leaves the device page");
     await page.locator(NOTES+" > summary").click();await page.waitForFunction(sel=>!document.querySelector(sel).open,NOTES);
@@ -73,12 +78,12 @@ async function main(){
 
     // release candidate names the last publication
     const candidate=NOTES+" .changelog-notes > .kit-callout";
-    assert((await page.locator(candidate).innerText()).includes("V17.0.0-rc1"));
-    mock.status.system.version="ESP-RTK V17.0.0";
+    assert((await page.locator(candidate).innerText()).includes(candidateVersion));
+    mock.status.system.version=publishedVersion;
     await remount();await reveal();await releases().first().waitFor();
     assert.strictEqual(await page.locator(candidate).count(),0,"a release names no candidate");
     assert.strictEqual(requests.length,2,"a new page instance reads once");
-    mock.status.system.version="ESP-RTK V17.0.0-rc1";
+    mock.status.system.version=candidateVersion;
 
     // crafted document stays text
     documentText="# Changelog\n\n## V16.1.0 – 2026-11-02\n\n<script>window.changelogInjected=true</script><img src=https://external.invalid/x onerror=alert(1)>\n";

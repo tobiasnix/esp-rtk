@@ -569,7 +569,7 @@ async function fixture(route) {
   // A small page without app code: the known predecessor of a first visit (--navigation-only).
   if (path === "/__history-start")
     return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>history start</title><p>history start</p>" });
-  if (["/app.js", "/app.css", "/i18n.js", "/qr.js"].includes(path)) {
+  if (["/app.js", "/app.css", "/i18n.js", "/i18n-pl.json", "/qr.js"].includes(path)) {
     // An asset can be held like an API answer (the QR module while the page changes).
     const heldAsset = requestHolds.find(entry => entry.test(path, method, url));
     if (heldAsset) { requestHolds.splice(requestHolds.indexOf(heldAsset), 1); heldAsset.arrive(null); await heldAsset.released; }
@@ -582,7 +582,7 @@ async function fixture(route) {
       assert.notStrictEqual(served,source,"session map test access inserted");
     }
     return route.fulfill({
-      contentType: path.endsWith(".js") ? "application/javascript" : "text/css",
+      contentType: path.endsWith(".js") ? "application/javascript" : path.endsWith(".json") ? "application/json" : "text/css",
       body: served,
     });
   }

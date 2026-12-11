@@ -54,7 +54,7 @@ BOARD_FILES = (
     "cfg_boot.py", "cfg_factory.py", "cfg_store.py", "cfg_logging.py",
     "cfg.py", "state/receiver.py", "state/link.py", "state/system.py", "state/storage.py",
     "state/transport.py", "state/__init__.py", "gnss.py", "geo.py", "net.py", "ntrip_source.py", "fanout.py", "esptel.py", "ble.py",
-    "qr.js", "i18n.js", "i18n.js.gz",
+    "qr.js", "i18n.js", "i18n.js.gz", "i18n-pl.json", "i18n-pl.json.gz",
     "app.css", "app.css.gz", "app.js", "app.js.gz", "changelog.txt", "changelog.txt.gz",
     "fonts/fira-sans-400.woff2", "fonts/fira-sans-600.woff2", "fonts/fira-code-600.woff2",
     "fonts/OFL-Sans.txt", "fonts/OFL-Code.txt",
@@ -104,10 +104,10 @@ I18N_FOOTER = b"}(typeof window !== \"undefined\" ? window : globalThis));\n"
 APP_JS_SOURCE_DIR = "src"
 CSS_SPDX_LINE = b"/* SPDX-License-Identifier: AGPL-3.0-only */\n"
 SOURCE_NAME = re.compile(r"^([0-9]{2})-[a-z0-9-]+\.js$")
-COMPRESSED_ASSETS = ("app.js", "app.css", "i18n.js", "changelog.txt")
+COMPRESSED_ASSETS = ("app.js", "app.css", "i18n.js", "i18n-pl.json", "changelog.txt")
 # The uncompressed browser assets web.STATIC_ASSETS serves; the browser caches
 # them under ASSET_VERSION, so a change needs a new version.
-VERSIONED_ASSETS = ("i18n.js", "app.css", "app.js", "qr.js", "changelog.txt",
+VERSIONED_ASSETS = ("i18n.js", "i18n-pl.json", "app.css", "app.js", "qr.js", "changelog.txt",
                     "fonts/fira-sans-400.woff2", "fonts/fira-sans-600.woff2",
                     "fonts/fira-code-600.woff2")
 TOP_LEVEL_DECLARATION = re.compile(
@@ -284,7 +284,7 @@ I18N_PREFIXES = {
     "93-stakeout-guide.js": ("stakeout.guide.",),
     "94-stakeout.js": ("stakeout.list.", "stakeout.common.", "stakeout.import_"),
 }
-I18N_FOUNDATION = {"00-core.js", "95-v2de.js", "98-runtime.js", "99-api.js"}
+I18N_FOUNDATION = {"00-core.js", "95-v2de.js", "97-pl-login.js", "98-runtime.js", "99-api.js"}
 
 
 def unique_json_object(pairs):

@@ -1067,3 +1067,75 @@ class TestSetupHold(unittest.TestCase):
         self.assertEqual(cfg.staged_config(), {"wifi_ssid": "Fixed"})            # staging stays
         self.assertFalse(cfg.pending_config_active())
         self.assertEqual(set(used), {("Old", "legacy-password")})
+
+
+class TestStationPowerSave(unittest.TestCase):
+    """Modem sleep together with the permanent BLE advertising leaves an idle station deaf
+    to incoming packets: a connect took 8.5 s (median) on V17.0.0 and 12 ms with power save
+    off."""
+
+    def setUp(self):
+        patches = [
+            mock.patch.object(net, "log"),
+            mock.patch.object(net, "_sync_ntp_time"),
+            mock.patch.object(net.field_recorder, "event"),
+            mock.patch.object(net.app, "wifi_connected_event", asyncio.Event()),
+            mock.patch.object(net, "configured_networks",
+                              return_value=[("Field", "password-1")]),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.nm = net.NetworkManager.__new__(net.NetworkManager)
+        self.nm.wlan_ap = FakeWLAN(1)
+        self.nm._sta_attempts = 0
+        self.nm._set_hostname = mock.Mock()
+        self.nm._remember_sta_link = mock.Mock()
+        self.nm._last_sta_rssi = self.nm._last_sta_channel = None
+
+    def station(self):
+        wlan = FakeWLAN()
+        self.pm_at_connect = []
+
+        def connect(ssid, password):
+            self.pm_at_connect.append(wlan.cfg.get("pm"))
+            wlan.connected = True
+        wlan.connect = connect
+        self.nm.wlan_sta = wlan
+        return wlan
+
+    def test_sta_connect_uses_pm_none(self):
+        self.station()
+        self.assertTrue(asyncio.run(self.nm._connect_sta_attempt()))
+        self.assertEqual(self.pm_at_connect, [FakeWLAN.PM_NONE])
+
+    def test_reinitialised_driver_gets_it_again(self):
+        # A failed connect() restarts the interface; whether the driver keeps the power
+        # mode across that is not documented, so every association sets it itself.
+        wlan = self.station()
+        connect, active = wlan.connect, wlan.active
+
+        def forgetful_active(value=None):
+            if value is False:
+                wlan.cfg.pop("pm", None)
+            return active(value)
+
+        def failing_first(ssid, password):
+            if ssid == "Broken":
+                raise OSError("Wifi Internal Error")
+            connect(ssid, password)
+        wlan.active, wlan.connect = forgetful_active, failing_first
+        with mock.patch.object(net, "configured_networks",
+                               return_value=[("Broken", "password-0"), ("Field", "password-1")]), \
+                mock.patch.object(net.app, "log_error"):
+            self.assertTrue(asyncio.run(self.nm._connect_sta_attempt()))
+        self.assertEqual(self.pm_at_connect, [FakeWLAN.PM_NONE])
+
+    def test_driver_that_refuses_the_setting_still_connects(self):
+        wlan = self.station()
+
+        def refuse(*a, **kw):
+            raise OSError("Wifi Invalid Argument")
+        wlan.config = refuse
+        self.assertTrue(asyncio.run(self.nm._connect_sta_attempt()))
+        self.assertTrue(wlan.isconnected())

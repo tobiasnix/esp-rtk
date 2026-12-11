@@ -129,6 +129,8 @@ _module("machine", UART=FakeUART, Pin=FakePin, WDT=FakeWDT, RTC=FakeRTC,
 
 # --- network ----------------------------------------------------------------
 class FakeWLAN:
+    PM_NONE = 0   # as on the ESP32 port
+
     def __init__(self, iface=0, connected=False, ip="192.168.4.1", active=False):
         self.iface = iface
         self._active = active

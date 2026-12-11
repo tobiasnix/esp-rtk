@@ -38,6 +38,18 @@ class TestStaticGzip(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"Content-Length: %d" % len(self.packed), lines)
         self.assertEqual(body, self.packed)
 
+    def test_polish_catalogue_is_served_as_local_versioned_json(self):
+        os.chdir(REPO)
+        from http_request_fixtures import http_request
+        head, _, body = http_request(
+            b"GET /i18n-pl.json?v=17.1.0 HTTP/1.1\r\nHost: 192.168.4.1\r\n"
+            b"Accept-Encoding: gzip\r\n\r\n").partition(b"\r\n\r\n")
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"Content-Type: application/json", head)
+        self.assertIn(b"Content-Encoding: gzip", head)
+        with open("i18n-pl.json", "rb") as catalogue:
+            self.assertEqual(gzip.decompress(body), catalogue.read())
+
     async def test_plain_file_without_accept_encoding(self):
         lines, body = await self.send(False)
         self.assertFalse([l for l in lines if l.startswith(b"Content-Encoding")])

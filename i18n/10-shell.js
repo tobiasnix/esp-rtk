@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 extendDictionaries({
   "en": {
+    "shell.language_load_failed": "Could not load Polish. Choose it again to retry.",
     "shell.nav_field": "Field",
     "shell.connections_edit": "Edit connections",
     "shell.sign_out_unsaved": "Discard changes and sign out?",
@@ -23,6 +24,7 @@ extendDictionaries({
     "shell.capture": "Capture result"
   },
   "de": {
+    "shell.language_load_failed": "Polnisch konnte nicht geladen werden. Zum Wiederholen erneut wählen.",
     "shell.nav_field": "Feld",
     "shell.connections_edit": "Verbindungen bearbeiten",
     "shell.sign_out_unsaved": "Änderungen verwerfen und abmelden?",

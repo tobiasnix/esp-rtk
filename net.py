@@ -235,6 +235,18 @@ class NetworkManager:
             log("WARN", "WIFI", "Station interface unavailable for the scan: %s" % e)
             return False
 
+    def _sta_power_save_off(self):
+        """Modem sleep plus the permanent BLE advertising leaves an idle station deaf to
+        incoming packets for seconds (connect 8.5 s measured, 12 ms without power save).
+        Use the platform constant rather than a CYW43/Pico-W value, which is ineffective
+        on the ESP32."""
+        pm_none = getattr(network.WLAN, "PM_NONE", None)
+        if pm_none is not None:
+            try:
+                self.wlan_sta.config(pm=pm_none)
+            except (ValueError, OSError):
+                pass
+
     def _start_ap(self):
         """Activates AP mode for configuration/monitoring."""
         try:
@@ -243,15 +255,8 @@ class NetworkManager:
 
             self._ensure_ap_password()
 
-            # Switching off modem powersave on the STA interface - stabilizes
-            # simultaneous AP operation. Use the platform constant rather than a
-            # CYW43/Pico-W value, which is ineffective on the ESP32.
-            pm_none = getattr(network.WLAN, "PM_NONE", None)
-            if pm_none is not None:
-                try:
-                    self.wlan_sta.config(pm=pm_none)
-                except (ValueError, OSError):
-                    pass
+            # Also stabilizes simultaneous AP operation.
+            self._sta_power_save_off()
 
             # authmode is mandatory on the ESP32 - only password set lets the AP OPEN.
             # No channel parameter: with STA+AP, the ESP32 enforces the STA channel
@@ -462,6 +467,7 @@ class NetworkManager:
                 pass
 
             self._set_hostname()
+            self._sta_power_save_off()
 
             log("INFO", "WIFI", "Connecting to configured STA network...")
             self.wlan_sta.connect(ssid, password)

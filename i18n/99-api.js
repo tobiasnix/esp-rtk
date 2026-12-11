@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-  const api = {dictionaries:dictionaries, v2de:v2de, t:translate,
+  const api = {dictionaries:dictionaries, v2de:v2de, t:translate, local:local, locale:locale, quantityWord:quantityWord,
                apply:apply, setLanguage:setLanguage,
                applyTheme:applyTheme, toggleTheme:toggleTheme, setTheme:setTheme, themes:THEMES,
                formatTime:formatTime, formatDate:formatDate, formatDateTime:formatDateTime,

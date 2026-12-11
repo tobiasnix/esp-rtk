@@ -132,8 +132,9 @@ documentation.
 | `main.py` | Entry point: reset accounting, BOOT-button handling, safe mode, and the asyncio task set. |
 | `app.js`, `app.css` | The field application (status, projects, device) served to the browser. `app.js` is built from `src/` – never edit it directly. |
 | `src/*.js` | Build sources of `app.js`, concatenated in file-name order by `push.py`; never on the board. |
-| `app.js.gz`, `app.css.gz`, `i18n.js.gz` | Pre-compressed copies of the above, rebuilt by `push.py` and served when the client accepts gzip. |
-| `i18n.js` | Complete German and English dictionaries for the browser; machine-readable results stay English. |
+| `app.js.gz`, `app.css.gz`, `i18n.js.gz`, `i18n-pl.json.gz` | Pre-compressed copies built by `push.py` and served when the client accepts gzip. |
+| `i18n.js` | Complete English and German dictionaries and the small Polish sign-in dictionary. It does not fetch another catalogue before sign-in. |
+| `i18n-pl.json` | Polish messages and legacy text mappings. The signed-in app requests this versioned local resource only when Polish is selected. Machine-readable results stay English. |
 | `qr.js` | Local QR code rendering for the Wi-Fi and portal codes on the label page. |
 
 ### Tasks

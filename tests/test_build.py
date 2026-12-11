@@ -688,7 +688,7 @@ class TestFragmentAssets(RootCase):
         self.assertEqual([os.path.basename(p) for p in push.asset_sources(REPO, "styles", "css")],
                          ["00-tokens.css", "02-fonts.css", "05-base.css", "10-shell.css", "20-components.css", "30-m2-1.css", "40-measuring.css", "48-field.css", "50-measure.css", "52-why.css", "60-projects.css", "65-map.css", "68-export.css", "70-project.css", "72-frame.css", "75-device.css", "76-field-setup.css", "80-ntrip-apply.css", "83-display.css", "84-maintenance.css", "85-diagnostics.css", "87-changelog.css", "93-stakeout-guide.css", "95-stakeout.css"])
         self.assertEqual([os.path.basename(p) for p in push.asset_sources(REPO, "i18n", "js")],
-                         ["00-core.js", "10-shell.js", "15-format.js", "20-kit.js", "40-measuring.js", "48-field.js", "50-measure.js", "52-why.js", "60-projects.js", "68-export.js", "70-project.js", "75-device.js", "76-field-setup.js", "80-ntrip.js", "83-display.js", "85-diag.js", "87-changelog.js", "93-stakeout-guide.js", "94-stakeout.js", "95-v2de.js", "98-runtime.js", "99-api.js"])
+                         ["00-core.js", "10-shell.js", "15-format.js", "20-kit.js", "40-measuring.js", "48-field.js", "50-measure.js", "52-why.js", "60-projects.js", "68-export.js", "70-project.js", "75-device.js", "76-field-setup.js", "80-ntrip.js", "83-display.js", "85-diag.js", "87-changelog.js", "93-stakeout-guide.js", "94-stakeout.js", "95-v2de.js", "97-pl-login.js", "98-runtime.js", "99-api.js"])
         for name, folder, render in push.ASSET_BUILDERS:
             self.assertEqual(self.read(REPO, name), render(REPO))
             self.assertFalse(any(path.startswith(folder + "/") for path in push.BOARD_FILES))
@@ -1193,6 +1193,10 @@ class TestDictionaryFragments(RootCase):
         # #111 adds exactly one export (formatDate, R-9 Q3); the rest of the API stays at the frozen baseline.
         self.assertIn(["formatDate", "function"], value["exports"])
         value["exports"].remove(["formatDate", "function"])
+        # Polish adds three locale-aware helpers, without changing the prior API.
+        for name in ("local", "locale", "quantityWord"):
+            self.assertIn([name, "function"], value["exports"])
+            value["exports"].remove([name, "function"])
         canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         # Z1c renewed both digests: each equals the BASE digest computed without the 29 deleted
         # keys (I5, I6, I8); every other key, label and API result is unchanged.

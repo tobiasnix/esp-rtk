@@ -3,6 +3,12 @@
 Notable changes to the firmware, web interface, and device behaviour.
 The development history before the first public release is not published.
 
+## V17.1.0 – 2026-12-10
+
+- The device keeps its Wi-Fi station awake when joining or rejoining a network. This avoids multi-second delays on the first request after a quiet period while Bluetooth is advertising. Opening the portal and fetching the next stakeout position no longer wait for that wake-up. Keeping Wi-Fi awake can use more power.
+- The live view and Device status reuse the survey store's latest estimate of free flash. They no longer rescan the filesystem while the app is open. The estimate can lag behind other flash writes, but it does not change the reserve checks that protect survey writes.
+- The field app is available in Polish. Choose **Polski** on the sign-in page or under **Device → Display**. Polish uses local number formats and plural forms, and the full catalogue loads only when the signed-in app uses it.
+
 ## V17.0.0 – 2026-12-09
 
 The redesigned web interface brings measurement, projects, setup and diagnostics together. This release also improves recording through temporary device stalls and protects existing survey files when storage recovery fails.

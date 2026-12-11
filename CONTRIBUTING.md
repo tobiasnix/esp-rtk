@@ -72,19 +72,20 @@ enforces this: it rejects German identifiers and German prose in the firmware
 and web sources.
 
 User-facing text is the one exception, and it is not hardcoded into the pages.
-Every UI string goes through `i18n.js`, which holds one dictionary per
-language (currently English and German) keyed by a `namespace.name` string
-such as `"action.save"`. Markup emitted by `web.py` references a string by its
+UI messages go through `i18n.js`, with dictionaries keyed by a `namespace.name`
+string such as `"action.save"`. English and German live in `i18n/`. Polish
+uses the local `i18n-pl.json` catalogue, with the sign-in subset also in
+`i18n/97-pl-login.js` so that login does not load the full catalogue. Markup emitted by `web.py` references a string by its
 key with a `data-i18n="..."` attribute, and the current field app
 (`app.js`) looks a key up at render time with `tr("ui.some_key",
 "fallback text")`. Neither reads well with a literal string hardcoded in
-place of the key, so keep new UI text behind a key in both dictionaries.
+place of the key, so add new UI text to all three dictionaries and preserve interpolation keys.
 
 ## UI string contracts
 
 `tests/test_ui.py` checks the web interface at the level of what a user or an
-integrator can observe: that both language dictionaries in `i18n.js` define
-the same keys, that pages do not inline styles or scripts that would violate
+integrator can observe: that dictionaries define the same keys, that pages
+do not inline styles or scripts that would violate
 the Content Security Policy, and that the product is named ESP-RTK
 consistently (an old product name must never reappear). Any change to a page,
 a translation key, or the navigation should keep these tests passing, and add

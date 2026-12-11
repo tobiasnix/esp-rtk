@@ -24,7 +24,7 @@ PROBES = {"/generate_204", "/gen_204", "/hotspot-detect.html", "/library/test/su
           "/ncsi.txt", "/connecttest.txt", "/redirect"}
 
 REDIRECTS = {"/ui", "/ui-v2", "/setup", "/label", "/diagnostics"}
-PUBLIC = {"/api/access", "/api/captive", "/qr.js", "/i18n.js", "/app.css", "/app.js", "/changelog.txt",
+PUBLIC = {"/api/access", "/api/captive", "/qr.js", "/i18n.js", "/i18n-pl.json", "/app.css", "/app.js", "/changelog.txt",
           "/fonts/fira-sans-400.woff2", "/fonts/fira-sans-600.woff2",
           "/fonts/fira-code-600.woff2"} | PROBES | REDIRECTS
 LOGIN_PAGES = {"/"}

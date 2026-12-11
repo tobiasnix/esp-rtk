@@ -915,6 +915,14 @@ class Tracker(RecordingMixin, JournalMixin, FrameAssignmentMixin, ArchiveMixin, 
                 "estimated_temporary_bytes": temporary,
                 "writable": not total or free - temporary >= reserve}
 
+    def cached_flash_space(self):
+        """Return the display estimate without sampling or changing the write budget."""
+        sample = self._storage_sample
+        if sample is None:
+            return None, None
+        total, free, _ = sample
+        return total, max(0, free - self._storage_budget_used)
+
     def charge_storage(self, written):
         """Count a file of written bytes against the cached flash sample.
 

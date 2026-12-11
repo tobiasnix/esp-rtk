@@ -32,7 +32,7 @@ async function main(browser,html){
    await open();assert.equal(await page.evaluate(()=>!!globalThis.navigation),!fallback);
    // The device page mounts with two reads, so the handoff settles after the language has changed.
    await page.keyboard.press('Home');await page.waitForFunction(()=>RtkI18n.getLanguage()==='de');await page.evaluate(()=>__displayFocus.settle());assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-checked')),'true');
-   await page.keyboard.press('End');await page.waitForFunction(()=>RtkI18n.getLanguage()==='en');await page.evaluate(()=>__displayFocus.settle());assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-checked')),'true');
+   await page.keyboard.press('ArrowRight');await page.waitForFunction(()=>RtkI18n.getLanguage()==='en');await page.evaluate(()=>__displayFocus.settle());assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-checked')),'true');
    await start();await release();assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-checked')),'true','accepted guard restores successor');
 
    await open();await start();await release(false);assert(await selected().evaluate(node=>node===document.activeElement),'denial retains original radio');assert(await page.evaluate(()=>__displayFocus.clean()));

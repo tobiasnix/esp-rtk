@@ -249,7 +249,7 @@ class TestWifiScanContract(unittest.TestCase):
     def test_manifest_has_all_offline_assets(self):
         self.assertEqual(set(web.STATIC_ASSETS), {
             "/fonts/fira-sans-400.woff2", "/fonts/fira-sans-600.woff2", "/fonts/fira-code-600.woff2",
-            "/i18n.js", "/qr.js", "/app.css", "/app.js", "/changelog.txt"})
+            "/i18n.js", "/i18n-pl.json", "/qr.js", "/app.css", "/app.js", "/changelog.txt"})
 
 
 class TestFixViewPendingGst(unittest.TestCase):

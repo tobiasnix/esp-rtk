@@ -27,7 +27,7 @@ class CapacityEstimate {
 }
 const capacityEstimate=new CapacityEstimate();
 let capacityWarningLevel=0;
-const capacityNumber=value=>Number(value).toLocaleString(globalThis.RtkI18n&&RtkI18n.getLanguage()==="de"?"de-DE":"en-US");
+const capacityNumber=value=>Number(value).toLocaleString(globalThis.RtkI18n&&RtkI18n.locale?RtkI18n.locale():globalThis.RtkI18n&&RtkI18n.getLanguage()==="de"?"de-DE":"en-US");
 function capacityText(message,values={}){return localText(message).replace(/\{(\w+)\}/g,(_,key)=>values[key]??"");}
 function capacityLevel(capacity){
   if(!capacity||!Number.isFinite(capacity.used)||!(capacity.limit>0))return -1;

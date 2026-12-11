@@ -115,6 +115,12 @@ restarts the count, and the start-up takes the first one before the survey
 accepts captures, so the first capture after a restart no longer waits about a
 second for it (rc9 desk measurement: 1 066 ms in `storage_ms`).
 
+Since V17.1.0, status and live updates use that sample to display free flash
+instead of performing an extra `statvfs` call. Until the first successful
+sample, the value is unavailable. It is an estimate, so writes outside the
+survey store may only appear after the next sample. Write admission still
+uses the store's reserve checks.
+
 ## Typical timings
 
 All figures below are rounded orders of magnitude from runs on the tested
@@ -333,16 +339,13 @@ over. A client that issues many small requests pays that price every time, and
 a client that opens six connections at once will see the seventh rejected with
 `503` rather than queued. Poll serially; respect `Retry-After`.
 
-**Connection setup can stall for seconds.** On a device that is otherwise
-healthy, a TCP connection is normally established in a few milliseconds, but
-individual connections have repeatedly taken several seconds before the HTTP
-request could even be sent, with SYN retransmissions visible on the client
-side. It has been reproduced both from a browser and from a plain socket
-client, so it is not a browser artefact; the cause in the network path is not
-established, and it is listed as an open item in
-[known-limitations.md](known-limitations.md). The device reports its event-loop
-lag, so a slow connection with no lag at the same time argues against a long
-synchronous block of the event loop; other causes remain open.
+**Connection setup is sensitive to idle radio state.** Before V17.1.0, modem
+sleep combined with Bluetooth advertising could delay TCP connection setup
+for several seconds on an otherwise idle device. The device now disables
+modem sleep on its Wi-Fi station before each association. This does not
+remove delays from weak signal, retransmissions, or a full connection queue.
+The device also reports event-loop lag to help distinguish slow connections
+from time spent waiting for the application after a connection opens.
 
 The practical consequence for integrators: **a client timeout must cover
 connection setup, not just the response body.** A budget of a few seconds that

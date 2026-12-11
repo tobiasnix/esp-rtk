@@ -16,8 +16,8 @@ import assets
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS = {
-    "fira-sans-400.woff2": (14088, "24fe1b4aabd25d75b4e970e822961e150235201b0e48f8b664b9a394da9c3017"),
-    "fira-sans-600.woff2": (14284, "feb1bee12369cd1ef498e146a404f2735349808557e70618aacfdb09ac83bd93"),
+    "fira-sans-400.woff2": (14504, "e8608d489c529603a38ac09746f7813d6f732e23cf2a35b8984f41068de1c025"),
+    "fira-sans-600.woff2": (14836, "bd556e6cf0af6e6b4fca87b718f3d94649a7d0e1524b08ff73e0601f64ebaa29"),
     "fira-code-600.woff2": (2404, "6092253144fd454a938adbc928932c0f9b5202d945e68da544587f89d8cf36f8"),
 }
 
@@ -37,13 +37,13 @@ class TestFonts(unittest.TestCase):
             data = (ROOT / "fonts" / row["output"]).read_bytes()
             self.assertEqual(hashlib.sha256(data).hexdigest(), row["sha256"])
             self.assertIn(b"SIL OPEN FONT LICENSE", data)
-        self.assertEqual(sum(size for size, _sha in OUTPUTS.values()), 30776)
+        self.assertEqual(sum(size for size, _sha in OUTPUTS.values()), 31744)
 
     def test_fixed_repertoires_exclusions_weights_and_features(self):
         manifest = json.loads((ROOT / "fonts/source-manifest.json").read_text())
-        sans = set(range(0x20, 0x7f)) | set(range(0xa0, 0x100)) | set(map(ord, "€–—‘’‚“”„…·•‹›±×÷°µσΔ≥≤→"))
+        sans = set(range(0x20, 0x7f)) | set(range(0xa0, 0x100)) | set(map(ord, "€–—‘’‚“”„…·•‹›±×÷°µσΔ≥≤→ĄĆĘŁŃÓŚŹŻąćęłńóśźż"))
         mono = set(map(ord, '0123456789+−-,.:/%°\'"m s km h dBm Hz MB KB'))
-        self.assertEqual((len(sans), len(mono)), (209, 32))
+        self.assertEqual((len(sans), len(mono)), (225, 32))
         for face, weight in zip(manifest["faces"], (400, 600, 600)):
             points = set(face["unicodes"])
             self.assertEqual(points, mono if face["family"] == "RTK Mono" else sans)

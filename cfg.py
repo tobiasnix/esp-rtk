@@ -21,7 +21,7 @@ validate_wifi_networks = _validation.validate_wifi_networks
 # ---------------------------------------------------------------------------
 
 CONFIG = {
-    "version": "ESP-RTK V17.0.0",
+    "version": "ESP-RTK V17.1.0",
     "config_schema_version": 3,
 
     "config_file": "config.json",

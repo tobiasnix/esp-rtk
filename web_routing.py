@@ -39,6 +39,7 @@ ROUTES = {
     "/changelog.txt": _GET,
     "/qr.js": _GET,
     "/i18n.js": _GET,
+    "/i18n-pl.json": _GET,
     "/app.css": _GET,
     "/app.js": _GET,
     "/fonts/fira-sans-400.woff2": _GET,

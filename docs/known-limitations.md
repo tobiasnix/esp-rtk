@@ -1451,17 +1451,17 @@ on flash.
 **What to do:** nothing in normal use. If it stays pending, free flash (archive
 or delete projects, delete field recordings) so the rewrite fits the reserve.
 
-### Connection setup can stall for seconds
+### Connection setup can still be delayed
 
-**You observe:** an occasional request to the device takes several seconds
-before anything happens, even though the device is idle and the same request
-usually completes immediately. Switching between projects in the portal can
-take noticeably longer than the map response itself.
+**You observe:** a request can take longer to connect on a weak network or
+when several clients open connections together. On firmware before V17.1.0,
+the first request to an idle device could also wait several seconds.
 
-**Why:** the delay occurs during TCP connection setup, before the HTTP request
-is sent, with SYN retransmissions visible on the client side. It has been
-reproduced from a plain socket client as well as from a browser, so it is not a
-browser artefact — the cause in the network path is not established.
+**Why:** on older firmware, Wi-Fi modem sleep combined with Bluetooth
+advertising delayed incoming TCP connections before the HTTP request could
+be sent. V17.1.0 disables modem sleep before the Wi-Fi station connects or
+reconnects. Wi-Fi can draw more power as a result. Retries on weak networks
+and at the connection limit are still possible.
 
 **What to do:** size client timeouts so that they cover connection setup and
 not just the response, and do not treat a single slow request as a device
@@ -1472,9 +1472,8 @@ connections*.
 
 The device reports its event-loop lag (`stats.loop_lag_max_ms` in `/status`,
 `loop_lag_max_ms` in each field-diagnostics sample) and the duration of each
-NTRIP name resolution and connect. If a slow connection has no event-loop lag at
-the same time, that argues against a long synchronous block of the event loop;
-other causes remain open and are still being measured.
+NTRIP name resolution and connect. A slow connection with no corresponding
+event-loop lag points to the connection rather than a blocked application.
 
 The field app keeps one event stream open on the measure and device pages
 instead of polling, so there it sets up hardly any connections and meets this

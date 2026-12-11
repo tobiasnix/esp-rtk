@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools/refresh_native_pins.py"
 PINS = "tests/acceptance/lib/visual-native-certificate-pins.json"
-EXPLICIT = ("assets.py", "push.py", "ui.py", "web.py")
+EXPLICIT = ("assets.py", "i18n-pl.json", "push.py", "ui.py", "web.py")
 DEPENDENCIES = ("index.js", "package.json", "browsers.json", "lib/bootstrap.js", "lib/coreBundle.js", "lib/utilsBundle.js")
 
 
@@ -34,7 +34,7 @@ class NativeCertificatePins(unittest.TestCase):
         # A pinned file changed without `python3 tools/refresh_native_pins.py --write` in the same change.
         result = run("--check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(json.loads((ROOT / PINS).read_text())), 268)
+        self.assertEqual(len(json.loads((ROOT / PINS).read_text())), 271)
 
     def test_lane_mode_skips_only_with_the_exact_marker(self):
         source = Path(__file__).read_text()

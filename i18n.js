@@ -769,6 +769,7 @@
   }
 extendDictionaries({
   "en": {
+    "shell.language_load_failed": "Could not load Polish. Choose it again to retry.",
     "shell.nav_field": "Field",
     "shell.connections_edit": "Edit connections",
     "shell.sign_out_unsaved": "Discard changes and sign out?",
@@ -791,6 +792,7 @@ extendDictionaries({
     "shell.capture": "Capture result"
   },
   "de": {
+    "shell.language_load_failed": "Polnisch konnte nicht geladen werden. Zum Wiederholen erneut wählen.",
     "shell.nav_field": "Feld",
     "shell.connections_edit": "Verbindungen bearbeiten",
     "shell.sign_out_unsaved": "Änderungen verwerfen und abmelden?",
@@ -1665,6 +1667,23 @@ extendDictionaries({
     "epoch {epoch}": "Epoche {epoch}",
     "The correction service reports {frame}.": "Der Korrekturdienst meldet {frame}."
   });
+  const polishLogin = {
+  "login.page_title": "Logowanie · RTK Field App",
+  "login.code": "Kod urządzenia",
+  "login.code_hint": "Kod jest na etykiecie odbiornika i nie opuszcza urządzenia.",
+  "login.submit": "Zaloguj się",
+  "login.show": "Pokaż",
+  "login.hide": "Ukryj",
+  "login.high_contrast": "Wysoki kontrast",
+  "login.checking": "Sprawdzanie kodu urządzenia…",
+  "login.required": "Wpisz kod urządzenia z etykiety odbiornika.",
+  "login.locked": "Zbyt wiele prób. Szacowany czas oczekiwania: {seconds} s.",
+  "login.retry": "Możesz zalogować się ponownie.",
+  "login.wrong": "Kod urządzenia nie został przyjęty.",
+  "login.http": "Odmowa logowania (HTTP {status}). Spróbuj ponownie.",
+  "login.network": "Brak pełnej odpowiedzi urządzenia. Sprawdź połączenie i spróbuj ponownie.",
+  "login.resume": "Zaloguj się, aby dokończyć sprawdzanie po ponownym uruchomieniu."
+};
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, function (c) {
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
@@ -1673,27 +1692,50 @@ extendDictionaries({
   function selectedLanguage() {
     let saved = null;
     try { saved = root.localStorage.getItem(STORAGE_KEY); } catch (_) {}
-    if (saved === "de" || saved === "en") return saved;
-    return String(root.navigator && root.navigator.language || "en").toLowerCase().indexOf("en") === 0 ? "en" : "de";
+    if (saved === "de" || saved === "en" || saved === "pl") return saved;
+    const preferred = String(root.navigator && root.navigator.language || "en").toLowerCase().split("-")[0];
+    return preferred === "en" || preferred === "pl" ? preferred : "de";
   }
-  let language = selectedLanguage();
+  let requestedLanguage = selectedLanguage(), language = requestedLanguage === "pl" ? "en" : requestedLanguage;
+  let polishRequest = null, polishLiterals = null;
   function translate(key, values) {
-    let output = dictionaries[language][key] || dictionaries.en[key] || key;
+    const catalogue = dictionaries[language] || polishLogin;
+    let output = catalogue[key] || dictionaries.en[key] || key;
     Object.keys(values || {}).forEach(function (name) {
       output = output.split("{" + name + "}").join(escapeHtml(values[name]));
     });
     return output;
   }
-  function locale() { return language === "de" ? "de-DE" : "en-US"; }
+  function local(value) {
+    const entries = language === "de" ? v2de : language === "pl" ? polishLiterals : null;
+    return entries && Object.prototype.hasOwnProperty.call(entries, value) ? entries[value] : value;
+  }
+  const polishForms = {
+    point:["punkt", "punkty", "punktów"],
+    line:["linia", "linie", "linii"],
+    "line point":["punkt linii", "punkty linii", "punktów linii"],
+    "object point":["punkt obiektu", "punkty obiektu", "punktów obiektu"],
+    satellite:["satelita", "satelity", "satelitów"],
+    entry:["wpis", "wpisy", "wpisów"]
+  };
+  function quantityWord(count, one, many) {
+    const n = Number(count);
+    if (language === "pl" && Object.prototype.hasOwnProperty.call(polishForms, one)) {
+      const few = Number.isInteger(n) && n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14);
+      return polishForms[one][n === 1 ? 0 : few ? 1 : 2];
+    }
+    return local(n === 1 ? one : many);
+  }
+  function locale() { return language === "de" ? "de-DE" : language === "pl" ? "pl-PL" : "en-US"; }
   function formatTime(value) {
     const date = value instanceof Date ? value : new Date(value);
-    return date.toLocaleTimeString(locale(), language === "de" ? {hour12:false} : {});
+    return date.toLocaleTimeString(locale(), language === "en" ? {} : {hour12:false});
   }
   function formatDate(value) {
     const date = value instanceof Date ? value : new Date(value);
     if (isNaN(date)) return "—";
     const parts = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(function (n) { return String(n).padStart(2, "0"); });
-    return language === "de" ? parts.reverse().join(".") : parts.join("-");
+    return language === "en" ? parts.join("-") : parts.reverse().join(".");
   }
   function formatDateTime(value) {
     const date = value instanceof Date ? value : new Date(value);
@@ -1715,12 +1757,56 @@ extendDictionaries({
       node.setAttribute("aria-pressed", String(node.getAttribute("data-language") === language));
     });
   }
-  function setLanguage(next) {
-    if (next !== "de" && next !== "en") return;
+  function setLanguageNote(key) {
+    if (!root.document) return;
+    root.document.querySelectorAll("[data-language-note]").forEach(function (node) {
+      node.textContent = key ? translate(key) : "";
+      node.hidden = !key;
+    });
+  }
+  function loadPolish() {
+    if (!polishRequest) {
+      const body = root.document && root.document.body;
+      const version = body ? body.getAttribute("data-asset-version") || "" : "";
+      polishRequest = Promise.resolve().then(function () {
+        return root.fetch("/i18n-pl.json?v=" + encodeURIComponent(version));
+      }).then(function (response) {
+        if (!response.ok) throw new Error("language download");
+        return response.json();
+      }).then(function (data) {
+        if (!data || !data.messages || typeof data.messages["app.device"] !== "string" || !data.literals) throw new Error("invalid language data");
+        dictionaries.pl = Object.assign(Object.create(null), data.messages);
+        polishLiterals = Object.assign(Object.create(null), data.literals);
+        return true;
+      }).catch(function () {
+        polishRequest = null;
+        return false;
+      });
+    }
+    return polishRequest;
+  }
+  function commitLanguage(next, persist) {
     language = next;
-    try { root.localStorage.setItem(STORAGE_KEY, next); } catch (_) {}
+    if (persist) { try { root.localStorage.setItem(STORAGE_KEY, next); } catch (_) {} }
     apply();
     if (root.document && root.CustomEvent) root.document.dispatchEvent(new root.CustomEvent("rtk-language-change", {detail:{language:next}}));
+    return true;
+  }
+  function setLanguage(next, persist) {
+    if (next !== "de" && next !== "en" && next !== "pl") return false;
+    const remember = persist !== false;
+    requestedLanguage = next;
+    setLanguageNote(null);
+    const body = root.document && root.document.body;
+    if (next !== "pl" || dictionaries.pl || body && body.getAttribute("data-page") === "app-v2-login") {
+      return commitLanguage(next, remember);
+    }
+    return loadPolish().then(function (loaded) {
+      if (requestedLanguage !== next) return false;
+      if (loaded) return commitLanguage(next, remember);
+      setLanguageNote("shell.language_load_failed");
+      return false;
+    });
   }
   function applyTheme() {
     if (!root.document || !root.document.documentElement) return;
@@ -1758,8 +1844,9 @@ extendDictionaries({
     });
     applyTheme();
     apply();
+    if (requestedLanguage === "pl" && language !== "pl") setLanguage("pl", false);
   }
-  const api = {dictionaries:dictionaries, v2de:v2de, t:translate,
+  const api = {dictionaries:dictionaries, v2de:v2de, t:translate, local:local, locale:locale, quantityWord:quantityWord,
                apply:apply, setLanguage:setLanguage,
                applyTheme:applyTheme, toggleTheme:toggleTheme, setTheme:setTheme, themes:THEMES,
                formatTime:formatTime, formatDate:formatDate, formatDateTime:formatDateTime,

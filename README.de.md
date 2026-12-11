@@ -7,7 +7,7 @@ Bluetooth LE oder TCP aus. Projekte, Linien und Objektpunkte werden auf dem
 Gerät gespeichert und als GeoJSON, CSV oder Sicherung exportiert. Eigene
 Messpunkte und aus GeoJSON eingelesene Ziele lassen sich im Feld abstecken.
 
-Aktuelle Firmware: **V17.0.0**
+Aktuelle Firmware: **V17.1.0**
 
 Diese Seite ist die deutsche Kurzanleitung für Anwenderinnen und Anwender.
 Installation, Hardware, Schnittstellen und alle technischen Angaben stehen in
@@ -25,37 +25,39 @@ der englischen Dokumentation, beginnend mit [README.md](README.md).
    ausführen, `http://192.168.4.1/` im Browser mit aktiviertem JavaScript öffnen.
 4. Unter **Gerät → Verbindungen** WLAN und NTRIP einrichten, die Änderungen
    prüfen und speichern.
-5. Unter **Messen → Feldeinrichtung** Antennenhöhe und Bezugsrahmen des
+5. Unter **Feld → Feldeinrichtung** Antennenhöhe und Bezugsrahmen des
    Korrekturdienstes eintragen.
 6. Nach dem Verbinden `http://<hostname>.local/` öffnen, zum Beispiel
    `http://rtk-a1b2c3.local/`. Wird `.local` von Router oder Hotspot nicht
    aufgelöst, stattdessen die aktuelle IP-Adresse verwenden.
 
 Das Portal arbeitet lokal und ohne Cloud. Es verwendet HTTP, nicht HTTPS.
-Deutsch wird bei einem deutschsprachigen Browser automatisch gewählt; die
-Sprache lässt sich im Portal umstellen. Unter **Gerät → Bedienung & Anzeige**
+Die Feldapp unterstützt Deutsch, Englisch und Polnisch. Die Sprache lässt sich
+bei der Anmeldung oder unter **Gerät → Anzeige** umstellen. Dort
 lässt sich die Darstellung wählen: Automatisch (folgt Smartphone oder
-Computer), Hell, Dunkel oder Hoher Kontrast. Auf den Seiten Messen und Gerät
+Computer), Hell, Dunkel oder Kontrast. Auf den Seiten Feld und Gerät
 kommen die Live-Daten über einen ständig offenen Datenstrom statt durch
-wiederholte Abfragen.
+wiederholte Abfragen. [Aktuelle Bildschirmfotos der V17.1.0](README.md#screenshots)
+zeigen die mobile Oberfläche, die Desktop-Ansicht und die polnische Anmeldung.
 
 ## Messen im Feld
 
-Das Portal führt über drei Bereiche: **Messen** · **Projekte** · **Gerät**.
-**Messen** beantwortet, ob eine Messung gerade zulässig ist und warum nicht,
-und zeigt das aktive Projekt und eine Kurzfassung der Feldeinrichtung (diese
-selbst liegt unter **Messen → Feldeinrichtung**). **Projekte** verwaltet
-Projekte, Linien, Objektpunkte, Karte, Export und die Archivansicht. **Gerät**
-hat vier Bereiche: **Verbindungen** (Internet & Korrekturen, Gerätezugriff),
-**Bedienung & Anzeige**, **Diagnose** und **Wartung** (Konfigurationssicherung,
-Wiederherstellen und Neustart).
+Das Portal hat drei Bereiche: **Feld** · **Projekte** · **Gerät**.
+Unter **Feld** wechselst du zwischen **Messen** und **Abstecken**.
+**Messen** zeigt, ob eine Messung gerade zulässig ist und warum nicht.
+Das aktive Projekt steht im Kopf der Seite. Messmethode, Messregeln,
+Antennenhöhe und Bezugsrahmen findest du unter **Feld → Feldeinrichtung**.
+**Projekte** verwaltet Linien, Objektpunkte, Karte, Export und Archiv.
+Unter **Gerät** findest du **Status** (mit Protokoll), **Verbindungen**,
+**Zugang**, **Anzeige** und **Wartung** (Konfigurationssicherung,
+Wiederherstellung und Neustart).
 
 Vor einer präzisen Messung:
 
 1. Antenne stabil, senkrecht und mit freier Sicht zum Himmel aufstellen.
 2. Auf **RTK FIXED** und die erteilte Messfreigabe warten.
 3. Projekt auswählen oder anlegen und eine Linie starten.
-4. Unter **Messen → Feldeinrichtung** Sofortmessung, Mittelung über 5 oder
+4. Unter **Feld → Feldeinrichtung** Sofortmessung, Mittelung über 5 oder
    10 Messungen oder **bis Messwerte OK** wählen; die Messmethode gilt
    geräteweit, in jedem Browser.
 5. Die Qualitätswerte des aufgenommenen Punktes prüfen und das Projekt
@@ -66,7 +68,7 @@ Ab Werk verlangt die Messfreigabe einen RTK-FIXED-Fix, mindestens
 höchstens 0,05 m Streuung der Einzelmessungen sowie GST-Standardabweichungen
 von höchstens 0,05 m horizontal und 0,10 m vertikal. Die Betriebsart „bis
 Messwerte OK" bewertet ein gleitendes Fenster aus 5 Messungen. Alle Grenzwerte
-sind im angemeldeten Portal (**Messen → Feldeinrichtung → Messregeln**) änderbar und auf die Werkswerte zurücksetzbar.
+sind im angemeldeten Portal (**Feld → Feldeinrichtung → Messregeln**) änderbar und auf die Werkswerte zurücksetzbar.
 
 ### Genauigkeit und Datenbasis
 
@@ -95,7 +97,7 @@ abgeleiteten UTC-Zeit exportiert. Die übrigen Grenzen stehen in den
 
 ### Absteckung
 
-Nach dem Messen auf **Abstecken** wechseln und **Messpunkte als Ziele
+Unter **Feld** zu **Abstecken** wechseln und **Messpunkte als Ziele
 übernehmen** wählen. Die gespeicherten Objektpunkte des aktiven Projekts
 bleiben unverändert und die Führung öffnet das erste offene Ziel. Die gleiche
 Aktion steht im Projekt unter **Abstecken** bereit. Linien-Stützpunkte und
@@ -106,15 +108,15 @@ prüft sie und zeigt eine Vorschau, in der Teile und Stützpunkte ausgewählt
 werden; nur die gewählten Ziele gehen an das Gerät, das sie erneut prüft (bis
 zu 4 Sätze je Projekt, 500 Ziele je Satz, 128 KiB je Import). Die Führung
 braucht das aktive Projekt (**Zum Abstecken aktivieren**) und einen Fix: Die
-Suchansicht zeigt eine genordete Karte, innerhalb des Feinradius (ab Werk 5 m)
-zeigt die Feinansicht eine Zielscheibe mit der Gehrichtung, einmal pro Sekunde
-aktualisiert. Ein Ziel bestätigen, wenn das Gerät es innerhalb der Toleranz
+Suchansicht zeigt eine genordete Karte. Innerhalb des Feinradius (ab Werk 5 m)
+zeigt die Feinansicht ein Raster, einen Richtungspfeil und die Restdistanz,
+die einmal pro Sekunde aktualisiert werden. Ein Ziel bestätigen, wenn das Gerät es innerhalb der Toleranz
 (ab Werk 0,1 m) als bereit meldet, oder als **Vor Ort gefunden** erfassen;
 Ziele lassen sich auch überspringen und wieder öffnen. Jede Bestätigung wird
 als Messpunkt vom Typ „Absteckkontrolle“ gespeichert, und die
 Absteckübersicht exportiert den Stand aller Ziele als GeoJSON oder CSV.
 
-Das Gerät hat keinen Kompass, Karte und Zielscheibe sind daher immer genordet.
+Das Gerät hat keinen Kompass. Karte und Feinraster sind daher genordet.
 Absteck-Sätze sind nicht Teil der Messdaten-Sicherung; die ursprünglichen
 GeoJSON-Dateien aufbewahren.
 
@@ -125,7 +127,7 @@ GeoJSON-Dateien aufbewahren.
 - **Einrichtungsmodus:** RST drücken und **BOOT drei Sekunden** halten. Wird
   BOOT schon beim Einschalten gehalten, startet der Chip stattdessen im
   ROM-Bootloader und die Firmware läuft gar nicht.
-- **Keine Messfreigabe:** die Checkliste auf der Seite **Messen** von oben nach
+- **Keine Messfreigabe:** die Checkliste unter **Feld → Messen** von oben nach
   unten abarbeiten oder „Warum nicht?“ öffnen, besonders Korrekturstrom, RTK FIXED, ruhige Antenne und GST.
 - **Bluetooth verbindet nicht:** die vorhandene Kopplung auf dem Smartphone
   löschen und mit der BLE-PIN erneut koppeln.

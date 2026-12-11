@@ -26,6 +26,12 @@ class TestAssetBudget(unittest.TestCase):
         self.assertLessEqual(fonts, FONT_LIMIT)
         self.assertLessEqual(total + fonts, FIRST_LOAD_LIMIT)
 
+    def test_on_demand_catalogue_is_canonical_gzip(self):
+        plain = (REPO / "i18n-pl.json").read_bytes()
+        packed = (REPO / "i18n-pl.json.gz").read_bytes()
+        self.assertEqual(packed, gzip.compress(plain, compresslevel=9, mtime=0))
+        self.assertLessEqual(len(packed), ASSET_LIMITS["i18n.js"])
+
 
 if __name__ == "__main__":
     unittest.main()

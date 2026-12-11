@@ -88,6 +88,7 @@ APP_V2_LOGIN = version_html(r"""<!doctype html>
     <div class="login-switches" hidden>
       <button type="button" data-language="de" lang="de" aria-pressed="false">Deutsch</button>
       <button type="button" data-language="en" lang="en" aria-pressed="false">English</button>
+      <button type="button" data-language="pl" lang="pl" aria-pressed="false">Polski</button>
       <button type="button" data-theme-toggle aria-pressed="false" data-i18n="login.high_contrast">High contrast</button>
     </div>
   </form>
